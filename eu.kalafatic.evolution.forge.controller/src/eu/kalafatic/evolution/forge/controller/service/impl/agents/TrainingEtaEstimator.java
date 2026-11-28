@@ -32,6 +32,8 @@ public final class TrainingEtaEstimator {
         public final double remainingSeconds;
         /** Estimation quality 0..1 (0 = no evidence). */
         public final double confidence;
+        /** Confidence classification: LOW / MEDIUM / HIGH. */
+        public final String confidenceLabel;
         /** Human-readable basis of the estimate. */
         public final String basis;
 
@@ -41,12 +43,20 @@ public final class TrainingEtaEstimator {
             this.effectiveStepsPerSec = effectiveStepsPerSec;
             this.remainingSeconds = remainingSeconds;
             this.confidence = confidence;
+            this.confidenceLabel = classifyConfidence(confidence);
             this.basis = basis;
         }
 
         public boolean isAvailable() {
             return remainingSeconds >= 0.0;
         }
+    }
+
+    /** Maps a 0..1 confidence value to a LOW / MEDIUM / HIGH classification. */
+    public static String classifyConfidence(double confidence) {
+        if (confidence < 0.3) return "LOW";
+        if (confidence < 0.7) return "MEDIUM";
+        return "HIGH";
     }
 
     /** One timestamped measurement point. */
@@ -178,5 +188,25 @@ public final class TrainingEtaEstimator {
         if (n <= 5) return 0.7;
         if (n <= 10) return 0.9;
         return 1.0;
+    }
+
+    /**
+     * Produces the initial (pre-training) ETA from a calibration-measured throughput and
+     * the planned token workload. Clearly labelled LOW confidence (a short calibration is
+     * not the same as steady-state training). Returns {@link #UNAVAILABLE} when no usable
+     * throughput is available — never a fabricated extrapolation.
+     */
+    public static EtaEstimate initialEstimate(double measuredTokensPerSec, long totalTokens) {
+        if (Double.isNaN(measuredTokensPerSec) || Double.isInfinite(measuredTokensPerSec) || measuredTokensPerSec <= 0.0) {
+            return UNAVAILABLE;
+        }
+        if (totalTokens <= 0) {
+            return UNAVAILABLE;
+        }
+        double remaining = totalTokens / measuredTokensPerSec;
+        if (Double.isNaN(remaining) || Double.isInfinite(remaining) || remaining < 0.0) {
+            return UNAVAILABLE;
+        }
+        return new EtaEstimate(measuredTokensPerSec, -1.0, remaining, 0.2, "calibration-throughput");
     }
 }

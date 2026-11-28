@@ -141,37 +141,41 @@ public final class GpuTrainingEngine {
             }
 
             extern "C" __global__ void attn_fwd(const float* Q, const float* K, const float* V, float* out,
-                                                int seqLen, int dModel, int numHeads, float scale) {
+                                                float* probs, int seqLen, int dModel, int numHeads, float scale) {
                 int idx = blockIdx.x * blockDim.x + threadIdx.x;
                 if (idx >= seqLen * numHeads) return;
                 int r = idx / numHeads, h = idx % numHeads;
                 int headDim = dModel / numHeads, ho = h * headDim;
+                // Compute each Q.K dot product exactly once into a per-row score buffer,
+                // then reuse it for the max, softmax and output passes. This removes the
+                // previous 3x redundant Q.K recomputation (and the duplicate exp()).
+                float scores[__MAXT__];
                 float maxv = -1e30f;
                 for (int c = 0; c <= r; c++) {
                     float dot = 0.0f;
                     for (int d = 0; d < headDim; d++) dot += Q[r * dModel + ho + d] * K[c * dModel + ho + d];
                     float s = dot * scale;
+                    scores[c] = s;
                     if (s > maxv) maxv = s;
                 }
                 float sum = 0.0f;
                 for (int c = 0; c <= r; c++) {
-                    float dot = 0.0f;
-                    for (int d = 0; d < headDim; d++) dot += Q[r * dModel + ho + d] * K[c * dModel + ho + d];
-                    sum += expf(dot * scale - maxv);
+                    float p = expf(scores[c] - maxv);
+                    scores[c] = p;
+                    sum += p;
+                    // Persist softmax probabilities so the backward kernels can reuse them
+                    // instead of recomputing the whole attention (removes the O(T^3) path).
+                    probs[(h * seqLen + r) * seqLen + c] = p;
                 }
                 for (int d = 0; d < headDim; d++) {
                     float acc = 0.0f;
-                    for (int c = 0; c <= r; c++) {
-                        float dot = 0.0f;
-                        for (int dd = 0; dd < headDim; dd++) dot += Q[r * dModel + ho + dd] * K[c * dModel + ho + dd];
-                        acc += expf(dot * scale - maxv) * V[c * dModel + ho + d];
-                    }
+                    for (int c = 0; c <= r; c++) acc += scores[c] * V[c * dModel + ho + d];
                     out[r * dModel + ho + d] = acc / sum;
                 }
             }
 
-            extern "C" __global__ void attn_bwd_dv(const float* Q, const float* K, const float* dConcat,
-                                                   float* dV, int seqLen, int dModel, int numHeads, float scale) {
+            extern "C" __global__ void attn_bwd_dv(const float* probs, const float* dConcat,
+                                                   float* dV, int seqLen, int dModel, int numHeads) {
                 int idx = blockIdx.x * blockDim.x + threadIdx.x;
                 int headDim = dModel / numHeads;
                 int total = numHeads * seqLen * headDim;
@@ -180,62 +184,37 @@ public final class GpuTrainingEngine {
                 int tmp = idx / headDim;
                 int c = tmp % seqLen, h = tmp / seqLen;
                 int ho = h * headDim;
+                // dV_h[c,:] = sum_r probs[r,c] * dConcat[r,:]  (no softmax recomputation).
                 float acc = 0.0f;
                 for (int r = c; r < seqLen; r++) {
-                    float maxv = -1e30f, sum = 0.0f;
-                    for (int cc = 0; cc <= r; cc++) {
-                        float dot = 0.0f;
-                        for (int d = 0; d < headDim; d++) dot += Q[r * dModel + ho + d] * K[cc * dModel + ho + d];
-                        float s = dot * scale; if (s > maxv) maxv = s;
-                    }
-                    for (int cc = 0; cc <= r; cc++) {
-                        float dot = 0.0f;
-                        for (int d = 0; d < headDim; d++) dot += Q[r * dModel + ho + d] * K[cc * dModel + ho + d];
-                        sum += expf(dot * scale - maxv);
-                    }
-                    float dot = 0.0f;
-                    for (int d = 0; d < headDim; d++) dot += Q[r * dModel + ho + d] * K[c * dModel + ho + d];
-                    float p = expf(dot * scale - maxv) / sum;
+                    float p = probs[(h * seqLen + r) * seqLen + c];
                     acc += p * dConcat[r * dModel + ho + hd];
                 }
                 dV[c * dModel + ho + hd] = acc;
             }
 
             extern "C" __global__ void attn_bwd_dqdk(const float* Q, const float* K, const float* V,
-                                                     const float* dConcat, float* dQ, float* dK,
+                                                     const float* dConcat, const float* probs,
+                                                     float* dQ, float* dK,
                                                      int seqLen, int dModel, int numHeads, float scale) {
                 int idx = blockIdx.x * blockDim.x + threadIdx.x;
                 if (idx >= seqLen * numHeads) return;
                 int r = idx / numHeads, h = idx % numHeads;
                 int headDim = dModel / numHeads, ho = h * headDim;
-                float maxv = -1e30f;
-                for (int c = 0; c <= r; c++) {
-                    float dot = 0.0f;
-                    for (int d = 0; d < headDim; d++) dot += Q[r * dModel + ho + d] * K[c * dModel + ho + d];
-                    float s = dot * scale; if (s > maxv) maxv = s;
-                }
-                float sum = 0.0f;
-                for (int c = 0; c <= r; c++) {
-                    float dot = 0.0f;
-                    for (int d = 0; d < headDim; d++) dot += Q[r * dModel + ho + d] * K[c * dModel + ho + d];
-                    sum += expf(dot * scale - maxv);
-                }
+                // Reuse the softmax probabilities persisted by the forward pass, and compute
+                // each per-column dConcat.V dot exactly once. Removes the previous redundant
+                // Q.K recomputation from the backward path.
+                float dsArr[__MAXT__];
                 float dotSum = 0.0f;
                 for (int c = 0; c <= r; c++) {
                     float ds = 0.0f;
                     for (int d = 0; d < headDim; d++) ds += dConcat[r * dModel + ho + d] * V[c * dModel + ho + d];
-                    float dot = 0.0f;
-                    for (int d = 0; d < headDim; d++) dot += Q[r * dModel + ho + d] * K[c * dModel + ho + d];
-                    float p = expf(dot * scale - maxv) / sum;
-                    dotSum += ds * p;
+                    dsArr[c] = ds;
+                    dotSum += ds * probs[(h * seqLen + r) * seqLen + c];
                 }
                 for (int c = 0; c <= r; c++) {
-                    float ds = 0.0f;
-                    for (int d = 0; d < headDim; d++) ds += dConcat[r * dModel + ho + d] * V[c * dModel + ho + d];
-                    float dot = 0.0f;
-                    for (int d = 0; d < headDim; d++) dot += Q[r * dModel + ho + d] * K[c * dModel + ho + d];
-                    float p = expf(dot * scale - maxv) / sum;
-                    float dScore = p * (ds - dotSum) * scale;
+                    float p = probs[(h * seqLen + r) * seqLen + c];
+                    float dScore = p * (dsArr[c] - dotSum) * scale;
                     for (int d = 0; d < headDim; d++) {
                         dQ[r * dModel + ho + d] += dScore * K[c * dModel + ho + d];
                         atomicAdd(&dK[c * dModel + ho + d], dScore * Q[r * dModel + ho + d]);
@@ -305,6 +284,17 @@ public final class GpuTrainingEngine {
                 else data[i] -= lr * update;
             }
             """;
+
+    /**
+     * Builds the CUDA source for a given max sequence length, substituting the
+     * compile-time per-row score buffer size used by the attention kernels. Templating
+     * the buffer to the actual model max sequence length avoids over/under-allocation of
+     * per-thread local memory while removing the redundant Q.K recomputation.
+     */
+    private static String cudaSource(int maxSeqLen) {
+        int maxT = Math.max(64, Math.min(4096, maxSeqLen));
+        return CUDA_SOURCE.replace("__MAXT__", Integer.toString(maxT));
+    }
 
     // =====================================================================
     // Configuration
@@ -439,7 +429,7 @@ public final class GpuTrainingEngine {
 
         long start = System.currentTimeMillis();
         try {
-            Module mod = dev.compile("evo_transformer", CUDA_SOURCE);
+            Module mod = dev.compile("evo_transformer", cudaSource(cfg.maxSeqLen));
             float[] flat = initWeights(cfg);
 
             int T = 0;
@@ -525,12 +515,14 @@ public final class GpuTrainingEngine {
         long[] fN1 = new long[L], fQ = new long[L], fK = new long[L], fV = new long[L], fAttnOut = new long[L];
         long[] fAttnProj = new long[L], fAfterAttn = new long[L], fN2 = new long[L];
         long[] fGate = new long[L], fUp = new long[L], fH = new long[L], fFfnOut = new long[L];
+        long[] fProbs = new long[L];          // softmax probabilities [H, T, T] reused by backward
         for (int b = 0; b < L; b++) {
             fN1[b] = a(dev, T * D); fQ[b] = a(dev, T * D); fK[b] = a(dev, T * D); fV[b] = a(dev, T * D);
             fAttnOut[b] = a(dev, T * D); fAttnProj[b] = a(dev, T * D); fAfterAttn[b] = a(dev, T * D);
             fN2[b] = a(dev, T * D);
             fGate[b] = a(dev, T * F); fUp[b] = a(dev, T * F); fH[b] = a(dev, T * F); fFfnOut[b] = a(dev, T * D);
             fX[b + 1] = a(dev, T * D);
+            fProbs[b] = a(dev, H * T * T);
         }
         fX[0] = a(dev, T * D);
         long dFinal = a(dev, T * D), dLogits = a(dev, T * V), dDLogits = a(dev, T * V);
@@ -545,7 +537,7 @@ public final class GpuTrainingEngine {
             gemm(dev, mod, fN1[b], dW + offWV(b) * 4L, fV[b], T, D, D, 0, 0);
             mod.function("rope_fwd").launch(T * H, List.of(fQ[b], dCos, dSin, D, H, T, 0));
             mod.function("rope_fwd").launch(T * H, List.of(fK[b], dCos, dSin, D, H, T, 0));
-            mod.function("attn_fwd").launch(T * H, List.of(fQ[b], fK[b], fV[b], fAttnOut[b], T, D, H, scale));
+            mod.function("attn_fwd").launch(T * H, List.of(fQ[b], fK[b], fV[b], fAttnOut[b], fProbs[b], T, D, H, scale));
             gemm(dev, mod, fAttnOut[b], dW + offWO(b) * 4L, fAttnProj[b], T, D, D, 0, 0);
             mod.function("addv").launch(T * D, List.of(fX[b], fAttnProj[b], fAfterAttn[b], T * D));
             rmsFwd(dev, mod, fAfterAttn[b], dW + offFfnNorm(b) * 4L, fN2[b], T, D);
@@ -597,8 +589,8 @@ public final class GpuTrainingEngine {
             gemm(dev, mod, dAfterAttnB, dW + offWO(b) * 4L, dConcat, T, D, D, 0, 1);          // dConcat
             long dDQ = a(dev, T * D), dDK = a(dev, T * D), dDV = a(dev, T * D);
             zero(dev, mod, dDQ, T * D); zero(dev, mod, dDK, T * D); zero(dev, mod, dDV, T * D);
-            mod.function("attn_bwd_dv").launch(H * T * headDim, List.of(fQ[b], fK[b], dConcat, dDV, T, D, H, scale));
-            mod.function("attn_bwd_dqdk").launch(T * H, List.of(fQ[b], fK[b], fV[b], dConcat, dDQ, dDK, T, D, H, scale));
+            mod.function("attn_bwd_dv").launch(H * T * headDim, List.of(fProbs[b], dConcat, dDV, T, D, H));
+            mod.function("attn_bwd_dqdk").launch(T * H, List.of(fQ[b], fK[b], fV[b], dConcat, fProbs[b], dDQ, dDK, T, D, H, scale));
             mod.function("rope_bwd").launch(T * H, List.of(dDQ, dCos, dSin, D, H, T, 0));
             mod.function("rope_bwd").launch(T * H, List.of(dDK, dCos, dSin, D, H, T, 0));
             long dN1b = a(dev, T * D);
@@ -642,7 +634,7 @@ public final class GpuTrainingEngine {
         final float scale = 1.0f / (float) Math.sqrt(headDim);
         int T = tokens.length;
         try {
-            Module mod = dev.compile("evo_transformer", CUDA_SOURCE);
+            Module mod = dev.compile("evo_transformer", cudaSource(cfg.maxSeqLen));
             long dW = dev.alloc(flatWeights.length * 4L);
             dev.memcpyHtoD(dW, flatWeights);
             int pairs = headDim / 2;
@@ -662,6 +654,7 @@ public final class GpuTrainingEngine {
             long dN1 = a(dev, T * D), dQ = a(dev, T * D), dK = a(dev, T * D), dVb = a(dev, T * D);
             long dAttnOut = a(dev, T * D), dAttnProj = a(dev, T * D), dAfterAttn = a(dev, T * D);
             long dN2 = a(dev, T * D), dGate = a(dev, T * F), dUp = a(dev, T * F), dH = a(dev, T * F), dFfnOut = a(dev, T * D);
+            long dProbs = a(dev, H * T * T);
 
             mod.function("embed_fwd").launch(T * D, List.of(dW, dTokens, fX[0], T, D));
             for (int b = 0; b < L; b++) {
@@ -671,7 +664,7 @@ public final class GpuTrainingEngine {
                 gemm(dev, mod, dN1, dW + offWV(b) * 4L, dVb, T, D, D, 0, 0);
                 mod.function("rope_fwd").launch(T * H, List.of(dQ, dCos, dSin, D, H, T, 0));
                 mod.function("rope_fwd").launch(T * H, List.of(dK, dCos, dSin, D, H, T, 0));
-                mod.function("attn_fwd").launch(T * H, List.of(dQ, dK, dVb, dAttnOut, T, D, H, scale));
+                mod.function("attn_fwd").launch(T * H, List.of(dQ, dK, dVb, dAttnOut, dProbs, T, D, H, scale));
                 gemm(dev, mod, dAttnOut, dW + offWO(b) * 4L, dAttnProj, T, D, D, 0, 0);
                 mod.function("addv").launch(T * D, List.of(fX[b], dAttnProj, dAfterAttn, T * D));
                 rmsFwd(dev, mod, dAfterAttn, dW + offFfnNorm(b) * 4L, dN2, T, D);
@@ -812,7 +805,7 @@ public final class GpuTrainingEngine {
             this.currentLr = cfg.learningRate;
             this.dev = CudaDevice.tryCreate();
             if (dev == null) throw new IllegalStateException("No CUDA device available");
-            this.mod = dev.compile("evo_transformer", CUDA_SOURCE);
+            this.mod = dev.compile("evo_transformer", cudaSource(cfg.maxSeqLen));
             this.dW = dev.alloc(totalParams * 4L);
             this.dGrad = dev.alloc(totalParams * 4L);
             this.dM = dev.alloc(totalParams * 4L);
@@ -873,11 +866,54 @@ public final class GpuTrainingEngine {
             dev.memcpyDtoH(out, dW);
         }
 
+        /** Copy device AdamW first/second moments back to host flat buffers (in EVO layout). */
+        public void downloadMoments(float[] m, float[] v) {
+            if (m.length != totalParams || v.length != totalParams)
+                throw new IllegalArgumentException("Expected " + totalParams + " floats per moment vector");
+            dev.synchronize();
+            dev.memcpyDtoH(m, dM);
+            dev.memcpyDtoH(v, dV);
+        }
+
+        /** Upload host AdamW first/second moments into device memory (in EVO layout). */
+        public void loadMoments(float[] m, float[] v) {
+            if (m.length != totalParams || v.length != totalParams)
+                throw new IllegalArgumentException("Expected " + totalParams + " floats per moment vector");
+            dev.memcpyHtoD(dM, m);
+            dev.memcpyHtoD(dV, v);
+        }
+
+        /** Restores the optimizer step counter (for resumed runs). */
+        public void setStepCount(int stepCount) {
+            this.stepCount = stepCount;
+        }
+
+        /**
+         * GPU-side phase timing for a single accumulate() call, separated by CUDA events
+         * recorded on the device stream. {@link #forwardNanos} covers the forward pass
+         * (embedding through softmax/cross-entropy); {@link #backwardNanos} covers the
+         * backward pass. Both exclude host-side transfers and synchronization.
+         */
+        public static final class Timings {
+            public long forwardNanos;
+            public long backwardNanos;
+        }
+
         /** Forward + loss + backward for one sequence; accumulates grads into dGrad. Returns raw loss sum. */
         public float accumulate(int[] tokens, int[] labels, float[] mask, int t, float normFactor) {
+            return accumulate(tokens, labels, mask, t, normFactor, null);
+        }
+
+        /**
+         * Forward + loss + backward for one sequence, with optional GPU-event phase timing.
+         * When {@code timings} is non-null, forward and backward kernel times are measured
+         * independently using CUDA events (excluding transfer and synchronization).
+         */
+        public float accumulate(int[] tokens, int[] labels, float[] mask, int t, float normFactor, Timings timings) {
             List<Long> sc = new ArrayList<>();
             java.util.function.IntFunction<Long> s = n -> { long p = dev.alloc(n * 4L); sc.add(p); return p; };
 
+            long evStart = 0, evFwdEnd = 0, evBwdEnd = 0;
             try {
             final float scale = 1.0f / (float) Math.sqrt(headDim);
             long dTokens = s.apply(t), dLabels = s.apply(t), dMask = s.apply(t);
@@ -889,18 +925,26 @@ public final class GpuTrainingEngine {
             long[] fN1 = new long[L], fQ = new long[L], fK = new long[L], fV = new long[L], fAttnOut = new long[L];
             long[] fAttnProj = new long[L], fAfterAttn = new long[L], fN2 = new long[L];
             long[] fGate = new long[L], fUp = new long[L], fH = new long[L], fFfnOut = new long[L];
+            long[] fProbs = new long[L];          // softmax probabilities [H, t, t] reused by backward
             for (int b = 0; b < L; b++) {
                 fN1[b] = s.apply(t * D); fQ[b] = s.apply(t * D); fK[b] = s.apply(t * D); fV[b] = s.apply(t * D);
                 fAttnOut[b] = s.apply(t * D); fAttnProj[b] = s.apply(t * D); fAfterAttn[b] = s.apply(t * D);
                 fN2[b] = s.apply(t * D);
                 fGate[b] = s.apply(t * F); fUp[b] = s.apply(t * F); fH[b] = s.apply(t * F); fFfnOut[b] = s.apply(t * D);
                 fX[b + 1] = s.apply(t * D);
+                fProbs[b] = s.apply(H * t * t);
             }
             fX[0] = s.apply(t * D);
             long dFinal = s.apply(t * D), dLogits = s.apply(t * V), dDLogits = s.apply(t * V);
             long dLoss = s.apply(1);
 
             // ---- Forward ----
+            if (timings != null) {
+                evStart = dev.createEvent();
+                evFwdEnd = dev.createEvent();
+                evBwdEnd = dev.createEvent();
+                dev.recordEvent(evStart);
+            }
             mod.function("embed_fwd").launch(t * D, List.of(dW, dTokens, fX[0], t, D));
             if (!useRoPE) mod.function("posenc_fwd").launch(t * D, List.of(fX[0], dPosEnc, t * D));
             for (int b = 0; b < L; b++) {
@@ -912,7 +956,7 @@ public final class GpuTrainingEngine {
                     mod.function("rope_fwd").launch(t * H, List.of(fQ[b], dCos, dSin, D, H, t, 0));
                     mod.function("rope_fwd").launch(t * H, List.of(fK[b], dCos, dSin, D, H, t, 0));
                 }
-                mod.function("attn_fwd").launch(t * H, List.of(fQ[b], fK[b], fV[b], fAttnOut[b], t, D, H, scale));
+                mod.function("attn_fwd").launch(t * H, List.of(fQ[b], fK[b], fV[b], fAttnOut[b], fProbs[b], t, D, H, scale));
                 gemm(dev, mod, fAttnOut[b], dW + offWO(b) * 4L, fAttnProj[b], t, D, D, 0, 0);
                 mod.function("addv").launch(t * D, List.of(fX[b], fAttnProj[b], fAfterAttn[b], t * D));
                 rmsFwd(dev, mod, fAfterAttn[b], dW + offFfnNorm(b) * 4L, fN2[b], t, D);
@@ -929,6 +973,7 @@ public final class GpuTrainingEngine {
             float[] zeroOne = {0.0f};
             dev.memcpyHtoD(dLoss, zeroOne);
             mod.function("softmax_ce").launch(t, List.of(dLogits, dLabels, dMask, dDLogits, dLoss, t, V, normFactor));
+            if (timings != null) dev.recordEvent(evFwdEnd);
 
             // ---- Backward ----
             gemm(dev, mod, dFinal, dDLogits, dGrad + offLmHead() * 4L, D, V, t, 1, 0);   // dLmHead
@@ -962,8 +1007,8 @@ public final class GpuTrainingEngine {
                 gemm(dev, mod, dAfterAttnB, dW + offWO(b) * 4L, dConcat, t, D, D, 0, 1);          // dConcat
                 long dDQ = s.apply(t * D), dDK = s.apply(t * D), dDV = s.apply(t * D);
                 zero(dev, mod, dDQ, t * D); zero(dev, mod, dDK, t * D); zero(dev, mod, dDV, t * D);
-                mod.function("attn_bwd_dv").launch(H * t * headDim, List.of(fQ[b], fK[b], dConcat, dDV, t, D, H, scale));
-                mod.function("attn_bwd_dqdk").launch(t * H, List.of(fQ[b], fK[b], fV[b], dConcat, dDQ, dDK, t, D, H, scale));
+                mod.function("attn_bwd_dv").launch(H * t * headDim, List.of(fProbs[b], dConcat, dDV, t, D, H));
+                mod.function("attn_bwd_dqdk").launch(t * H, List.of(fQ[b], fK[b], fV[b], dConcat, fProbs[b], dDQ, dDK, t, D, H, scale));
                 if (useRoPE) {
                     mod.function("rope_bwd").launch(t * H, List.of(dDQ, dCos, dSin, D, H, t, 0));
                     mod.function("rope_bwd").launch(t * H, List.of(dDK, dCos, dSin, D, H, t, 0));
@@ -987,8 +1032,13 @@ public final class GpuTrainingEngine {
                 dOut = dBlockIn;
             }
             mod.function("embed_bwd").launch(t * D, List.of(dTokens, dOut, dGrad, t, D));
+            if (timings != null) dev.recordEvent(evBwdEnd);
 
             dev.synchronize();
+            if (timings != null) {
+                timings.forwardNanos = (long) (dev.eventElapsedMs(evStart, evFwdEnd) * 1_000_000.0);
+                timings.backwardNanos = (long) (dev.eventElapsedMs(evFwdEnd, evBwdEnd) * 1_000_000.0);
+            }
             float[] lossBuf = new float[1];
             dev.memcpyDtoH(lossBuf, dLoss);
             return lossBuf[0];
@@ -996,6 +1046,11 @@ public final class GpuTrainingEngine {
                 // Exception-safe cleanup: every scratch buffer allocated for this step must
                 // be released even when forward/backward fails part-way (e.g. cuMemAlloc
                 // OOM) so a failed step never leaks device memory.
+                if (timings != null) {
+                    dev.destroyEvent(evStart);
+                    dev.destroyEvent(evFwdEnd);
+                    dev.destroyEvent(evBwdEnd);
+                }
                 for (long p : sc) dev.free(p);
             }
         }

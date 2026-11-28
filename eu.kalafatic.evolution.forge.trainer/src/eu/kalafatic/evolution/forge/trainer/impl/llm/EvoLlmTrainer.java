@@ -60,6 +60,14 @@ public class EvoLlmTrainer {
         default void onEpochCompleted(int epoch, int totalEpochs, double trainLoss, double valLoss, long durationMs) {
             onEpochCompleted(epoch, totalEpochs, trainLoss, valLoss);
         }
+
+        /**
+         * Invoked when a gradient-accumulation window is skipped because it contained no
+         * valid loss positions (all positions masked). {@code cumulativeSkipped} is the
+         * running total for the current run; {@code reason} is a human-readable cause.
+         * Default is a no-op so existing consumers are unaffected.
+         */
+        default void onSkippedBatch(long cumulativeSkipped, String reason) {}
     }
 
     public enum TrainingProfile {
@@ -116,6 +124,8 @@ public class EvoLlmTrainer {
     private long backwardNanosTotal = 0L;
     private long optimizerNanosTotal = 0L;
     private long optimizerStepsExecuted = 0L;
+    private long skippedWindows = 0L;
+    private final List<String> skippedWindowReasons = new ArrayList<>();
 
     // Resumption state
     private TrainingCheckpoint resumeCheckpoint = null;
@@ -233,6 +243,16 @@ public class EvoLlmTrainer {
 
     /** Number of optimizer steps executed in the last train() run. */
     public long getOptimizerStepsExecuted() { return optimizerStepsExecuted; }
+
+    /**
+     * Number of gradient-accumulation windows skipped in the last train() run because
+     * they contained no valid loss positions. Such windows produce no gradient, so no
+     * optimizer step is performed; they are recorded, never silently discarded.
+     */
+    public long getSkippedWindows() { return skippedWindows; }
+
+    /** Human-readable reasons for windows skipped in the last train() run. */
+    public List<String> getSkippedWindowReasons() { return new ArrayList<>(skippedWindowReasons); }
 
     /** Mean forward/backward/optimizer durations (ms) for the last train() run, or zeros. */
     public double[] getPhaseDurationsMs() {
@@ -462,6 +482,8 @@ public class EvoLlmTrainer {
         backwardNanosTotal = 0L;
         optimizerNanosTotal = 0L;
         optimizerStepsExecuted = 0L;
+        skippedWindows = 0L;
+        skippedWindowReasons.clear();
         result.getMetadata().put("executionDevice", actualDevice);
         result.getMetadata().put("backend", backendName);
         result.getMetadata().put("hostCores", hostCores);
@@ -621,7 +643,19 @@ public class EvoLlmTrainer {
                         }
                     }
 
-                    if (windowValidTokens == 0) continue;
+                    if (windowValidTokens == 0) {
+                        skippedWindows++;
+                        String reason = String.format(
+                                "epoch=%d batches[%d..%d] have no valid loss positions (all positions masked)",
+                                epoch + 1, bIdx, Math.min(bIdx + accumulationSteps, batches.size()));
+                        if (skippedWindowReasons.size() < 256) {
+                            skippedWindowReasons.add(reason);
+                        }
+                        for (ProgressListener listener : progressListeners) {
+                            listener.onSkippedBatch(skippedWindows, reason);
+                        }
+                        continue;
+                    }
 
                     optStep++;
                     float currentLr = computeScheduledLr(optStep, totalOptimizationSteps, warmupSteps);
@@ -802,6 +836,7 @@ public class EvoLlmTrainer {
         result.getMetadata().put("backwardMs", backwardNanosTotal / 1_000_000.0);
         result.getMetadata().put("optimizerMs", optimizerNanosTotal / 1_000_000.0);
         result.getMetadata().put("optimizerSteps", optimizerStepsExecuted);
+        result.getMetadata().put("skippedWindows", skippedWindows);
         System.out.printf("[EVO Trainer] Device=%s backend=%s | forward=%.1f ms backward=%.1f ms optimizer=%.1f ms (steps=%d) | %.1f tok/s%n",
                 actualDevice, backendName,
                 forwardNanosTotal / 1_000_000.0, backwardNanosTotal / 1_000_000.0,

@@ -42,7 +42,8 @@ public final class CudaDevice implements AutoCloseable {
     private final MethodHandle cuInit, cuDeviceGet, cuDeviceGetName, cuDeviceGetAttribute,
             cuCtxCreate, cuCtxDestroy, cuCtxSetCurrent, cuMemAlloc, cuMemFree, cuMemcpyHtoD, cuMemcpyDtoH,
             cuModuleLoadData, cuModuleGetFunction, cuLaunchKernel, cuCtxSynchronize,
-            cuMemGetInfo, cuMemGetInfo_v2, cuDeviceTotalMem_v2, cuGetErrorString;
+            cuMemGetInfo, cuMemGetInfo_v2, cuDeviceTotalMem_v2, cuGetErrorString,
+            cuEventCreate, cuEventRecord, cuEventElapsedTime, cuEventDestroy;
 
     // NVRTC method handles.
     private final MethodHandle nvrtcCreateProgram, nvrtcCompileProgram, nvrtcGetPTXSize,
@@ -131,6 +132,10 @@ public final class CudaDevice implements AutoCloseable {
         cuMemGetInfo_v2 = downOrNull(cuda, "cuMemGetInfo_v2", I32, I32, ADDR, ADDR, ADDR);
         cuDeviceTotalMem_v2 = downOrNull(cuda, "cuDeviceTotalMem_v2", I32, ADDR, I32);
         cuGetErrorString = down(cuda, "cuGetErrorString", I32, I32, ADDR);
+        cuEventCreate = down(cuda, "cuEventCreate", I32, ADDR, I32);
+        cuEventRecord = down(cuda, "cuEventRecord", I32, I64, I64);
+        cuEventElapsedTime = down(cuda, "cuEventElapsedTime", I32, ADDR, I64, I64);
+        cuEventDestroy = down(cuda, "cuEventDestroy", I32, I64);
 
         nvrtcCreateProgram = down(nvrtc, "nvrtcCreateProgram", I32, ADDR, ADDR, ADDR, I32, ADDR, ADDR);
         nvrtcCompileProgram = down(nvrtc, "nvrtcCompileProgram", I32, ADDR, I32, ADDR);
@@ -376,6 +381,43 @@ public final class CudaDevice implements AutoCloseable {
     public void synchronize() {
         ensureContext();
         check((int) invoke(cuCtxSynchronize), "cuCtxSynchronize");
+    }
+
+    /**
+     * Creates a CUDA event for GPU-side timing. Events record timestamps on the
+     * device stream, so elapsed-time measurements between two events reflect actual
+     * kernel execution time rather than host submission latency.
+     */
+    public long createEvent() {
+        ensureContext();
+        MemorySegment ev = arena.allocate(8);
+        check((int) invoke(cuEventCreate, ev, 0), "cuEventCreate");
+        return ev.get(I64, 0);
+    }
+
+    /** Records {@code event} on the current (default) stream. */
+    public void recordEvent(long event) {
+        if (event == 0) return;
+        ensureContext();
+        check((int) invoke(cuEventRecord, event, 0L), "cuEventRecord");
+    }
+
+    /**
+     * Returns the elapsed time in milliseconds between two events recorded on the same
+     * stream. Both events must have completed (call {@link #synchronize()} first).
+     */
+    public float eventElapsedMs(long startEvent, long endEvent) {
+        ensureContext();
+        MemorySegment ms = arena.allocate(4);
+        check((int) invoke(cuEventElapsedTime, ms, startEvent, endEvent), "cuEventElapsedTime");
+        return ms.get(ValueLayout.JAVA_FLOAT, 0);
+    }
+
+    /** Destroys a CUDA event previously created by {@link #createEvent()}. */
+    public void destroyEvent(long event) {
+        if (event == 0) return;
+        ensureContext();
+        invoke(cuEventDestroy, event);
     }
 
     /**

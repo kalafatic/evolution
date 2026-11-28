@@ -3,12 +3,16 @@ package eu.kalafatic.evolution.forge.trainer.device;
 import eu.kalafatic.evolution.forge.data.api.TrainingSample;
 import eu.kalafatic.evolution.forge.math.api.Tensor;
 import eu.kalafatic.evolution.forge.model.llm.EvoLlmModel;
+import eu.kalafatic.evolution.forge.trainer.api.TrainingCheckpoint;
 import eu.kalafatic.evolution.forge.trainer.impl.llm.EvoLlmTrainer;
 import eu.kalafatic.evolution.gpu.trainer.GpuTrainingEngine;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 
 /**
@@ -41,14 +45,19 @@ public class GpuTrainingAdapter {
     private int microBatchSize = 4;
     private int accumulationSteps = 2;
     private long baseSeed = 42L;
+    private float validationSplitRatio = 0.1f;
     private volatile boolean stopRequested = false;
-    private EvoLlmTrainer.ProgressListener progressListener;
+    private final List<EvoLlmTrainer.ProgressListener> progressListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
     private String lastFailureReason;
     private long forwardNanos;
     private long backwardNanos;
     private long optimizerNanos;
     private long optimizerStepsExecuted;
     private long transferNanos;
+    private int skippedWindows;
+    private final List<String> skippedWindowReasons = new ArrayList<>();
+    private TrainingCheckpoint resumeCheckpoint;
+    private float currentLr = initialLr;
 
     public GpuTrainingAdapter(EvoLlmModel model) {
         if (model == null) {
@@ -86,8 +95,107 @@ public class GpuTrainingAdapter {
         this.baseSeed = seed;
     }
 
+    /**
+     * Controls the internal train/validation split performed by this adapter. When the
+     * caller has already split the dataset (e.g. candidate screening pre-splits 80/20 and
+     * evaluates validation externally), set this to {@code 0.0f} so every provided sample
+     * is used for training and no sample is silently re-held-out. Default {@code 0.1f}
+     * preserves the standalone behaviour of {@link EvoLlmTrainer}.
+     */
+    public void setValidationSplitRatio(float ratio) {
+        this.validationSplitRatio = Math.max(0.0f, Math.min(0.5f, ratio));
+    }
+
+    public float getValidationSplitRatio() {
+        return validationSplitRatio;
+    }
+
+    /**
+     * Runs the native GPU calibration benchmark against the adapter's actual model
+     * configuration and the requested sequence length / batch / accumulation. The result
+     * reports measured forward/backward/optimizer timings, throughput and peak memory, and
+     * can be reused via its hardware+workload fingerprint for an initial ETA.
+     */
+    public eu.kalafatic.evolution.gpu.trainer.GpuCalibrationResult calibrate(
+            int sequenceLength, int batchSize, int accumulationSteps, int warmupSteps, int measuredSteps) {
+        eu.kalafatic.evolution.gpu.trainer.GpuCalibrationBenchmark.Config cfg =
+                new eu.kalafatic.evolution.gpu.trainer.GpuCalibrationBenchmark.Config();
+        cfg.engine = gpuCfg;
+        cfg.sequenceLength = sequenceLength;
+        cfg.configuredBatchSize = batchSize;
+        cfg.accumulationSteps = accumulationSteps;
+        cfg.warmupSteps = warmupSteps;
+        cfg.measuredSteps = measuredSteps;
+        cfg.seed = baseSeed;
+        return new eu.kalafatic.evolution.gpu.trainer.GpuCalibrationBenchmark().calibrate(cfg);
+    }
+
+    /**
+     * Configures a checkpoint to resume from. When set, the next {@link #train} call
+     * restores model weights, AdamW moments and the optimizer step counter from the
+     * checkpoint before continuing (epoch-granularity, matching {@link EvoLlmTrainer}).
+     */
+    public void setResumeCheckpoint(TrainingCheckpoint checkpoint) {
+        this.resumeCheckpoint = checkpoint;
+    }
+
+    public TrainingCheckpoint getResumeCheckpoint() {
+        return resumeCheckpoint;
+    }
+
+    /**
+     * Captures the complete GPU training state into a {@link TrainingCheckpoint} using the
+     * existing checkpoint infrastructure: model weights, AdamW first/second moments
+     * (downloaded from device at the end of the last {@link #train} run), optimizer step
+     * counter, learning rate, seed, dataset fingerprint and tokenizer vocabulary.
+     */
+    public TrainingCheckpoint captureCheckpoint(String runId, String modelName, int completedEpochs,
+                                                float lastTrainLoss, float lastValLoss,
+                                                String datasetFingerprint, Map<String, Integer> vocab) {
+        List<Tensor> params = model.parameters();
+        Map<String, float[]> mMap = new HashMap<>();
+        Map<String, float[]> vMap = new HashMap<>();
+        int off = 0;
+        for (int i = 0; i < params.size(); i++) {
+            int len = params.get(i).getData().length;
+            if (lastMomentsM != null && off + len <= lastMomentsM.length) {
+                mMap.put("p_" + i, Arrays.copyOfRange(lastMomentsM, off, off + len));
+                vMap.put("p_" + i, Arrays.copyOfRange(lastMomentsV, off, off + len));
+            }
+            off += len;
+        }
+        return TrainingCheckpoint.capture(runId, modelName, model, completedEpochs,
+                stepCountSnapshot, lastTrainLoss, lastValLoss, currentLr, baseSeed,
+                datasetFingerprint, mMap, vMap, vocab, lastProcessedTokens);
+    }
+
+    private long lastProcessedTokens = 0;
+    private int stepCountSnapshot = 0;
+    private float[] lastMomentsM;
+    private float[] lastMomentsV;
+    private long processedTokensTotal = 0;
+
     public void setProgressListener(EvoLlmTrainer.ProgressListener listener) {
-        this.progressListener = listener;
+        this.progressListeners.clear();
+        if (listener != null) {
+            this.progressListeners.add(listener);
+        }
+    }
+
+    public void addProgressListener(EvoLlmTrainer.ProgressListener listener) {
+        if (listener != null && !this.progressListeners.contains(listener)) {
+            this.progressListeners.add(listener);
+        }
+    }
+
+    public void removeProgressListener(EvoLlmTrainer.ProgressListener listener) {
+        if (listener != null) {
+            this.progressListeners.remove(listener);
+        }
+    }
+
+    public int getProgressListenerCount() {
+        return this.progressListeners.size();
     }
 
     public void requestStop() {
@@ -141,6 +249,16 @@ public class GpuTrainingAdapter {
         return transferNanos;
     }
 
+    /** Number of gradient-accumulation windows skipped because they contained no valid loss positions. */
+    public int getSkippedWindows() {
+        return skippedWindows;
+    }
+
+    /** Human-readable reasons for skipped windows (e.g. all positions masked). */
+    public List<String> getSkippedWindowReasons() {
+        return new ArrayList<>(skippedWindowReasons);
+    }
+
     // ------------------------------------------------------------------
     // Weight transfer (EvoLlmModel <-> GPU flat layout)
     // ------------------------------------------------------------------
@@ -186,6 +304,9 @@ public class GpuTrainingAdapter {
         lastFailureReason = null;
         forwardNanos = backwardNanos = optimizerNanos = transferNanos = 0;
         optimizerStepsExecuted = 0;
+        skippedWindows = 0;
+        skippedWindowReasons.clear();
+        processedTokensTotal = 0;
 
         if (samples == null || samples.isEmpty()) {
             return;
@@ -194,7 +315,7 @@ public class GpuTrainingAdapter {
         List<TrainingSample> dataset = new ArrayList<>(samples);
         Collections.shuffle(dataset, new Random(baseSeed));
 
-        int valCount = (int) (dataset.size() * 0.1);
+        int valCount = (int) (dataset.size() * validationSplitRatio);
         List<TrainingSample> trainSamples = new ArrayList<>(
                 dataset.subList(0, Math.max(1, dataset.size() - valCount)));
         List<TrainingSample> valSamples = valCount > 0
@@ -210,11 +331,43 @@ public class GpuTrainingAdapter {
         try (GpuTrainingEngine.Session session = new GpuTrainingEngine(gpuCfg).openSession(gpuCfg)) {
             long tTransfer = System.nanoTime();
             float[] flat = flattenWeights();
-            session.loadWeights(flat);
+
+            // Resume: restore weights + AdamW moments + step counter from the checkpoint
+            // before continuing, so a resumed run does not silently restart from init.
+            int startEpoch = 0;
+            if (resumeCheckpoint != null) {
+                resumeCheckpoint.validateCompatibility(model);
+                Map<String, float[]> restoredM = new HashMap<>();
+                Map<String, float[]> restoredV = new HashMap<>();
+                resumeCheckpoint.restoreInto(model, restoredM, restoredV);
+                flat = flattenWeights(); // model now holds restored weights
+                float[] flatM = new float[flat.length];
+                float[] flatV = new float[flat.length];
+                int off = 0;
+                List<Tensor> params = model.parameters();
+                for (int i = 0; i < params.size(); i++) {
+                    int len = params.get(i).getData().length;
+                    float[] m = restoredM.get("p_" + i);
+                    float[] v = restoredV.get("p_" + i);
+                    if (m != null) System.arraycopy(m, 0, flatM, off, len);
+                    if (v != null) System.arraycopy(v, 0, flatV, off, len);
+                    off += len;
+                }
+                session.loadWeights(flat);
+                session.loadMoments(flatM, flatV);
+                session.setStepCount((int) resumeCheckpoint.getTotalOptimizerSteps());
+                startEpoch = resumeCheckpoint.getCompletedEpochs();
+                lossHistory.add((double) resumeCheckpoint.getLastTrainLoss());
+                lastProcessedTokens = resumeCheckpoint.getProcessedTokens();
+            } else {
+                session.loadWeights(flat);
+            }
             transferNanos += (System.nanoTime() - tTransfer);
 
-            int optStep = 0;
-            for (int epoch = 0; epoch < epochs && !stopRequested; epoch++) {
+            GpuTrainingEngine.Session.Timings timings = new GpuTrainingEngine.Session.Timings();
+
+            int optStep = resumeCheckpoint != null ? (int) resumeCheckpoint.getTotalOptimizerSteps() : 0;
+            for (int epoch = startEpoch; epoch < epochs && !stopRequested; epoch++) {
                 List<TrainingSample> epochSamples = new ArrayList<>(canonicalOrder);
                 Collections.shuffle(epochSamples, new Random(baseSeed + epoch + 1));
 
@@ -234,29 +387,34 @@ public class GpuTrainingAdapter {
                         }
                     }
                     if (windowTokens == 0) {
+                        skippedWindows++;
+                        String reason = String.format(
+                                "epoch=%d samples[%d..%d] have no valid loss positions (all positions masked)",
+                                epoch + 1, i, end);
+                        skippedWindowReasons.add(reason);
+                        for (EvoLlmTrainer.ProgressListener listener : progressListeners) {
+                            listener.onSkippedBatch(skippedWindows, reason);
+                        }
                         continue;
                     }
 
                     optStep++;
                     float lr = computeScheduledLr(optStep, totalSteps, warmupSteps);
                     session.setLearningRate(lr);
+                    currentLr = lr;
 
                     double windowLoss = 0.0;
-                    long fwdNanos = 0;
-                    long bwdNanos = 0;
                     for (int j = i; j < end; j++) {
                         TrainingSample s = epochSamples.get(j);
                         float[] mask = lossMaskToFloat(s.lossMask);
                         int t = s.inputIds.length;
-                        long f0 = System.nanoTime();
-                        float raw = session.accumulate(s.inputIds, s.labels, mask, t, (float) windowTokens);
-                        long f1 = System.nanoTime();
-                        fwdNanos += (f1 - f0);
-                        bwdNanos += (f1 - f0); // forward+backward happen together inside accumulate()
+                        timings.forwardNanos = 0;
+                        timings.backwardNanos = 0;
+                        float raw = session.accumulate(s.inputIds, s.labels, mask, t, (float) windowTokens, timings);
+                        forwardNanos += timings.forwardNanos;
+                        backwardNanos += timings.backwardNanos;
                         windowLoss += raw;
                     }
-                    forwardNanos += fwdNanos;
-                    backwardNanos += bwdNanos;
 
                     long o0 = System.nanoTime();
                     session.optimizerStep();
@@ -265,10 +423,11 @@ public class GpuTrainingAdapter {
 
                     epochTotalLoss += windowLoss;
                     epochValidTokens += windowTokens;
+                    processedTokensTotal += windowTokens;
 
                     double avgWindowLoss = windowValidLoss(windowLoss, windowTokens);
-                    if (progressListener != null) {
-                        progressListener.onProgressMetrics(epoch, epochs, optStep, totalSteps,
+                    for (EvoLlmTrainer.ProgressListener listener : progressListeners) {
+                        listener.onProgressMetrics(epoch, epochs, optStep, totalSteps,
                                 epochValidTokens, (long) trainSamples.size() * 1, 0.0, 0.0, 0.0, avgWindowLoss, lr);
                     }
                 }
@@ -279,9 +438,19 @@ public class GpuTrainingAdapter {
                 model.getTrainingState().setStep(optStep);
                 model.getTrainingState().setLastLoss((float) avgTrainLoss);
 
-                double valLoss = valSamples.isEmpty() ? Double.NaN : evaluateValidation(valSamples);
-                if (progressListener != null) {
-                    progressListener.onEpochCompleted(epoch + 1, epochs, avgTrainLoss, valLoss,
+                // Download current device weights into the CPU model BEFORE evaluating
+                // validation so the validation loss reflects the actual trained state,
+                // not the stale pre-training weights (previously identical every epoch).
+                double valLoss = Double.NaN;
+                if (!valSamples.isEmpty()) {
+                    long tDownload = System.nanoTime();
+                    session.downloadWeights(flat);
+                    restoreWeights(flat);
+                    transferNanos += (System.nanoTime() - tDownload);
+                    valLoss = evaluateValidation(valSamples);
+                }
+                for (EvoLlmTrainer.ProgressListener listener : progressListeners) {
+                    listener.onEpochCompleted(epoch + 1, epochs, avgTrainLoss, valLoss,
                             (System.nanoTime() - epochStart) / 1_000_000L);
                 }
             }
@@ -289,6 +458,15 @@ public class GpuTrainingAdapter {
             long tDownload = System.nanoTime();
             session.downloadWeights(flat);
             restoreWeights(flat);
+            // Persist the final optimizer moments and step counter so a later
+            // captureCheckpoint() can serialize the complete GPU training state.
+            if (lastMomentsM == null || lastMomentsM.length != flat.length) {
+                lastMomentsM = new float[flat.length];
+                lastMomentsV = new float[flat.length];
+            }
+            session.downloadMoments(lastMomentsM, lastMomentsV);
+            stepCountSnapshot = session.getStepCount();
+            lastProcessedTokens = processedTokensTotal;
             transferNanos += (System.nanoTime() - tDownload);
         } catch (Throwable t) {
             lastFailureReason = t.toString();
