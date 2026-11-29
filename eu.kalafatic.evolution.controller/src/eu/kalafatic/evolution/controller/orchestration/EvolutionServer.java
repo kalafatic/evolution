@@ -469,6 +469,14 @@ public class EvolutionServer extends NanoHTTPD {
                 return handleGetDatasetArtifacts();
             } else if (Method.GET.equals(method) && uri.startsWith("/forge/dataset/report")) {
                 return handleGetDatasetReport(session);
+            } else if (isKnownDatasetRoute(uri)) {
+                // A registered /forge/dataset/* route was reached with an unsupported
+                // HTTP method. Report 405 Method Not Allowed instead of falling through
+                // to 404 so clients can distinguish "wrong method" from "unknown route".
+                Response r = newFixedLengthResponse(Response.Status.METHOD_NOT_ALLOWED, "application/json",
+                    new JSONObject().put("error", "Method Not Allowed").put("path", uri).toString());
+                r.addHeader("Allow", allowedMethodsForDatasetRoute(uri));
+                return r;
             }
         } catch (Exception e) {
             System.err.println("[EvolutionServer] Error serving endpoint [" + method + " " + uri + "]: " + e.getMessage());
@@ -486,6 +494,28 @@ public class EvolutionServer extends NanoHTTPD {
         }
 
         return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "Not Found");
+    }
+
+    /**
+     * True when {@code uri} is one of the registered dataset routes. Used to emit a
+     * precise 405 (rather than 404) when such a route is hit with the wrong method.
+     */
+    private static boolean isKnownDatasetRoute(String uri) {
+        return "/forge/dataset/hf/preview".equals(uri)
+                || "/forge/dataset/prepare".equals(uri)
+                || "/forge/dataset/artifacts".equals(uri)
+                || uri.startsWith("/forge/dataset/generate")
+                || uri.startsWith("/forge/dataset/report");
+    }
+
+    /**
+     * Returns the {@code Allow} header value for a known dataset route.
+     */
+    private static String allowedMethodsForDatasetRoute(String uri) {
+        if ("/forge/dataset/artifacts".equals(uri) || uri.startsWith("/forge/dataset/report")) {
+            return "GET";
+        }
+        return "POST";
     }
 
     private Response handleCreateTask(IHTTPSession session) throws IOException, ResponseException {

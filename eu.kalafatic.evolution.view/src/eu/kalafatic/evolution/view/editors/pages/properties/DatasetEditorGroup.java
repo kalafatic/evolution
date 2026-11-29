@@ -996,10 +996,28 @@ public class DatasetEditorGroup extends AEvoGroup {
     }
 
     private int getServerPort() {
+        int configuredPort = 28080;
         if (orchestrator != null && orchestrator.getServerSettings() != null) {
-            return orchestrator.getServerSettings().getPort();
+            configuredPort = orchestrator.getServerSettings().getPort();
         }
-        return 28080;
+
+        java.util.List<eu.kalafatic.evolution.controller.orchestration.ServerEntry> entries;
+        try {
+            entries = eu.kalafatic.evolution.controller.orchestration.ServerManager
+                    .getInstance().getServerEntries();
+        } catch (Throwable t) {
+            entries = java.util.Collections.emptyList();
+        }
+
+        eu.kalafatic.evolution.controller.orchestration.DatasetBackendResolver.Resolution resolution =
+                eu.kalafatic.evolution.controller.orchestration.DatasetBackendResolver
+                        .resolve(configuredPort, entries);
+
+        // When no live, identity-verified EVO backend exists, fall back to the configured
+        // port. The actual request will then surface the actionable error (via the backend
+        // identity check in postHttp/getHttp), while the resolver has already logged the
+        // full diagnostic trail.
+        return resolution.isResolved() ? resolution.port : configuredPort;
     }
 
     private String getOrchestratorId() {
@@ -1607,6 +1625,7 @@ public class DatasetEditorGroup extends AEvoGroup {
         }
 
         int code = conn.getResponseCode();
+        verifyEvoBackend(conn);
         java.io.InputStream stream = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
         if (stream == null) {
             throw new Exception("HTTP error code " + code);
@@ -1637,12 +1656,39 @@ public class DatasetEditorGroup extends AEvoGroup {
         conn.setRequestMethod("GET");
         conn.setRequestProperty("x-evo-runtime", "SWT");
 
-        try (java.io.BufferedReader br = new java.io.BufferedReader(new java.io.InputStreamReader(conn.getInputStream(), java.nio.charset.StandardCharsets.UTF_8))) {
+        int code = conn.getResponseCode();
+        verifyEvoBackend(conn);
+        java.io.InputStream stream = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
+        if (stream == null) {
+            throw new Exception("HTTP error code " + code);
+        }
+
+        try (java.io.BufferedReader br = new java.io.BufferedReader(new java.io.InputStreamReader(stream, java.nio.charset.StandardCharsets.UTF_8))) {
             StringBuilder sb = new StringBuilder();
             String line;
             while ((line = br.readLine()) != null) sb.append(line).append("\n");
             return sb.toString();
         }
+    }
+
+    /**
+     * Confirms that the HTTP responder is the EVO backend and not an unrelated process
+     * that happens to occupy the configured port. The embedded EvolutionServer always
+     * emits {@code X-EVO-Application: evolution}; a missing or different value means the
+     * request reached a foreign server (e.g. a UI server squatting on the EVO port) and
+     * the caller should be told that, instead of a misleading HTTP status.
+     */
+    private void verifyEvoBackend(java.net.HttpURLConnection conn) throws Exception {
+        String app = conn.getHeaderField("X-EVO-Application");
+        if (app != null && "evolution".equalsIgnoreCase(app.trim())) {
+            return;
+        }
+        String server = conn.getHeaderField("Server");
+        String detail = (server != null && !server.trim().isEmpty())
+                ? "An unrelated service (Server: " + server + ") is answering on this port."
+                : "No EVO backend identity header was returned.";
+        throw new Exception("The EVO backend is not reachable on this port. " + detail
+                + " Start the EVO server or free the configured EVO HTTP port (see Server Manager).");
     }
 
     private void handleAddFileSource() {

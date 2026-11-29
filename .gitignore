@@ -10,3 +10,7 @@ partial_build_output.txt
 final_build_output.txt
 .m2/
 evolution.db
+audit_trail.jsonl
+evo_ready.txt
+logs_archived_*.zip
+session_*.log.0
