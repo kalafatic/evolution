@@ -25,6 +25,7 @@ Require-Bundle: org.eclipse.core.runtime,
  eu.kalafatic.evolution.forge.agent.api
 Export-Package: eu.kalafatic.evolution.forge.controller.api,
  eu.kalafatic.evolution.forge.controller.bridge,
+ eu.kalafatic.evolution.forge.controller.diagnostics,
  eu.kalafatic.evolution.forge.controller.impl,
  eu.kalafatic.evolution.forge.controller.repository,
  eu.kalafatic.evolution.forge.controller.service,

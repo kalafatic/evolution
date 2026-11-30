@@ -14,6 +14,8 @@ import org.json.JSONObject;
 import eu.kalafatic.evolution.controller.workflow.RuntimeEvent;
 import eu.kalafatic.evolution.controller.workflow.RuntimeEventBus;
 import eu.kalafatic.evolution.controller.workflow.RuntimeEventType;
+import eu.kalafatic.evolution.forge.controller.diagnostics.ForgeDiagnostic;
+import eu.kalafatic.evolution.forge.controller.diagnostics.ForgeDiagnosticSeverity;
 import eu.kalafatic.evolution.model.orchestration.ForgeSession;
 import eu.kalafatic.evolution.model.orchestration.ForgeStatus;
 import eu.kalafatic.evolution.model.orchestration.OrchestrationFactory;
@@ -41,14 +43,16 @@ public class ForgeSessionManager {
             json.put("timestamp", timestamp);
             json.put("epoch", epoch);
             json.put("step", step);
-            json.put("loss", Math.round(loss * 10000.0) / 10000.0);
-            json.put("valLoss", Math.round(valLoss * 10000.0) / 10000.0);
-            json.put("perplexity", Math.round(perplexity * 10000.0) / 10000.0);
-            json.put("tokensPerSec", Math.round(tokensPerSec * 10.0) / 10.0);
-            json.put("stepsPerSec", Math.round(stepsPerSec * 100.0) / 100.0);
-            json.put("ramMb", Math.round(ramMb));
-            json.put("cpuPct", Math.round(cpuPct * 10.0) / 10.0);
-            json.put("learningRate", learningRate);
+            // Non-finite metrics are omitted (never coerced to zero) so a failed run
+            // cannot corrupt JSON serialization with NaN/Infinity.
+            putFinite(json, "loss", loss);
+            putFinite(json, "valLoss", valLoss);
+            putFinite(json, "perplexity", perplexity);
+            putFinite(json, "tokensPerSec", tokensPerSec);
+            putFinite(json, "stepsPerSec", stepsPerSec);
+            putFinite(json, "ramMb", ramMb);
+            putFinite(json, "cpuPct", cpuPct);
+            putFiniteOr(json, "learningRate", learningRate, -1.0);
             json.put("skippedBatches", skippedBatches);
             return json;
         }
@@ -89,6 +93,22 @@ public class ForgeSessionManager {
             json.put("message", message);
             return json;
         }
+    }
+
+    /**
+     * Puts a finite, rounded value into a JSON object, omitting the key entirely when the
+     * value is NaN or Infinity (never coercing it to zero). Uses {@link Double#isFinite}.
+     */
+    private static void putFinite(org.json.JSONObject json, String key, double v) {
+        if (Double.isFinite(v)) {
+            json.put(key, Math.round(v * 10000.0) / 10000.0);
+        }
+    }
+
+    /** Puts {@code v} (or {@code fallback} when non-finite) into a JSON object. */
+    private static void putFiniteOr(org.json.JSONObject json, String key, double v, double fallback) {
+        double out = Double.isFinite(v) ? v : fallback;
+        json.put(key, Math.round(out * 10000.0) / 10000.0);
     }
 
     public static class TrainingTelemetry {
@@ -258,20 +278,22 @@ public class ForgeSessionManager {
             json.put("totalSamples", totalSamples);
             json.put("processedTokens", processedTokens);
             json.put("totalTokens", totalTokens);
-            json.put("currentLoss", Math.round(currentLoss * 10000.0) / 10000.0);
-            json.put("valLoss", Math.round(valLoss * 10000.0) / 10000.0);
-            json.put("bestValLoss", bestValLoss == Double.MAX_VALUE ? 0.0 : Math.round(bestValLoss * 10000.0) / 10000.0);
-            json.put("perplexity", Math.round(perplexity * 10000.0) / 10000.0);
-            json.put("validationPerplexity", Math.round(valPerplexity * 10000.0) / 10000.0);
+            // Non-finite metrics are omitted (never coerced to zero) so NaN/Infinity can
+            // never reach JSON serialization, even after a failed or diverged run.
+            putFinite(json, "currentLoss", currentLoss);
+            putFinite(json, "valLoss", valLoss);
+            putFiniteOr(json, "bestValLoss", bestValLoss == Double.MAX_VALUE ? 0.0 : bestValLoss, 0.0);
+            putFinite(json, "perplexity", perplexity);
+            putFinite(json, "validationPerplexity", valPerplexity);
             json.put("skippedBatches", skippedBatches);
-            json.put("tokensPerSec", Math.round(tokensPerSec * 10.0) / 10.0);
-            json.put("stepsPerSec", Math.round(stepsPerSec * 100.0) / 100.0);
-            json.put("estimatedRemainingSeconds", Math.round(estimatedRemainingSeconds));
-            json.put("initialEtaSeconds", Math.round(initialEtaSeconds));
+            putFinite(json, "tokensPerSec", tokensPerSec);
+            putFinite(json, "stepsPerSec", stepsPerSec);
+            putFiniteOr(json, "estimatedRemainingSeconds", estimatedRemainingSeconds, -1.0);
+            putFiniteOr(json, "initialEtaSeconds", initialEtaSeconds, -1.0);
             json.put("etaConfidence", etaConfidence);
-            json.put("ramUsedMb", Math.round(ramUsedMb));
-            json.put("ramTotalMb", Math.round(ramTotalMb));
-            json.put("cpuPercent", Math.round(cpuPercent * 10.0) / 10.0);
+            putFinite(json, "ramUsedMb", ramUsedMb);
+            putFinite(json, "ramTotalMb", ramTotalMb);
+            putFinite(json, "cpuPercent", cpuPercent);
             json.put("gpuStatus", gpuStatus);
             json.put("lastEventMessage", lastEventMessage);
 
@@ -286,13 +308,13 @@ public class ForgeSessionManager {
             json.put("progressPercent", progressPercent);
 
             // UI-compatible aliases (renderer.js field names) derived from the same measured values.
-            json.put("trainingLoss", Math.round(currentLoss * 10000.0) / 10000.0);
-            json.put("validationLoss", Math.round(valLoss * 10000.0) / 10000.0);
-            json.put("stepsPerSecond", Math.round(stepsPerSec * 100.0) / 100.0);
-            json.put("estimatedRemainingMillis", Math.round(estimatedRemainingSeconds * 1000.0));
+            putFinite(json, "trainingLoss", currentLoss);
+            putFinite(json, "validationLoss", valLoss);
+            putFinite(json, "stepsPerSecond", stepsPerSec);
+            putFiniteOr(json, "estimatedRemainingMillis", estimatedRemainingSeconds * 1000.0, -1.0);
             // learningRate is reported only when the optimizer has published it;
             // otherwise an honest -1 (unavailable) marker.
-            json.put("learningRate", learningRate);
+            putFiniteOr(json, "learningRate", learningRate, -1.0);
 
             org.json.JSONArray histArr = new org.json.JSONArray();
             synchronized (history) {
@@ -1488,6 +1510,34 @@ public class ForgeSessionManager {
             }
         }
         persistSessionState(key);
+    }
+
+    /**
+     * Emits a {@link ForgeDiagnostic} into the session's Training Monitor log stream and the
+     * runtime event bus, so a resource/execution failure is visible to the user rather than
+     * being confined to technical logs. The diagnostic's global session id is populated from
+     * the resolved session and the diagnostic object is returned for chaining.
+     */
+    public ForgeDiagnostic emitDiagnostic(String sessionId, ForgeDiagnostic diagnostic) {
+        if (sessionId == null || diagnostic == null) return diagnostic;
+        ForgeSession s = findSessionById(sessionId);
+        if (s == null) s = findSession(sessionId);
+        String key = s != null ? s.getSessionId() : sessionId;
+
+        diagnostic.globalSessionId = key;
+        TrainingTelemetry telemetry = getTelemetry(key);
+        if (telemetry != null) {
+            String level = diagnostic.severity == ForgeDiagnosticSeverity.ERROR ? "ERROR"
+                    : (diagnostic.severity == ForgeDiagnosticSeverity.WARNING ? "WARN" : "INFO");
+            telemetry.addLog(level, diagnostic.title + " — " + diagnostic.explanation);
+            if (diagnostic.recommendedAction != null) {
+                telemetry.addLog("INFO", "Recommended recovery: " + diagnostic.recommendedAction.getLabel());
+            }
+        }
+        if (s != null && diagnostic.severity == ForgeDiagnosticSeverity.ERROR) {
+            publishEvent(s, RuntimeEventType.FORGE_TRAINING_FAILED, diagnostic.category.name());
+        }
+        return diagnostic;
     }
 
     public boolean requestFinish(String sessionId) {

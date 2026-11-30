@@ -1393,9 +1393,13 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		}
 
 		if (lossHist != null && !lossHist.isEmpty()) {
+			// NaN/Inf must never reach JSON serialization: skip non-finite entries
+			// (never coerce them to zero) so a failed run cannot corrupt uiState.
 			org.json.JSONArray lossArr = new org.json.JSONArray();
 			for (Double l : lossHist) {
-				lossArr.put(l);
+				if (l != null && Double.isFinite(l)) {
+					lossArr.put(l);
+				}
 			}
 			eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager.getInstance().updateUiState(context.getSessionId(), "lossHistory", lossArr.toString());
 		}
@@ -1963,7 +1967,9 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			if (candLossHist != null && !candLossHist.isEmpty()) {
 				org.json.JSONArray lossArr = new org.json.JSONArray();
 				for (Double l : candLossHist) {
-					lossArr.put(l);
+					if (l != null && Double.isFinite(l)) {
+						lossArr.put(l);
+					}
 				}
 				eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager.getInstance().updateUiState(context.getSessionId(), "lossHistory", lossArr.toString());
 			}

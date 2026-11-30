@@ -302,6 +302,7 @@ public class GpuTrainingAdapter {
     public void train(List<TrainingSample> samples, int epochs) {
         lossHistory.clear();
         lastFailureReason = null;
+        lastFailureWasOom = false;
         forwardNanos = backwardNanos = optimizerNanos = transferNanos = 0;
         optimizerStepsExecuted = 0;
         skippedWindows = 0;
@@ -470,8 +471,33 @@ public class GpuTrainingAdapter {
             transferNanos += (System.nanoTime() - tDownload);
         } catch (Throwable t) {
             lastFailureReason = t.toString();
+            lastFailureWasOom = isOomError(t);
             throw new RuntimeException("EVO-CUDA training failed: " + t.getMessage(), t);
         }
+    }
+
+    private boolean lastFailureWasOom = false;
+
+    /**
+     * True when the most recent GPU training failure was a CUDA out-of-memory (or
+     * allocation) failure. Callers use this to distinguish a recoverable memory failure
+     * (which can be retried with a smaller workload or continued on CPU) from a
+     * non-recoverable execution error.
+     */
+    public boolean isOomFailure() {
+        return lastFailureWasOom;
+    }
+
+    /** Detects a CUDA OOM / allocation failure from an exception (including chained causes). */
+    public static boolean isOomError(Throwable t) {
+        for (Throwable c = t; c != null; c = c.getCause()) {
+            String m = String.valueOf(c.getMessage());
+            if (m != null && (m.contains("out of memory") || m.contains("cuMemAlloc")
+                    || m.contains("allocation") || m.contains("CUDA_ERROR_OUT_OF_MEMORY"))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static double windowValidLoss(double windowLoss, long windowTokens) {
