@@ -1055,6 +1055,77 @@ public final class GpuTrainingEngine {
             }
         }
 
+        /**
+         * Forward-only pass for validation: computes the cross-entropy loss sum for one
+         * sequence on the device WITHOUT running the backward pass. Used for validation so
+         * that evaluating the model does not allocate the large CPU-side attention
+         * activations (which would exhaust the JVM heap at long sequence lengths).
+         * Returns the raw loss sum over the valid (unmasked) positions.
+         */
+        public float forwardLoss(int[] tokens, int[] labels, float[] mask, int t) {
+            List<Long> sc = new ArrayList<>();
+            java.util.function.IntFunction<Long> s = n -> { long p = dev.alloc(n * 4L); sc.add(p); return p; };
+            try {
+                final float scale = 1.0f / (float) Math.sqrt(headDim);
+                long dTokens = s.apply(t), dLabels = s.apply(t), dMask = s.apply(t);
+                dev.memcpyHtoD(dTokens, tokens);
+                dev.memcpyHtoD(dLabels, labels);
+                dev.memcpyHtoD(dMask, mask);
+
+                long[] fX = new long[L + 1];
+                long[] fN1 = new long[L], fQ = new long[L], fK = new long[L], fV = new long[L], fAttnOut = new long[L];
+                long[] fAttnProj = new long[L], fAfterAttn = new long[L], fN2 = new long[L];
+                long[] fGate = new long[L], fUp = new long[L], fH = new long[L], fFfnOut = new long[L];
+                long[] fProbs = new long[L];
+                for (int b = 0; b < L; b++) {
+                    fN1[b] = s.apply(t * D); fQ[b] = s.apply(t * D); fK[b] = s.apply(t * D); fV[b] = s.apply(t * D);
+                    fAttnOut[b] = s.apply(t * D); fAttnProj[b] = s.apply(t * D); fAfterAttn[b] = s.apply(t * D);
+                    fN2[b] = s.apply(t * D);
+                    fGate[b] = s.apply(t * F); fUp[b] = s.apply(t * F); fH[b] = s.apply(t * F); fFfnOut[b] = s.apply(t * D);
+                    fX[b + 1] = s.apply(t * D);
+                    fProbs[b] = s.apply(H * t * t);
+                }
+                fX[0] = s.apply(t * D);
+                long dFinal = s.apply(t * D), dLogits = s.apply(t * V), dDLogits = s.apply(t * V);
+                long dLoss = s.apply(1);
+
+                mod.function("embed_fwd").launch(t * D, List.of(dW, dTokens, fX[0], t, D));
+                if (!useRoPE) mod.function("posenc_fwd").launch(t * D, List.of(fX[0], dPosEnc, t * D));
+                for (int b = 0; b < L; b++) {
+                    rmsFwd(dev, mod, fX[b], dW + offAttnNorm(b) * 4L, fN1[b], t, D);
+                    gemm(dev, mod, fN1[b], dW + offWQ(b) * 4L, fQ[b], t, D, D, 0, 0);
+                    gemm(dev, mod, fN1[b], dW + offWK(b) * 4L, fK[b], t, D, D, 0, 0);
+                    gemm(dev, mod, fN1[b], dW + offWV(b) * 4L, fV[b], t, D, D, 0, 0);
+                    if (useRoPE) {
+                        mod.function("rope_fwd").launch(t * H, List.of(fQ[b], dCos, dSin, D, H, t, 0));
+                        mod.function("rope_fwd").launch(t * H, List.of(fK[b], dCos, dSin, D, H, t, 0));
+                    }
+                    mod.function("attn_fwd").launch(t * H, List.of(fQ[b], fK[b], fV[b], fAttnOut[b], fProbs[b], t, D, H, scale));
+                    gemm(dev, mod, fAttnOut[b], dW + offWO(b) * 4L, fAttnProj[b], t, D, D, 0, 0);
+                    mod.function("addv").launch(t * D, List.of(fX[b], fAttnProj[b], fAfterAttn[b], t * D));
+                    rmsFwd(dev, mod, fAfterAttn[b], dW + offFfnNorm(b) * 4L, fN2[b], t, D);
+                    gemm(dev, mod, fN2[b], dW + offW1(b) * 4L, fGate[b], t, F, D, 0, 0);
+                    gemm(dev, mod, fN2[b], dW + offW3(b) * 4L, fUp[b], t, F, D, 0, 0);
+                    mod.function("swiglu_fwd").launch(t * F, List.of(fGate[b], fUp[b], fH[b], t * F));
+                    gemm(dev, mod, fH[b], dW + offW2(b) * 4L, fFfnOut[b], t, D, F, 0, 0);
+                    mod.function("addv").launch(t * D, List.of(fAfterAttn[b], fFfnOut[b], fX[b + 1], t * D));
+                }
+                rmsFwd(dev, mod, fX[L], dW + offOutNorm() * 4L, dFinal, t, D);
+                gemm(dev, mod, dFinal, dW + offLmHead() * 4L, dLogits, t, V, D, 0, 0);
+
+                float[] zeroOne = {0.0f};
+                dev.memcpyHtoD(dLoss, zeroOne);
+                mod.function("softmax_ce").launch(t, List.of(dLogits, dLabels, dMask, dDLogits, dLoss, t, V, 1.0f));
+
+                dev.synchronize();
+                float[] lossBuf = new float[1];
+                dev.memcpyDtoH(lossBuf, dLoss);
+                return lossBuf[0];
+            } finally {
+                for (long p : sc) dev.free(p);
+            }
+        }
+
         /** AdamW step: grad-norm clip + update + zero grads (respecting the decay mask). */
         public void optimizerStep() {
             stepCount++;

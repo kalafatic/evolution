@@ -62,6 +62,7 @@ import eu.kalafatic.evolution.forge.trainer.device.ForgeDeviceSelector;
 import eu.kalafatic.evolution.forge.trainer.device.TrainingDevice;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingWorkloadPlan;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingWorkloadPlanner;
+import eu.kalafatic.evolution.forge.trainer.api.TrainingCalibrationResult;
 import eu.kalafatic.evolution.forge.math.api.Tensor;
 import eu.kalafatic.evolution.forge.agent.export.OllamaExporter;
 
@@ -1785,22 +1786,22 @@ public class LLMDarwinEngine extends ADarwinEngine {
 	private void logCalibrationEta(GpuTrainingAdapter gpu, TrainingDevice device, int seqLen,
 			int batch, int accumulation, long totalTokens, long paramCount, String phase) {
 		if (device == TrainingDevice.CUDA && gpu != null) {
-			try {
-				eu.kalafatic.evolution.gpu.trainer.GpuCalibrationResult r =
-						gpu.calibrate(seqLen, batch, accumulation, 1, 10);
-				if (r != null && r.finite && r.tokensPerSecond > 0) {
-					eu.kalafatic.evolution.forge.controller.service.impl.agents.TrainingEtaEstimator.EtaEstimate eta =
-							eu.kalafatic.evolution.forge.controller.service.impl.agents.TrainingEtaEstimator
-									.initialEstimate(r.tokensPerSecond, totalTokens);
-					context.log(String.format(
-							"[FORGE-ETA] phase=%s basis=GPU-calibrated tokPerSec=%.1f estSeconds=%.0f confidence=%s | device=%s CC=%d.%d peakVram=%dMB",
-							phase, r.tokensPerSecond, eta.isAvailable() ? eta.remainingSeconds : -1.0,
-							eta.confidenceLabel, r.gpuName, r.computeCapabilityMajor, r.computeCapabilityMinor,
-							r.peakVramBytes / (1024 * 1024)));
-					return;
-				}
-			} catch (Throwable t) {
-				context.log("[FORGE-ETA] phase=" + phase + " basis=GPU-calibration-failed: " + t.getMessage());
+			// Backend-neutral result (no direct GPU-bundle class reference here) and a
+			// fast calibration (1 warm-up + 3 measured steps) to keep pre-training cost low.
+			TrainingCalibrationResult r = gpu.calibrate(seqLen, batch, accumulation, 1, 3);
+			if (r != null && r.finite && r.tokensPerSecond > 0) {
+				eu.kalafatic.evolution.forge.controller.service.impl.agents.TrainingEtaEstimator.EtaEstimate eta =
+						eu.kalafatic.evolution.forge.controller.service.impl.agents.TrainingEtaEstimator
+								.initialEstimate(r.tokensPerSecond, totalTokens);
+				context.log(String.format(
+						"[FORGE-ETA] phase=%s basis=GPU-calibrated tokPerSec=%.1f estSeconds=%.0f confidence=%s | device=%s CC=%d.%d peakVram=%dMB",
+						phase, r.tokensPerSecond, eta.isAvailable() ? eta.remainingSeconds : -1.0,
+						eta.confidenceLabel, r.gpuName, r.computeCapabilityMajor, r.computeCapabilityMinor,
+						r.peakVramBytes / (1024 * 1024)));
+				return;
+			}
+			if (r != null && r.error != null) {
+				context.log("[FORGE-ETA] phase=" + phase + " basis=GPU-calibration-failed: " + r.error);
 			}
 		}
 		double tokPerSec = eu.kalafatic.evolution.forge.controller.service.impl.agents.ForgeTrainingEstimationAgent

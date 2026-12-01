@@ -7,6 +7,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
@@ -97,5 +98,43 @@ public class GpuTrainingFunctionalTest {
             maxErr = Math.max(maxErr, Math.abs(gpu[i] - cpu[i]));
         }
         assertTrue("GPU forward must match CPU reference (max abs diff " + maxErr + ")", maxErr < 1e-4);
+    }
+
+    @Test
+    public void testForwardLossMatchesAccumulateLoss() {
+        Assume.assumeTrue("No CUDA device available", eu.kalafatic.evolution.gpu.cuda.CudaDevice.isAvailable());
+
+        GpuTrainingEngine.Config cfg = new GpuTrainingEngine.Config();
+        cfg.vocabSize = 64;
+        cfg.dModel = 32;
+        cfg.numHeads = 4;
+        cfg.numBlocks = 2;
+        cfg.dff = 64;
+        cfg.maxSeqLen = 32;
+        cfg.seed = 42;
+        cfg.useRoPE = true;
+
+        GpuTrainingEngine engine = new GpuTrainingEngine(cfg);
+        try (GpuTrainingEngine.Session session = engine.openSession(cfg)) {
+            session.loadWeights(engine.initWeights(cfg));
+
+            int t = 16;
+            int[] tokens = new int[t], labels = new int[t];
+            float[] mask = new float[t];
+            java.util.Random r = new java.util.Random(9);
+            for (int i = 0; i < t; i++) {
+                tokens[i] = r.nextInt(cfg.vocabSize);
+                labels[i] = (i + 1 < t) ? tokens[i + 1] : tokens[i];
+                mask[i] = (i + 1 < t) ? 1.0f : 0.0f;
+            }
+
+            float forwardLoss = session.forwardLoss(tokens, labels, mask, t);
+            // accumulate() returns the same raw softmax loss sum (normFactor only affects
+            // gradients, not the loss).
+            float accumulateLoss = session.accumulate(tokens, labels, mask, t, (float) (t - 1));
+
+            assertTrue("forward loss must be finite and positive", Double.isFinite(forwardLoss) && forwardLoss > 0);
+            assertEquals("forward-only loss must match accumulate loss", (double) forwardLoss, (double) accumulateLoss, 1e-3);
+        }
     }
 }

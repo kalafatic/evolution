@@ -3,6 +3,7 @@ package eu.kalafatic.evolution.forge.trainer.device;
 import eu.kalafatic.evolution.forge.data.api.TrainingSample;
 import eu.kalafatic.evolution.forge.math.api.Tensor;
 import eu.kalafatic.evolution.forge.model.llm.EvoLlmModel;
+import eu.kalafatic.evolution.forge.trainer.api.TrainingCalibrationResult;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingCheckpoint;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingWorkloadPlan;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingWorkloadPlanner;
@@ -131,22 +132,32 @@ public class GpuTrainingAdapter {
 
     /**
      * Runs the native GPU calibration benchmark against the adapter's actual model
-     * configuration and the requested sequence length / batch / accumulation. The result
-     * reports measured forward/backward/optimizer timings, throughput and peak memory, and
-     * can be reused via its hardware+workload fingerprint for an initial ETA.
+     * configuration and the requested sequence length / batch / accumulation, returning a
+     * backend-neutral {@link TrainingCalibrationResult} (so callers do not need a direct
+     * dependency on the GPU bundle). On any failure a non-finite result with an error is
+     * returned rather than propagating an exception.
      */
-    public eu.kalafatic.evolution.gpu.trainer.GpuCalibrationResult calibrate(
+    public TrainingCalibrationResult calibrate(
             int sequenceLength, int batchSize, int accumulationSteps, int warmupSteps, int measuredSteps) {
-        eu.kalafatic.evolution.gpu.trainer.GpuCalibrationBenchmark.Config cfg =
-                new eu.kalafatic.evolution.gpu.trainer.GpuCalibrationBenchmark.Config();
-        cfg.engine = gpuCfg;
-        cfg.sequenceLength = sequenceLength;
-        cfg.configuredBatchSize = batchSize;
-        cfg.accumulationSteps = accumulationSteps;
-        cfg.warmupSteps = warmupSteps;
-        cfg.measuredSteps = measuredSteps;
-        cfg.seed = baseSeed;
-        return new eu.kalafatic.evolution.gpu.trainer.GpuCalibrationBenchmark().calibrate(cfg);
+        try {
+            eu.kalafatic.evolution.gpu.trainer.GpuCalibrationBenchmark.Config cfg =
+                    new eu.kalafatic.evolution.gpu.trainer.GpuCalibrationBenchmark.Config();
+            cfg.engine = gpuCfg;
+            cfg.sequenceLength = sequenceLength;
+            cfg.configuredBatchSize = batchSize;
+            cfg.accumulationSteps = accumulationSteps;
+            cfg.warmupSteps = warmupSteps;
+            cfg.measuredSteps = measuredSteps;
+            cfg.seed = baseSeed;
+            eu.kalafatic.evolution.gpu.trainer.GpuCalibrationResult r =
+                    new eu.kalafatic.evolution.gpu.trainer.GpuCalibrationBenchmark().calibrate(cfg);
+            return new TrainingCalibrationResult(
+                    r.tokensPerSecond, r.forwardMs, r.backwardMs, r.optimizerMs,
+                    r.peakVramBytes, r.gpuName, r.computeCapabilityMajor, r.computeCapabilityMinor,
+                    r.confidenceLabel, r.finite, r.errors.isEmpty() ? null : String.join("; ", r.errors));
+        } catch (Throwable t) {
+            return new TrainingCalibrationResult(0.0, 0.0, 0.0, 0.0, 0L, "", 0, 0, "LOW", false, t.toString());
+        }
     }
 
     /**
@@ -458,16 +469,13 @@ public class GpuTrainingAdapter {
                 model.getTrainingState().setStep(optStep);
                 model.getTrainingState().setLastLoss((float) avgTrainLoss);
 
-                // Download current device weights into the CPU model BEFORE evaluating
-                // validation so the validation loss reflects the actual trained state,
-                // not the stale pre-training weights (previously identical every epoch).
+                // Validation runs on the device (forward-only) using the current device
+                // weights, so the validation loss reflects the trained state without
+                // allocating the large CPU-side attention activations (which exhausted the
+                // JVM heap at seqLen 1024).
                 double valLoss = Double.NaN;
                 if (!valSamples.isEmpty()) {
-                    long tDownload = System.nanoTime();
-                    session.downloadWeights(flat);
-                    restoreWeights(flat);
-                    transferNanos += (System.nanoTime() - tDownload);
-                    valLoss = evaluateValidation(valSamples);
+                    valLoss = evaluateValidationOnDevice(session, valSamples);
                 }
                 for (EvoLlmTrainer.ProgressListener listener : progressListeners) {
                     listener.onEpochCompleted(epoch + 1, epochs, avgTrainLoss, valLoss,
@@ -478,14 +486,18 @@ public class GpuTrainingAdapter {
             long tDownload = System.nanoTime();
             session.downloadWeights(flat);
             restoreWeights(flat);
-            // Persist the final optimizer moments and step counter so a later
-            // captureCheckpoint() can serialize the complete GPU training state.
-            if (lastMomentsM == null || lastMomentsM.length != flat.length) {
-                lastMomentsM = new float[flat.length];
-                lastMomentsV = new float[flat.length];
+            // Persist the optimizer moments and step counter only when checkpoint capture
+            // is actually requested. Downloading the 2x full-size moment vectors otherwise
+            // wastes ~2*sizeof(weights) of JVM heap during GPU training (the current Darwin
+            // path never captures GPU checkpoints), contributing to OutOfMemoryError.
+            if (captureCheckpointEnabled) {
+                if (lastMomentsM == null || lastMomentsM.length != flat.length) {
+                    lastMomentsM = new float[flat.length];
+                    lastMomentsV = new float[flat.length];
+                }
+                session.downloadMoments(lastMomentsM, lastMomentsV);
+                stepCountSnapshot = session.getStepCount();
             }
-            session.downloadMoments(lastMomentsM, lastMomentsV);
-            stepCountSnapshot = session.getStepCount();
             lastProcessedTokens = processedTokensTotal;
             transferNanos += (System.nanoTime() - tDownload);
         } catch (Throwable t) {
@@ -493,6 +505,18 @@ public class GpuTrainingAdapter {
             lastFailureWasOom = isOomError(t);
             throw new RuntimeException("EVO-CUDA training failed: " + t.getMessage(), t);
         }
+    }
+
+    private boolean captureCheckpointEnabled = false;
+
+    /**
+     * Enables persistence of the AdamW moment vectors at the end of {@link #train} so that
+     * {@link #captureCheckpoint} can serialize the full optimizer state. Default is
+     * {@code false} (the moments are not downloaded), which avoids a large JVM-heap
+     * allocation for training runs that never capture GPU checkpoints.
+     */
+    public void setCaptureCheckpointEnabled(boolean enabled) {
+        this.captureCheckpointEnabled = enabled;
     }
 
     private boolean lastFailureWasOom = false;
@@ -510,9 +534,13 @@ public class GpuTrainingAdapter {
     /** Detects a CUDA OOM / allocation failure from an exception (including chained causes). */
     public static boolean isOomError(Throwable t) {
         for (Throwable c = t; c != null; c = c.getCause()) {
+            if (c instanceof OutOfMemoryError) {
+                return true;
+            }
             String m = String.valueOf(c.getMessage());
-            if (m != null && (m.contains("out of memory") || m.contains("cuMemAlloc")
-                    || m.contains("allocation") || m.contains("CUDA_ERROR_OUT_OF_MEMORY"))) {
+            if (m != null && (m.contains("out of memory") || m.contains("OutOfMemory")
+                    || m.contains("cuMemAlloc") || m.contains("allocation")
+                    || m.contains("CUDA_ERROR_OUT_OF_MEMORY") || m.contains("heap space"))) {
                 return true;
             }
         }
@@ -567,5 +595,35 @@ public class GpuTrainingAdapter {
             }
         }
         return totalValid > 0 ? (totalLoss / totalValid) : 0.0;
+    }
+
+    /**
+     * Device-side validation: computes the mean per-token NLL over the validation samples
+     * using the session's forward-only loss kernel, so the model's current device weights
+     * are evaluated without touching the CPU model. This is numerically equivalent to
+     * {@link #evaluateValidation} but avoids the large CPU-side attention activations.
+     */
+    private double evaluateValidationOnDevice(GpuTrainingEngine.Session session, List<TrainingSample> valSamples) {
+        if (valSamples == null || valSamples.isEmpty()) {
+            return Double.NaN;
+        }
+        double totalLoss = 0.0;
+        long totalValid = 0;
+        for (TrainingSample s : valSamples) {
+            if (s == null || s.inputIds == null || s.inputIds.length == 0) {
+                continue;
+            }
+            float[] mask = lossMaskToFloat(s.lossMask);
+            long valid = 0;
+            for (float m : mask) {
+                if (m > 0.0f) valid++;
+            }
+            if (valid == 0) {
+                continue;
+            }
+            totalLoss += session.forwardLoss(s.inputIds, s.labels, mask, s.inputIds.length);
+            totalValid += valid;
+        }
+        return totalValid > 0 ? (totalLoss / totalValid) : Double.NaN;
     }
 }
