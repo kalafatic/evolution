@@ -42,6 +42,7 @@ import eu.kalafatic.evolution.forge.model.inference.InferenceResult;
 import eu.kalafatic.evolution.forge.model.inference.ReferenceEvoInferenceEngine;
 import eu.kalafatic.evolution.forge.model.llm.EvoLlmModel;
 import eu.kalafatic.evolution.forge.model.llm.EvoModelArtifact;
+import eu.kalafatic.evolution.forge.model.llm.ModelTimestamp;
 import eu.kalafatic.evolution.forge.model.source.ForgeModelSource;
 import eu.kalafatic.evolution.forge.model.source.ForgeModelSourceFactory;
 import eu.kalafatic.evolution.forge.model.target.EvoModelValidator;
@@ -609,7 +610,7 @@ public class ForgeOrchestratorImpl implements ForgeOrchestrator {
             job.setProgressPercent(85);
             job.setCurrentStageDescription("Serializing .evo model and GGUF exports...");
 
-            String dateVersion = new java.text.SimpleDateFormat("yyyyMMdd_HHmmss").format(new java.util.Date(timestamp));
+            String dateVersion = ModelTimestamp.format(timestamp);
             String configuredName = job.getOutputModelName();
             String modelName = (configuredName != null && !configuredName.trim().isEmpty())
                     ? sanitizeModelName(configuredName.trim())

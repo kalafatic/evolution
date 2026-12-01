@@ -51,6 +51,7 @@ import eu.kalafatic.evolution.forge.data.impl.DatasetBuilder;
 import eu.kalafatic.evolution.forge.data.impl.MarkdownCleaner;
 import eu.kalafatic.evolution.forge.model.llm.EvoLlmModel;
 import eu.kalafatic.evolution.forge.model.llm.EvoModelArtifact;
+import eu.kalafatic.evolution.forge.model.llm.ModelTimestamp;
 import eu.kalafatic.evolution.forge.model.source.ForgeModelSource;
 import eu.kalafatic.evolution.forge.model.source.ForgeModelSourceFactory;
 import eu.kalafatic.evolution.forge.model.target.ForgeTarget;
@@ -59,6 +60,8 @@ import eu.kalafatic.evolution.forge.trainer.impl.llm.EvoLlmTrainer;
 import eu.kalafatic.evolution.forge.trainer.device.GpuTrainingAdapter;
 import eu.kalafatic.evolution.forge.trainer.device.ForgeDeviceSelector;
 import eu.kalafatic.evolution.forge.trainer.device.TrainingDevice;
+import eu.kalafatic.evolution.forge.trainer.api.TrainingWorkloadPlan;
+import eu.kalafatic.evolution.forge.trainer.api.TrainingWorkloadPlanner;
 import eu.kalafatic.evolution.forge.math.api.Tensor;
 import eu.kalafatic.evolution.forge.agent.export.OllamaExporter;
 
@@ -1276,12 +1279,24 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		int microBatchSize = 4;
 		int accumulationSteps = 4;
 		int effectiveBatch = microBatchSize * accumulationSteps;
-		int finalStepsPerEpoch = Math.max(1, (samples.size() + effectiveBatch - 1) / effectiveBatch);
-		int finalTotalSteps = finalStepsPerEpoch * finalEpochs;
+		// The trainers apply a validation split internally. Compute the authoritative plan
+		// on the SAME split (10%) so planned == executed optimizer steps; this was the
+		// source of the previous 300-planned vs 270-executed discrepancy.
+		float refineValRatio = 0.1f;
+		int refineValCount = (int) (samples.size() * refineValRatio);
+		int refineTrainCount = Math.max(1, samples.size() - refineValCount);
+		List<eu.kalafatic.evolution.forge.data.api.TrainingSample> refineTrainSamples =
+				new ArrayList<>(samples.subList(0, refineTrainCount));
+		List<eu.kalafatic.evolution.forge.data.api.TrainingSample> refineValSamples = refineValCount > 0
+				? new ArrayList<>(samples.subList(refineTrainCount, samples.size()))
+				: Collections.emptyList();
+		TrainingWorkloadPlan refinePlan = TrainingWorkloadPlanner.plan(
+				refineTrainSamples, refineValSamples, microBatchSize, accumulationSteps, finalEpochs);
 
 		context.log(String.format(
-				"[FORGE-WORKLOAD-REPORT] Final Refinement Phase -> Samples: %d | SeqLen: %d | Epochs: %d | BatchSize: %d | Steps/Epoch: %d | TotalSteps: %d | EstTokenPositions: %d",
-				samples.size(), finalSeqLen, finalEpochs, effectiveBatch, finalStepsPerEpoch, finalTotalSteps, finalEstimatedTokens));
+				"[FORGE-WORKLOAD-REPORT] Final Refinement Phase -> Samples: %d (Train/Val: %d/%d) | SeqLen: %d | Epochs: %d | BatchSize: %d | Steps/Epoch: %d | TotalSteps: %d | EstTokenPositions: %d",
+				samples.size(), refineTrainCount, refineValCount,
+				finalSeqLen, finalEpochs, effectiveBatch, refinePlan.optimizerStepsPerEpoch, refinePlan.totalOptimizerSteps, finalEstimatedTokens));
 
 		// Build final model and save configuration & tokenizer
 		int dff = overallWinner.config.dff;
@@ -1289,6 +1304,9 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		overallWinner.config.vocabSize = actualVocabSize;
 		EvoLlmModel winningModel = modelSource.createOrRestoreModel(actualVocabSize, overallWinner.config.embeddingSize,
 				overallWinner.config.heads, overallWinner.config.layers, dff, finalSeqLen);
+		long refineParamCount = winningModel.parameters().stream().mapToLong(Tensor::getSize).sum();
+		context.log(String.format("[FORGE-VOCAB] Effective vocab=%d | Actual params=%d (refinement model)",
+				actualVocabSize, refineParamCount));
 
 		// Restore winning candidate weights if available and compatible
 		if (overallWinner.trainedWeights != null && !overallWinner.trainedWeights.isEmpty()) {
@@ -1316,16 +1334,19 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			// EVO-CUDA backend: train the winner on GPU; weights are restored into
 			// winningModel in place, so the subsequent *.evo export preserves them.
 			GpuTrainingAdapter gpu = new GpuTrainingAdapter(winningModel);
-			// Align the adapter's effective batch with the workload plan so the planned
-			// steps (based on microBatch x accumulation) match the executed optimizer steps.
+			// Align the adapter's effective batch and validation split with the workload plan
+			// so the planned steps and the executed optimizer steps always agree.
 			gpu.setMicroBatchSize(microBatchSize);
 			gpu.setAccumulationSteps(accumulationSteps);
+			gpu.setValidationSplitRatio(refineValRatio);
 			// Register GPU telemetry so the Forge page / Training Monitor receives the
 			// same live metrics as a CPU run (the previous GPU path published nothing).
 			eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager fsm =
 					eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager.getInstance();
 			fsm.registerActiveGpuTrainer(context.getSessionId(), gpu, false);
 			try {
+				logCalibrationEta(gpu, refineDevice, finalSeqLen, effectiveBatch, accumulationSteps,
+						refinePlan.totalValidTokens, refineParamCount, "final-refinement");
 				gpu.addProgressListener(new EvoLlmTrainer.ProgressListener() {
 					@Override
 					public void onProgress(int epoch, int totalEpochs, int sampleIndex, int totalSamples, double currentLoss) {}
@@ -1333,8 +1354,8 @@ public class LLMDarwinEngine extends ADarwinEngine {
 					@Override
 					public void onEpochCompleted(int epoch, int totalEpochs, double trainLoss, double valLoss, long durationMs) {
 						context.log(String.format(
-								"[EVO Training Progress] Global Winner Refinement - Epoch %d/%d completed in %s | Train Loss: %.4f | Val Loss: %.4f",
-								epoch, totalEpochs, eu.kalafatic.utils.time.DateUtils.formatDuration(durationMs), trainLoss, valLoss));
+								"[EVO Training Progress] Global Winner Refinement - Epoch %d/%d completed in %s | Train Loss: %.4f | Val Loss: %s",
+								epoch, totalEpochs, eu.kalafatic.utils.time.DateUtils.formatDuration(durationMs), trainLoss, fmtLoss(valLoss)));
 					}
 				});
 				gpu.train(samples, finalEpochs);
@@ -1349,11 +1370,14 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			lossHist = gpu.getLossHistory();
 		} else {
 			EvoLlmTrainer trainer = new EvoLlmTrainer(winningModel);
-			// Align the CPU trainer's micro-batch/accumulation with the workload plan.
+			// Align the CPU trainer's micro-batch/accumulation and validation split with the workload plan.
 			trainer.setMicroBatchSize(microBatchSize);
 			trainer.setAccumulationSteps(accumulationSteps);
+			trainer.setValidationSplitRatio(refineValRatio);
 			eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager.getInstance().registerActiveTrainer(context.getSessionId(), trainer);
 			try {
+				logCalibrationEta(null, refineDevice, finalSeqLen, effectiveBatch, accumulationSteps,
+						refinePlan.totalValidTokens, refineParamCount, "final-refinement");
 				// NOTE: the trainer only invokes onProgressMetrics (per optimizer
 				// step); the legacy onProgress callback is a bridge that is never
 				// fired by the training loop, so progress must be consumed here.
@@ -1379,8 +1403,8 @@ public class LLMDarwinEngine extends ADarwinEngine {
 					@Override
 					public void onEpochCompleted(int epoch, int totalEpochs, double trainLoss, double valLoss, long durationMs) {
 						context.log(String.format(
-								"[EVO Training Progress] Global Winner Refinement - Epoch %d/%d completed in %s | Train Loss: %.4f | Val Loss: %.4f",
-								epoch, totalEpochs, eu.kalafatic.utils.time.DateUtils.formatDuration(durationMs), trainLoss, valLoss));
+								"[EVO Training Progress] Global Winner Refinement - Epoch %d/%d completed in %s | Train Loss: %.4f | Val Loss: %s",
+								epoch, totalEpochs, eu.kalafatic.utils.time.DateUtils.formatDuration(durationMs), trainLoss, fmtLoss(valLoss)));
 					}
 				});
 				trainer.train(samples, finalEpochs);
@@ -1739,6 +1763,53 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		return sel.selected;
 	}
 
+	/** Computes the native model parameter count for a given vocabulary size (matching {@code EvoLlmArchitecture}). */
+	private static long parameterCountFor(int vocabSize, int dModel, int numBlocks, int dff) {
+		return (long) vocabSize * dModel
+				+ (long) numBlocks * (4L * dModel * dModel + 3L * dModel * dff + 2L * dModel)
+				+ dModel
+				+ (long) dModel * vocabSize;
+	}
+
+	/** Formats a loss metric, rendering non-finite values as "N/A" (never "NaN"). */
+	private static String fmtLoss(double v) {
+		return Double.isFinite(v) ? String.format("%.4f", v) : "N/A";
+	}
+
+	/**
+	 * Produces an initial ETA for a training phase, clearly labelled by its basis:
+	 * {@code GPU-calibrated} (native benchmark on the actual model/seqLen/batch),
+	 * {@code GPU-calibration-failed} (calibration could not run) or {@code CPU-estimated}
+	 * (analytical CPU throughput model). Never fabricates GPU numbers.
+	 */
+	private void logCalibrationEta(GpuTrainingAdapter gpu, TrainingDevice device, int seqLen,
+			int batch, int accumulation, long totalTokens, long paramCount, String phase) {
+		if (device == TrainingDevice.CUDA && gpu != null) {
+			try {
+				eu.kalafatic.evolution.gpu.trainer.GpuCalibrationResult r =
+						gpu.calibrate(seqLen, batch, accumulation, 1, 10);
+				if (r != null && r.finite && r.tokensPerSecond > 0) {
+					eu.kalafatic.evolution.forge.controller.service.impl.agents.TrainingEtaEstimator.EtaEstimate eta =
+							eu.kalafatic.evolution.forge.controller.service.impl.agents.TrainingEtaEstimator
+									.initialEstimate(r.tokensPerSecond, totalTokens);
+					context.log(String.format(
+							"[FORGE-ETA] phase=%s basis=GPU-calibrated tokPerSec=%.1f estSeconds=%.0f confidence=%s | device=%s CC=%d.%d peakVram=%dMB",
+							phase, r.tokensPerSecond, eta.isAvailable() ? eta.remainingSeconds : -1.0,
+							eta.confidenceLabel, r.gpuName, r.computeCapabilityMajor, r.computeCapabilityMinor,
+							r.peakVramBytes / (1024 * 1024)));
+					return;
+				}
+			} catch (Throwable t) {
+				context.log("[FORGE-ETA] phase=" + phase + " basis=GPU-calibration-failed: " + t.getMessage());
+			}
+		}
+		double tokPerSec = eu.kalafatic.evolution.forge.controller.service.impl.agents.ForgeTrainingEstimationAgent
+				.getInstance().getBaselineTokensPerSecond(paramCount > 0 ? paramCount : 48_923_136.0);
+		double estSeconds = tokPerSec > 0 ? totalTokens / tokPerSec : -1.0;
+		context.log(String.format("[FORGE-ETA] phase=%s basis=CPU-estimated tokPerSec=%.1f estSeconds=%.0f",
+				phase, tokPerSec, estSeconds));
+	}
+
 	private SimpleBPETokenizer trainTokenizerWithFullVocab(String corpus, int vocabSize) {
 		SimpleBPETokenizer tokenizer = new SimpleBPETokenizer();
 		tokenizer.train(corpus, vocabSize);
@@ -1844,6 +1915,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			// vocabulary produced by the actual corpus so the model embedding/output
 			// dimensions match the tokens that can actually occur. Sample token IDs are
 			// unaffected (placeholders are never emitted by encoding).
+			int presetVocabSize = config.vocabSize;
 			int actualVocabSize = tokenizer.compactToRealVocabulary();
 			config.vocabSize = actualVocabSize;
 			model = modelSource != null ? modelSource.createOrRestoreModel(actualVocabSize, config.embeddingSize, config.heads, config.layers, dff, seqLen)
@@ -1853,18 +1925,22 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			for (Tensor p : model.parameters()) {
 				paramCount += p.getData().length;
 			}
+			long presetParamCount = parameterCountFor(presetVocabSize, config.embeddingSize, config.layers, dff);
+			context.log(String.format(
+					"[FORGE-VOCAB] Preset vocab=%d (params=%d) -> Effective vocab=%d (params=%d)",
+					presetVocabSize, presetParamCount, actualVocabSize, paramCount));
 
 			int screeningEpochs = Math.min(2, Math.max(1, config.epochs));
 			int candMicroBatch = 4;
 			int candAccumulation = 2;
-			int totalMicroBatches = (trainSamples.size() + candMicroBatch - 1) / candMicroBatch;
-			int candStepsPerEpoch = Math.max(1, (totalMicroBatches + candAccumulation - 1) / candAccumulation);
-			int candTotalSteps = candStepsPerEpoch * screeningEpochs;
+			TrainingWorkloadPlan candPlan = TrainingWorkloadPlanner.plan(
+					trainSamples, valSamples, candMicroBatch, candAccumulation, screeningEpochs);
 			long candEstTokens = (long) trainSamples.size() * seqLen * screeningEpochs;
 
 			context.log(String.format(
 					"[FORGE-WORKLOAD-REPORT] Candidate Screening Phase -> Samples (Train/Val/Total): %d/%d/%d | SeqLen: %d | Epochs: %d | Steps/Epoch: %d | TotalSteps: %d | EstTokenPositions: %d",
-					trainSamples.size(), valSamples.size(), totalCount, seqLen, screeningEpochs, candStepsPerEpoch, candTotalSteps, candEstTokens));
+					trainSamples.size(), valSamples.size(), totalCount, seqLen, screeningEpochs,
+					candPlan.optimizerStepsPerEpoch, candPlan.totalOptimizerSteps, candEstTokens));
 
 			context.log(String.format("[FORGE-CANDIDATE-METRICS] VocabSize: %d | Params: %d | Samples (Train/Val/Total): %d/%d/%d | Tokens (Train/Val): %d/%d | TokPrep: %d ms | DataPrep: %d ms",
 					actualVocabSize, paramCount, trainSamples.size(), valSamples.size(), totalCount, totalTrainTokens, totalValTokens, tTokDuration, tDataDuration));
@@ -1890,6 +1966,8 @@ public class LLMDarwinEngine extends ADarwinEngine {
 						eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager.getInstance();
 				fsm.registerActiveGpuTrainer(context.getSessionId(), gpu, false);
 				try {
+					logCalibrationEta(gpu, device, seqLen, candMicroBatch * candAccumulation, candAccumulation,
+							candPlan.totalValidTokens, paramCount, "candidate-screening");
 					gpu.addProgressListener(new EvoLlmTrainer.ProgressListener() {
 						@Override
 						public void onProgress(int epoch, int totalEpochs, int sampleIndex, int totalSamples, double currentLoss) {}
@@ -1897,8 +1975,8 @@ public class LLMDarwinEngine extends ADarwinEngine {
 						@Override
 						public void onEpochCompleted(int epoch, int totalEpochs, double trainLoss, double valLoss, long durationMs) {
 							context.log(String.format(
-									"[FORGE-EPOCH] Candidate Evaluation - Epoch %d/%d completed in %s | Train Loss: %.4f | Val Loss: %.4f",
-									epoch, totalEpochs, eu.kalafatic.utils.time.DateUtils.formatDuration(durationMs), trainLoss, valLoss));
+									"[FORGE-EPOCH] Candidate Evaluation - Epoch %d/%d completed in %s | Train Loss: %.4f | Val Loss: %s",
+									epoch, totalEpochs, eu.kalafatic.utils.time.DateUtils.formatDuration(durationMs), trainLoss, fmtLoss(valLoss)));
 						}
 					});
 					if (!trainSamples.isEmpty()) {
@@ -1927,6 +2005,8 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				trainer.setAccumulationSteps(candAccumulation);
 				eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager.getInstance().registerActiveTrainer(context.getSessionId(), trainer);
 				try {
+					logCalibrationEta(null, device, seqLen, candMicroBatch * candAccumulation, candAccumulation,
+							candPlan.totalValidTokens, paramCount, "candidate-screening");
 					trainer.addProgressListener(new EvoLlmTrainer.ProgressListener() {
 						@Override
 						public void onProgress(int epoch, int totalEpochs, int sampleIndex, int totalSamples, double currentLoss) {
@@ -1942,8 +2022,8 @@ public class LLMDarwinEngine extends ADarwinEngine {
 						@Override
 						public void onEpochCompleted(int epoch, int totalEpochs, double trainLoss, double valLoss, long durationMs) {
 							context.log(String.format(
-									"[FORGE-EPOCH] Candidate Evaluation - Epoch %d/%d completed in %s | Train Loss: %.4f | Val Loss: %.4f",
-									epoch, totalEpochs, eu.kalafatic.utils.time.DateUtils.formatDuration(durationMs), trainLoss, valLoss));
+									"[FORGE-EPOCH] Candidate Evaluation - Epoch %d/%d completed in %s | Train Loss: %.4f | Val Loss: %s",
+									epoch, totalEpochs, eu.kalafatic.utils.time.DateUtils.formatDuration(durationMs), trainLoss, fmtLoss(valLoss)));
 						}
 					});
 					if (!trainSamples.isEmpty()) {
@@ -2135,8 +2215,8 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		String archSignature = String.format("v%d-e%d-l%d-h%d", winner.vocabSize, winner.embeddingSize, winner.layers,
 				winner.heads);
 
-		String timestamp = java.time.format.DateTimeFormatter.ofPattern("ddMMyy_HHmmss")
-				.format(java.time.LocalDateTime.now());
+		// Canonical model timestamp: DDMMYYYY-HHmmss (European date order, 4-digit year).
+		String timestamp = ModelTimestamp.now();
 
 		return String.format("evo-%s-%s-%s", folderName, archSignature, timestamp);
 	}

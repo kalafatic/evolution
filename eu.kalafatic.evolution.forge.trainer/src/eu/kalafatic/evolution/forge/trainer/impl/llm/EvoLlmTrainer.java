@@ -12,6 +12,8 @@ import eu.kalafatic.evolution.forge.trainer.api.TerminationReason;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingCheckpoint;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingResult;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingTerminationStatus;
+import eu.kalafatic.evolution.forge.trainer.api.TrainingWorkloadPlan;
+import eu.kalafatic.evolution.forge.trainer.api.TrainingWorkloadPlanner;
 
 import java.util.*;
 
@@ -855,6 +857,23 @@ public class EvoLlmTrainer {
         this.stopRequested = false;
         this.pauseRequested = false;
         this.abortRequested = false;
+    }
+
+    /**
+     * Computes the authoritative {@link TrainingWorkloadPlan} for a dataset using the EXACT
+     * same validation split and batching semantics as {@link #train}. The returned plan is
+     * the single source of truth for the optimizer-step count, so planned and executed steps
+     * can never diverge (except for explicitly recorded skips / early termination).
+     */
+    public TrainingWorkloadPlan planWorkload(List<TrainingSample> samples, int epochs) {
+        List<TrainingSample> dataset = new ArrayList<>(samples);
+        Collections.shuffle(dataset, new Random(baseSeed));
+        int valCount = (int) (dataset.size() * validationSplitRatio);
+        List<TrainingSample> trainSamples = new ArrayList<>(dataset.subList(0, Math.max(1, dataset.size() - valCount)));
+        List<TrainingSample> valSamples = valCount > 0
+                ? new ArrayList<>(dataset.subList(dataset.size() - valCount, dataset.size()))
+                : Collections.emptyList();
+        return TrainingWorkloadPlanner.plan(trainSamples, valSamples, microBatchSize, accumulationSteps, epochs);
     }
 
     public double processMicroBatch(TrainingBatch batch, long accumulationWindowTokens) {

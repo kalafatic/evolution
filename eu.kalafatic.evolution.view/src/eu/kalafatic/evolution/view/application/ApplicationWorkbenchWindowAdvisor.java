@@ -180,6 +180,11 @@ public class ApplicationWorkbenchWindowAdvisor extends WorkbenchWindowAdvisor im
 
 		Log.redirectSystemStreams();
 
+		// Start the default HTTP servers before any optional UI setup. A failure
+		// in the global context menu or help filter must never leave the product
+		// without its main HTTP server.
+		autoStartEvoServers();
+
 		//window = getWindowConfigurer().getWindow();
 
 		// test
@@ -203,13 +208,15 @@ public class ApplicationWorkbenchWindowAdvisor extends WorkbenchWindowAdvisor im
 //		openMultiPageEditor();
 
 		// Install Global EVO Context Menu Listener across all controls
-		eu.kalafatic.evolution.view.menu.EvoGlobalContextMenuManager.getInstance().install();
+		try {
+			eu.kalafatic.evolution.view.menu.EvoGlobalContextMenuManager.getInstance().install();
+		} catch (Throwable t) {
+			Log.log("[AUTO_SERVER_STARTUP] Global context menu install failed (server startup "
+					+ "already scheduled): " + t.getMessage());
+		}
 
 		// Family UX Standard v1.0: F1 context help mapped from the active part
 		installF1ContextHelpFilter();
-
-		// Automatic Web Server & Application Startup on standard RCP launch
-		autoStartEvoServers();
 
 		// Post-Startup Process & Memory Monitoring Report
 		logPostStartupReport();

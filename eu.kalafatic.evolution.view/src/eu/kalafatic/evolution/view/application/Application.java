@@ -50,11 +50,13 @@ public class Application implements IApplication {
 			}
 		}
 
-		// UI-mode server startup is owned exclusively by
-		// ApplicationWorkbenchWindowAdvisor.autoStartEvoServers(), which runs the full
-		// ServerManager.autoStartAll() sequence. Starting the primary server here as well
-		// created a duplicate initialization race (and, on a port conflict, duplicate
-		// conflict reports) against the same authoritative ServerManager.
+		// UI-mode server startup is normally owned by
+		// ApplicationWorkbenchWindowAdvisor.autoStartEvoServers(). A UI setup
+		// failure (context menu, help filter, perspective) must not leave the
+		// product without its main HTTP server, so the application also
+		// schedules a guarded default startup. ServerManager is idempotent and
+		// serializes startup, so both paths are safe.
+		startServersInBackground(finalPort);
 
 		Display display = PlatformUI.createDisplay();
 		try {
@@ -157,6 +159,69 @@ public class Application implements IApplication {
 			if (!display.isDisposed())
 				workbench.close();
 		});
+	}
+
+	/**
+	 * Guarantees the default server startup for a UI launch without blocking the
+	 * workbench. The workbench advisor still runs the full autoStartAll()
+	 * sequence; this guard covers the case where UI initialization fails before
+	 * that job is scheduled, and retries a transient primary-port conflict.
+	 */
+	private static void startServersInBackground(int port) {
+		Thread t = new Thread(() -> {
+			try {
+				// Give the workbench/model a moment to initialize so persisted
+				// server settings are respected.
+				Thread.sleep(5000);
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+				return;
+			}
+			ServerManager sm = ServerManager.getInstance();
+			try {
+				if (!sm.isWebServerEnabled()) {
+					sm.applyWebServerDisabledState();
+					System.out.println("[Application] EVO web server disabled by configuration "
+							+ "(webServer.enabled=false).");
+					return;
+				}
+				if (!sm.isWebServerAutoStart()) {
+					System.out.println("[Application] EVO web server auto-start disabled by "
+							+ "configuration (webServer.autoStart=false).");
+					return;
+				}
+				if (sm.isRunning(sm.getPort())) {
+					System.out.println("[Application] Primary HTTP server already running on port "
+							+ sm.getPort() + ".");
+					return;
+				}
+				System.out.println("[Application] Starting EVO HTTP servers by default...");
+				sm.autoStartAll().join();
+				for (int attempt = 0; attempt < 6 && !sm.isRunning(sm.getPort()); attempt++) {
+					if (attempt > 0) {
+						Thread.sleep(5000);
+					}
+					try {
+						sm.start(sm.getPort());
+					} catch (Throwable e) {
+						System.out.println("[Application] Primary HTTP server attempt "
+								+ (attempt + 1) + " failed: " + e.getMessage());
+					}
+				}
+				if (sm.isRunning(sm.getPort())) {
+					System.out.println("[Application] Primary HTTP server is running on port "
+							+ sm.getPort() + ".");
+				} else {
+					System.out.println("[Application] Primary HTTP server did not start on port "
+							+ sm.getPort() + ". Check the port conflict diagnostics.");
+				}
+			} catch (Throwable e) {
+				System.out.println("[Application] Default EVO server startup failed: "
+						+ e.getMessage());
+			}
+		}, "EVO-Default-Server-Start");
+		t.setDaemon(true);
+		t.start();
 	}
 
 	/**

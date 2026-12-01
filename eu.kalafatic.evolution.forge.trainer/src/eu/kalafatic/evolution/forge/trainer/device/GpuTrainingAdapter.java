@@ -4,6 +4,8 @@ import eu.kalafatic.evolution.forge.data.api.TrainingSample;
 import eu.kalafatic.evolution.forge.math.api.Tensor;
 import eu.kalafatic.evolution.forge.model.llm.EvoLlmModel;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingCheckpoint;
+import eu.kalafatic.evolution.forge.trainer.api.TrainingWorkloadPlan;
+import eu.kalafatic.evolution.forge.trainer.api.TrainingWorkloadPlanner;
 import eu.kalafatic.evolution.forge.trainer.impl.llm.EvoLlmTrainer;
 import eu.kalafatic.evolution.gpu.trainer.GpuTrainingEngine;
 
@@ -108,6 +110,23 @@ public class GpuTrainingAdapter {
 
     public float getValidationSplitRatio() {
         return validationSplitRatio;
+    }
+
+    /**
+     * Computes the authoritative {@link TrainingWorkloadPlan} for a dataset using the EXACT
+     * same validation split and batching semantics as {@link #train}, so the planned
+     * optimizer-step count and the executed step count always agree.
+     */
+    public TrainingWorkloadPlan planWorkload(List<TrainingSample> samples, int epochs) {
+        List<TrainingSample> dataset = new ArrayList<>(samples);
+        Collections.shuffle(dataset, new Random(baseSeed));
+        int valCount = (int) (dataset.size() * validationSplitRatio);
+        List<TrainingSample> trainSamples = new ArrayList<>(
+                dataset.subList(0, Math.max(1, dataset.size() - valCount)));
+        List<TrainingSample> valSamples = valCount > 0
+                ? new ArrayList<>(dataset.subList(dataset.size() - valCount, dataset.size()))
+                : Collections.emptyList();
+        return TrainingWorkloadPlanner.plan(trainSamples, valSamples, microBatchSize, accumulationSteps, epochs);
     }
 
     /**
