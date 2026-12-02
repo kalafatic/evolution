@@ -58,7 +58,13 @@ public class EvoLlmModel {
         this.architecture = Objects.requireNonNull(architecture, "architecture cannot be null");
         this.tieEmbeddings = tieEmbeddings;
 
-        this.embedding = new Embedding(architecture.getVocabSize(), architecture.getDModel());
+        // A single shared RNG keeps every parameter distinct. Previously each
+        // component constructed its own `new Random(42)`, which gave every layer
+        // byte-identical weights (effectively depth-1 capacity) and wasted early
+        // training steps breaking the symmetry.
+        Random rng = new Random(42);
+
+        this.embedding = new Embedding(architecture.getVocabSize(), architecture.getDModel(), 0, rng);
 
         if (architecture.usesRoPE()) {
             this.positionalEncoding = null;
@@ -78,7 +84,8 @@ public class EvoLlmModel {
                     architecture.getDModel(),
                     architecture.getNumHeads(),
                     architecture.getDff(),
-                    rope
+                    rope,
+                    rng
             ));
         }
 
@@ -88,7 +95,7 @@ public class EvoLlmModel {
             this.lmHead = this.embedding.getWeights();
         } else {
             this.lmHead = new SimpleTensor(architecture.getDModel(), architecture.getVocabSize());
-            initXavier(this.lmHead, architecture.getDModel(), architecture.getVocabSize());
+            initXavier(this.lmHead, architecture.getDModel(), architecture.getVocabSize(), rng);
         }
 
         this.trainingState = new TrainingState();
@@ -108,10 +115,9 @@ public class EvoLlmModel {
         this(new EvoLlmArchitecture(vocabSize, dModel, numHeads, numBlocks, dff, maxSeqLen, positionalEncoding), false);
     }
 
-    private static void initXavier(Tensor tensor, int fanIn, int fanOut) {
+    private static void initXavier(Tensor tensor, int fanIn, int fanOut, Random rand) {
         float[] data = tensor.getData();
         if (data == null) return;
-        Random rand = new Random(42);
         float std = (float) Math.sqrt(2.0 / (fanIn + fanOut));
         for (int i = 0; i < data.length; i++) {
             data[i] = (float) (rand.nextGaussian() * std);

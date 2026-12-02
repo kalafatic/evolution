@@ -7,7 +7,6 @@ import org.eclipse.ui.console.IConsoleConstants;
 
 import eu.kalafatic.evolution.view.views.AIOutputView;
 import eu.kalafatic.evolution.view.views.InternalBrowserView;
-import eu.kalafatic.evolution.view.views.OrchestrationZestView;
 
 /**
  * Default perspective for the AI Evolution Software platform.
@@ -46,14 +45,6 @@ public class EvoPerspective implements IPerspectiveFactory {
 //        IFolderLayout bottom = layout.createFolder("bottomLeftFolder", IPageLayout.BOTTOM, 0.30f, "leftFolder");
 //        bottom.addView(IConsoleConstants.ID_CONSOLE_VIEW);
 
-        // Bottom Area (relative to Editor Area) - Orchestration Graph, AI Output, and Properties - 30% of total height
-        //IFolderLayout bottom = layout.createFolder(EFolder.BOTTOM_RIGHT.ID, IPageLayout.BOTTOM, 0.30f, editorArea);
-        //IFolderLayout right = layout.createFolder(EFolder.BOTTOM_RIGHT.ID, IPageLayout.RIGHT, 0.8f, "eu.kalafatic.views.EvoNavigator");
-        //right.addView(OrchestrationZestView.ID);
-       // bottom.addView(AIOutputView.ID);
-       // bottom.addView(IPageLayout.ID_PROP_SHEET);
-        //right.addView(InternalBrowserView.ID);
-
         // Configure generic workbench features
         addActionSets(layout);
         addViewShortcuts(layout);
@@ -76,7 +67,6 @@ public class EvoPerspective implements IPerspectiveFactory {
         layout.addShowViewShortcut("org.eclipse.egit.ui.RepositoriesView");
         layout.addShowViewShortcut(IConsoleConstants.ID_CONSOLE_VIEW);
         layout.addShowViewShortcut(AIOutputView.ID);
-        layout.addShowViewShortcut(OrchestrationZestView.ID);
         layout.addShowViewShortcut(InternalBrowserView.ID);
         layout.addShowViewShortcut(IPageLayout.ID_OUTLINE);
         layout.addShowViewShortcut(IPageLayout.ID_PROP_SHEET);

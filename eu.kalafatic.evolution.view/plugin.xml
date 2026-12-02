@@ -72,12 +72,6 @@
    <extension
          point="org.eclipse.ui.views">
       <view
-            name="Orchestration Graph"
-            icon="icons/evo_graph.svg"
-            class="eu.kalafatic.evolution.view.views.OrchestrationZestView"
-            id="eu.kalafatic.evolution.view.orchestrationZestView">
-      </view>
-      <view
             name="Properties"
             icon="icons/evo_settings.svg"
             class="eu.kalafatic.evolution.view.views.PropertiesView"
@@ -392,9 +386,6 @@
                   <with
                         variable="activePartId">
                      <or>
-                        <equals
-                              value="eu.kalafatic.evolution.view.orchestrationZestView">
-                        </equals>
                         <equals
                               value="eu.kalafatic.evolution.view.taskTreeView">
                         </equals>

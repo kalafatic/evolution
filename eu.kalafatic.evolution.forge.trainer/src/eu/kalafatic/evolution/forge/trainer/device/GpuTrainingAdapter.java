@@ -174,10 +174,12 @@ public class GpuTrainingAdapter {
     }
 
     /**
-     * Captures the complete GPU training state into a {@link TrainingCheckpoint} using the
-     * existing checkpoint infrastructure: model weights, AdamW first/second moments
-     * (downloaded from device at the end of the last {@link #train} run), optimizer step
-     * counter, learning rate, seed, dataset fingerprint and tokenizer vocabulary.
+     * Captures the GPU training state into a {@link TrainingCheckpoint} using the existing
+     * checkpoint infrastructure: model weights, AdamW first/second moments and the optimizer
+     * step counter (when {@link #setCaptureCheckpointEnabled} was enabled before the last
+     * {@link #train} run — otherwise only the model weights are captured, since the moments
+     * are not downloaded to the host by default), learning rate, seed, dataset fingerprint
+     * and tokenizer vocabulary.
      */
     public TrainingCheckpoint captureCheckpoint(String runId, String modelName, int completedEpochs,
                                                 float lastTrainLoss, float lastValLoss,

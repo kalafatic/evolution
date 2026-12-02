@@ -16,18 +16,26 @@ public class Embedding {
     }
 
     public Embedding(int vocabSize, int embeddingDim, int unkTokenId) {
+        this(vocabSize, embeddingDim, unkTokenId, new Random(42));
+    }
+
+    /**
+     * Constructor with an explicit RNG so a parent model can pass a single shared
+     * stream and keep every parameter distinct. The previous per-instance
+     * {@code new Random(42)} gave every layer byte-identical weights.
+     */
+    public Embedding(int vocabSize, int embeddingDim, int unkTokenId, Random rng) {
         this.vocabSize = vocabSize;
         this.embeddingDim = embeddingDim;
         // The EVO tokenizer convention assigns id 0 to <unk>; never fall back to id 1
         // (which is BOS) unless the caller explicitly configures it.
         this.unkTokenId = unkTokenId;
         this.weights = new SimpleTensor(vocabSize, embeddingDim);
-        initialize();
+        initialize(rng != null ? rng : new Random(42));
     }
 
-    private void initialize() {
+    private void initialize(Random rand) {
         float[] data = weights.getData();
-        Random rand = new Random(42);
         float std = (float) (1.0 / Math.sqrt(embeddingDim));
         for (int i = 0; i < data.length; i++) {
             data[i] = (float) (rand.nextGaussian() * std);

@@ -18,8 +18,16 @@ public class TransformerBlock {
     }
 
     public TransformerBlock(int dModel, int numHeads, int dff, RoPEPositionalEncoding rope) {
-        this.attention = new MultiHeadAttention(dModel, numHeads, rope);
-        this.ffn = new FeedForward(dModel, dff);
+        this(dModel, numHeads, dff, rope, new java.util.Random(42));
+    }
+
+    /**
+     * Constructor with an explicit RNG so a parent model can pass a single shared
+     * stream and keep every layer's weights distinct (see weight-init symmetry).
+     */
+    public TransformerBlock(int dModel, int numHeads, int dff, RoPEPositionalEncoding rope, java.util.Random rng) {
+        this.attention = new MultiHeadAttention(dModel, numHeads, rope, rng);
+        this.ffn = new FeedForward(dModel, dff, rng);
         this.attnNorm = new RMSNorm(dModel);
         this.ffnNorm = new RMSNorm(dModel);
     }

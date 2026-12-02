@@ -114,6 +114,13 @@ public class EnrHttpServer extends NanoHTTPD {
     @Override
     public Response serve(IHTTPSession session) {
         try {
+            // The Web Control Center is served from an independent listener
+            // (28880) and calls this API (28780) cross-origin. Handle the CORS
+            // preflight before auth so the browser can reach the API.
+            if (Method.OPTIONS.equals(session.getMethod())) {
+                return cors(newFixedLengthResponse(Response.Status.NO_CONTENT,
+                        "text/plain", ""));
+            }
             if (!isAuthorized(session.getHeaders().get("authorization"))) {
                 return json(Response.Status.UNAUTHORIZED, error("AUTHENTICATION_FAILED",
                         "Invalid or missing Bearer authorization token", false));
@@ -310,7 +317,7 @@ public class EnrHttpServer extends NanoHTTPD {
                 "text/event-stream; charset=utf-8", pipedIn);
         response.addHeader("Cache-Control", "no-cache");
         response.addHeader("Connection", "close");
-        return response;
+        return cors(response);
     }
 
     private JSONObject runtime() {
@@ -438,13 +445,22 @@ public class EnrHttpServer extends NanoHTTPD {
     }
 
     private static Response json(Response.IStatus status, JSONObject body) {
-        return newFixedLengthResponse(status, "application/json; charset=utf-8",
-                body.toString());
+        return cors(newFixedLengthResponse(status, "application/json; charset=utf-8",
+                body.toString()));
     }
 
     private static Response json(Response.IStatus status, JSONArray body) {
-        return newFixedLengthResponse(status, "application/json; charset=utf-8",
-                body.toString());
+        return cors(newFixedLengthResponse(status, "application/json; charset=utf-8",
+                body.toString()));
+    }
+
+    /** Browser-facing CORS headers for the independent Web Control Center. */
+    private static Response cors(Response response) {
+        response.addHeader("Access-Control-Allow-Origin", "*");
+        response.addHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
+        response.addHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+        response.addHeader("Access-Control-Max-Age", "600");
+        return response;
     }
 
     private static void requireMethod(Method actual, Method expected) {

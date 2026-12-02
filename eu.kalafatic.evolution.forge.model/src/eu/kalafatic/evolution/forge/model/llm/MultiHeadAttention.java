@@ -38,6 +38,14 @@ public class MultiHeadAttention {
     }
 
     public MultiHeadAttention(int dModel, int numHeads, RoPEPositionalEncoding rope) {
+        this(dModel, numHeads, rope, new Random(42));
+    }
+
+    /**
+     * Constructor with an explicit RNG so a parent model can pass a single shared
+     * stream and keep every layer's weights distinct (see weight-init symmetry).
+     */
+    public MultiHeadAttention(int dModel, int numHeads, RoPEPositionalEncoding rope, Random rng) {
         if (dModel <= 0) {
             throw new IllegalArgumentException("dModel must be positive: " + dModel);
         }
@@ -62,7 +70,7 @@ public class MultiHeadAttention {
         this.WO = new SimpleTensor(dModel, dModel);
 
         // Xavier/He Normal Initialization
-        Random r = new Random(42);
+        Random r = rng != null ? rng : new Random(42);
         float stdIn = (float) (1.0 / Math.sqrt(dModel));
         for (Tensor t : new Tensor[]{WQ, WK, WV, WO}) {
             float[] data = t.getData();

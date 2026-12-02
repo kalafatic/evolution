@@ -16,7 +16,6 @@ import org.eclipse.ui.navigator.CommonNavigator;
 
 import eu.kalafatic.evolution.view.editors.MultiPageEditor;
 import eu.kalafatic.evolution.view.provider.ProjectManager;
-import eu.kalafatic.evolution.view.views.OrchestrationZestView;
 import eu.kalafatic.evolution.view.views.TaskTreeView;
 
 public class ReloadOrchestrationHandler extends AbstractHandler {
@@ -37,8 +36,6 @@ public class ReloadOrchestrationHandler extends AbstractHandler {
                     IViewPart view = ref.getView(false);
                     if (view instanceof CommonNavigator) {
                         ((CommonNavigator) view).getCommonViewer().refresh();
-                    } else if (view instanceof OrchestrationZestView) {
-                        ((OrchestrationZestView) view).refreshViewer();
                     } else if (view instanceof TaskTreeView) {
                         ((TaskTreeView) view).refresh();
                     }

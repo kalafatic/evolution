@@ -58,14 +58,19 @@ public class SimpleBPETokenizer implements Tokenizer {
             String escaped = corpus.replace(" ", METASPACE);
 
             // 1. Initial symbols from corpus (metaspace-prefixed word starts and
-            //    plain characters inside words).
+            //    plain characters inside words). Iterate by Unicode code point so
+            //    supplementary-plane characters (emoji, CJK extension, etc.) are
+            //    never split into unpaired UTF-16 surrogates.
             for (String w : escaped.split(METASPACE)) {
                 if (w.isEmpty()) continue;
-                for (char c : (METASPACE + w).toCharArray()) {
-                    String s = String.valueOf(c);
+                String prefixed = METASPACE + w;
+                for (int i = 0; i < prefixed.length(); ) {
+                    int cp = prefixed.codePointAt(i);
+                    String s = new String(Character.toChars(cp));
                     if (!vocab.containsKey(s) && vocab.size() < targetVocabSize) {
                         vocab.put(s, id++);
                     }
+                    i += Character.charCount(cp);
                 }
             }
 
@@ -90,8 +95,12 @@ public class SimpleBPETokenizer implements Tokenizer {
                 WordSpec(String word, int count) {
                     this.count = count;
                     this.syms = new ArrayList<>(word.length());
-                    for (char c : word.toCharArray()) {
-                        this.syms.add(String.valueOf(c));
+                    // Split by Unicode code point, never by UTF-16 char, so a
+                    // surrogate pair (emoji etc.) stays a single mergeable symbol.
+                    for (int i = 0; i < word.length(); ) {
+                        int cp = word.codePointAt(i);
+                        this.syms.add(new String(Character.toChars(cp)));
+                        i += Character.charCount(cp);
                     }
                 }
             }

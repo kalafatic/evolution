@@ -261,25 +261,49 @@ public class LLMDarwinEngine extends ADarwinEngine {
 	}
 
 	/**
-	 * True when a generated response is degenerate: empty, whitespace-only, or a single
-	 * repeated character. Such output is evidence of a collapsed/broken model and must
-	 * fail validation.
+	 * True when a generated response is degenerate: empty, whitespace-only, a single
+	 * repeated character, or repetitive token salad (a handful of words repeated until
+	 * they dominate the output). Such output is evidence of a collapsed/broken model
+	 * and must fail validation.
 	 */
 	private static boolean isDegenerateOutput(String response) {
 		if (response == null || response.trim().isEmpty()) {
 			return true;
 		}
 		String t = response.trim();
-		if (t.length() >= 4) {
-			char first = t.charAt(0);
-			boolean repeated = true;
-			for (int i = 1; i < t.length(); i++) {
-				if (t.charAt(i) != first) {
-					repeated = false;
-					break;
-				}
+		if (t.length() >= 4 && isSingleRepeatedChar(t)) {
+			return true;
+		}
+		return isRepetitiveTokenSalad(t);
+	}
+
+	private static boolean isSingleRepeatedChar(String t) {
+		char first = t.charAt(0);
+		for (int i = 1; i < t.length(); i++) {
+			if (t.charAt(i) != first) {
+				return false;
 			}
-			if (repeated) {
+		}
+		return true;
+	}
+
+	/**
+	 * Detects a collapsed model that emits a tiny vocabulary of words repeated to
+	 * dominate a non-trivial response (e.g. "the the the and the the of the ...").
+	 * A single whitespace-delimited token accounting for more than half of the
+	 * response is a reliable, low-false-positive signature of this failure mode.
+	 */
+	private static boolean isRepetitiveTokenSalad(String t) {
+		String[] words = t.split("\\s+");
+		if (words.length < 6) {
+			return false;
+		}
+		java.util.Map<String, Integer> counts = new java.util.HashMap<>();
+		for (String w : words) {
+			counts.merge(w.toLowerCase(java.util.Locale.ROOT), 1, Integer::sum);
+		}
+		for (int c : counts.values()) {
+			if (c * 2 > words.length) {
 				return true;
 			}
 		}
@@ -291,18 +315,40 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			return "empty response";
 		}
 		String t = response.trim();
-		char first = t.charAt(0);
-		boolean repeated = t.length() >= 4;
-		for (int i = 1; i < t.length(); i++) {
-			if (t.charAt(i) != first) {
-				repeated = false;
-				break;
+		if (t.length() >= 4 && isSingleRepeatedChar(t)) {
+			return "repeated character '" + t.charAt(0) + "' (" + t.length() + " occurrences)";
+		}
+		return "repetitive token salad (" + mostFrequentWord(t) + ")";
+	}
+
+	private static String mostFrequentWord(String t) {
+		String[] words = t.split("\\s+");
+		java.util.Map<String, Integer> counts = new java.util.HashMap<>();
+		for (String w : words) {
+			counts.merge(w.toLowerCase(java.util.Locale.ROOT), 1, Integer::sum);
+		}
+		String best = "";
+		int bestCount = -1;
+		for (java.util.Map.Entry<String, Integer> e : counts.entrySet()) {
+			if (e.getValue() > bestCount) {
+				bestCount = e.getValue();
+				best = e.getKey();
 			}
 		}
-		if (repeated) {
-			return "repeated character '" + first + "' (" + t.length() + " occurrences)";
-		}
-		return "short/meaningless text";
+		return "'" + best + "' " + bestCount + "/" + words.length + " words";
+	}
+
+	/**
+	 * Finite worst-case fitness/loss used when a candidate fails to train (no measurable
+	 * loss). Lower fitness is better; this value is far above any real training loss, so a
+	 * failed candidate can never outrank a trained one while remaining JSON-serializable
+	 * (org.json rejects NaN/Infinity).
+	 */
+	private static final double FAILED_FITNESS = 1_000_000.0;
+
+	/** Maps a non-finite (NaN/Infinity) fitness/loss to {@link #FAILED_FITNESS}. */
+	private static double finiteOrWorst(double v) {
+		return Double.isFinite(v) ? v : FAILED_FITNESS;
 	}
 
 	private static String safeReadString(Path path) throws Exception {
@@ -937,10 +983,12 @@ public class LLMDarwinEngine extends ADarwinEngine {
 					// Ollama score does NOT participate in evolutionary ranking.
 					double candidateFitness = nativeFitness;
 
-					// A failed candidate must carry N/A fitness (NaN), never a synthetic
-					// penalty value that could influence ranking.
-					if (!candFailed && (Double.isNaN(candidateFitness) || Double.isInfinite(candidateFitness)))
-						candidateFitness = 40.0;
+					// A failed candidate is excluded from ranking via its `failed` flag; its
+					// fitness only surfaces in logs and JSON. Coerce non-finite values to a
+					// finite worst-case score so a failed candidate never aborts the forge
+					// loop with "JSON does not allow non-finite numbers".
+					if (Double.isNaN(candidateFitness) || Double.isInfinite(candidateFitness))
+						candidateFitness = FAILED_FITNESS;
 
 					String ollamaRefDisplay = enableOllamaRef ? String.format("%.4f", ollamaReferenceScore) : "N/A (disabled)";
 					context.log(String.format(
@@ -1063,7 +1111,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 					gen, eu.kalafatic.utils.time.DateUtils.formatDuration(genDurationMs), genWinner.name));
 
 			if (mainTelemetry != null && genWinner != null) {
-				mainTelemetry.currentLoss = genWinner.loss;
+				mainTelemetry.currentLoss = finiteOrWorst(genWinner.loss);
 				if (genWinner.loss > 0 && (mainTelemetry.bestValLoss == 0 || genWinner.loss < mainTelemetry.bestValLoss)) {
 					mainTelemetry.bestValLoss = genWinner.loss;
 				}
@@ -1076,8 +1124,8 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			genReport.put("generation", gen);
 			genReport.put("winner", genWinner.name);
 			genReport.put("winnerConfig", genWinner.config.toString());
-			genReport.put("winnerFitness", genWinner.fitness);
-			genReport.put("winnerLoss", genWinner.loss);
+			genReport.put("winnerFitness", finiteOrWorst(genWinner.fitness));
+			genReport.put("winnerLoss", finiteOrWorst(genWinner.loss));
 			genReports.add(genReport);
 
 			// Correct overall winner logic across ALL generations (not just replacing with
@@ -1330,46 +1378,57 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		}
 
 		TrainingDevice refineDevice = selectTrainingDevice();
-		List<Double> lossHist;
+		List<Double> lossHist = null;
+		boolean cudaCompleted = false;
 		if (refineDevice == TrainingDevice.CUDA) {
-			// EVO-CUDA backend: train the winner on GPU; weights are restored into
-			// winningModel in place, so the subsequent *.evo export preserves them.
-			GpuTrainingAdapter gpu = new GpuTrainingAdapter(winningModel);
-			// Align the adapter's effective batch and validation split with the workload plan
-			// so the planned steps and the executed optimizer steps always agree.
-			gpu.setMicroBatchSize(microBatchSize);
-			gpu.setAccumulationSteps(accumulationSteps);
-			gpu.setValidationSplitRatio(refineValRatio);
-			// Register GPU telemetry so the Forge page / Training Monitor receives the
-			// same live metrics as a CPU run (the previous GPU path published nothing).
-			eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager fsm =
-					eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager.getInstance();
-			fsm.registerActiveGpuTrainer(context.getSessionId(), gpu, false);
 			try {
-				logCalibrationEta(gpu, refineDevice, finalSeqLen, effectiveBatch, accumulationSteps,
-						refinePlan.totalValidTokens, refineParamCount, "final-refinement");
-				gpu.addProgressListener(new EvoLlmTrainer.ProgressListener() {
-					@Override
-					public void onProgress(int epoch, int totalEpochs, int sampleIndex, int totalSamples, double currentLoss) {}
+				// EVO-CUDA backend: train the winner on GPU; weights are restored into
+				// winningModel in place, so the subsequent *.evo export preserves them.
+				GpuTrainingAdapter gpu = new GpuTrainingAdapter(winningModel);
+				// Align the adapter's effective batch and validation split with the workload plan
+				// so the planned steps and the executed optimizer steps always agree.
+				gpu.setMicroBatchSize(microBatchSize);
+				gpu.setAccumulationSteps(accumulationSteps);
+				gpu.setValidationSplitRatio(refineValRatio);
+				// Register GPU telemetry so the Forge page / Training Monitor receives the
+				// same live metrics as a CPU run (the previous GPU path published nothing).
+				eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager fsm =
+						eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager.getInstance();
+				fsm.registerActiveGpuTrainer(context.getSessionId(), gpu, false);
+				try {
+					logCalibrationEta(gpu, refineDevice, finalSeqLen, effectiveBatch, accumulationSteps,
+							refinePlan.totalValidTokens, refineParamCount, "final-refinement");
+					gpu.addProgressListener(new EvoLlmTrainer.ProgressListener() {
+						@Override
+						public void onProgress(int epoch, int totalEpochs, int sampleIndex, int totalSamples, double currentLoss) {}
 
-					@Override
-					public void onEpochCompleted(int epoch, int totalEpochs, double trainLoss, double valLoss, long durationMs) {
-						context.log(String.format(
-								"[EVO Training Progress] Global Winner Refinement - Epoch %d/%d completed in %s | Train Loss: %.4f | Val Loss: %s",
-								epoch, totalEpochs, eu.kalafatic.utils.time.DateUtils.formatDuration(durationMs), trainLoss, fmtLoss(valLoss)));
-					}
-				});
-				gpu.train(samples, finalEpochs);
-			} finally {
-				fsm.unregisterActiveTrainer(context.getSessionId());
+						@Override
+						public void onEpochCompleted(int epoch, int totalEpochs, double trainLoss, double valLoss, long durationMs) {
+							context.log(String.format(
+									"[EVO Training Progress] Global Winner Refinement - Epoch %d/%d completed in %s | Train Loss: %.4f | Val Loss: %s",
+									epoch, totalEpochs, eu.kalafatic.utils.time.DateUtils.formatDuration(durationMs), trainLoss, fmtLoss(valLoss)));
+							logMemory("refinement-epoch-" + epoch);
+						}
+					});
+					logMemory("refinement-start");
+					gpu.train(samples, finalEpochs);
+					logMemory("refinement-end");
+				} finally {
+					fsm.unregisterActiveTrainer(context.getSessionId());
+				}
+				context.log(String.format(
+						"[FORGE-TRAINING] selectedDevice=%s actualDevice=%s backend=%s | params=%d | forward=%.1fms backward=%.1fms optimizer=%.1fms (steps=%d)",
+						refineDevice.label(), gpu.getActualDevice().label(), gpu.getBackendName(), gpu.getParameterCount(),
+						gpu.getForwardNanos() / 1e6, gpu.getBackwardNanos() / 1e6, gpu.getOptimizerNanos() / 1e6,
+						gpu.getOptimizerStepsExecuted()));
+				lossHist = gpu.getLossHistory();
+				cudaCompleted = true;
+			} catch (RuntimeException gpuEx) {
+				context.log("[FORGE] CUDA refinement training failed: " + gpuEx.getMessage()
+						+ " — falling back to CPU trainer.");
 			}
-			context.log(String.format(
-					"[FORGE-TRAINING] selectedDevice=%s actualDevice=%s backend=%s | params=%d | forward=%.1fms backward=%.1fms optimizer=%.1fms (steps=%d)",
-					refineDevice.label(), gpu.getActualDevice().label(), gpu.getBackendName(), gpu.getParameterCount(),
-					gpu.getForwardNanos() / 1e6, gpu.getBackwardNanos() / 1e6, gpu.getOptimizerNanos() / 1e6,
-					gpu.getOptimizerStepsExecuted()));
-			lossHist = gpu.getLossHistory();
-		} else {
+		}
+		if (!cudaCompleted) {
 			EvoLlmTrainer trainer = new EvoLlmTrainer(winningModel);
 			// Align the CPU trainer's micro-batch/accumulation and validation split with the workload plan.
 			trainer.setMicroBatchSize(microBatchSize);
@@ -1415,6 +1474,21 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			context.log(String.format("[FORGE-TRAINING] selectedDevice=%s actualDevice=%s backend=%s",
 					refineDevice.label(), trainer.getActualDevice(), trainer.getBackendName()));
 			lossHist = trainer.getLossHistory();
+		}
+
+		// Capture the true final (refinement) loss: the last finite train loss of the
+		// refinement phase. This is what "finalLoss" must report — not the screening
+		// candidate loss (overallWinner.loss), which reflects only the tiny screening
+		// run and is frequently above the uniform baseline.
+		double finalRefinementLoss = Double.NaN;
+		if (lossHist != null) {
+			for (int i = lossHist.size() - 1; i >= 0; i--) {
+				Double l = lossHist.get(i);
+				if (l != null && Double.isFinite(l)) {
+					finalRefinementLoss = l;
+					break;
+				}
+			}
 		}
 
 		if (lossHist != null && !lossHist.isEmpty()) {
@@ -1533,6 +1607,11 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			context.log("[FORGE] Warning copying forged model to controller lib/models: " + ex.getMessage());
 		}
 
+		// Final model quality verdict, set by the post-training validation gate and
+		// reported truthfully in the summary and training-report instead of the
+		// previous unconditional "completed successfully".
+		String validationVerdict = "NOT_VALIDATED";
+
 		// Register evolved models in Ollama via Ollama Protocol using Modelfile
 		// generated by OllamaExporter
 		try {
@@ -1564,10 +1643,12 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				// character, or otherwise degenerate output must NOT be reported as a
 				// successful model. Log a clear FAILED verdict rather than claiming success.
 				if (isDegenerateOutput(validationResponse)) {
+					validationVerdict = "FAILED";
 					context.log("[FORGE][VALIDATION] FAILED — generated model produced degenerate output ("
 							+ describeDegenerateOutput(validationResponse) + "). "
 							+ "The model is not a functional language model.");
 				} else {
+					validationVerdict = "PASS";
 					context.log("[FORGE][VALIDATION] PASS — generated model produced a non-degenerate response.");
 				}
 			} catch (Exception ex) {
@@ -1591,11 +1672,13 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			}
 			reportJson.put("generationsTrained", generations);
 			reportJson.put("cleanCorpusChars", cleanCorpus.length());
-			reportJson.put("finalLoss", overallWinner.loss);
+			reportJson.put("finalLoss", Double.isFinite(finalRefinementLoss) ? finalRefinementLoss : overallWinner.loss);
+			reportJson.put("screeningLoss", overallWinner.loss);
+			reportJson.put("validation", validationVerdict);
 			reportJson.put("parameterCount", overallWinner.paramCount);
 			reportJson.put("durationMs", overallWinner.durationMs);
 			reportJson.put("totalForgingDurationMs", totalForgingDurationMs);
-			reportJson.put("fitnessScore", overallWinner.fitness);
+			reportJson.put("fitnessScore", finiteOrWorst(overallWinner.fitness));
 
 			JSONArray historyArr = new JSONArray();
 			for (JSONObject gr : genReports) {
@@ -1625,7 +1708,11 @@ public class LLMDarwinEngine extends ADarwinEngine {
 
 		// Prepare Final Markdown Summary
 		StringBuilder summaryBuilder = new StringBuilder();
-		summaryBuilder.append("# Generation completed successfully!\n\n");
+		if ("FAILED".equals(validationVerdict)) {
+			summaryBuilder.append("# Generation completed — model VALIDATION FAILED\n\n");
+		} else {
+			summaryBuilder.append("# Generation completed successfully!\n\n");
+		}
 		summaryBuilder.append(String.join("\n", logs)).append("\n");
 		summaryBuilder.append("### Winning Model: **" + dynamicModelName + "**\n\n");
 		summaryBuilder.append("**Configuration:**\n");
@@ -1635,7 +1722,9 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		summaryBuilder.append(String.format("- **Attention Heads:** %d\n\n", overallWinner.config.heads));
 
 		summaryBuilder.append("**Training Statistics:**\n");
-		summaryBuilder.append(String.format("- **Final Loss:** %.4f\n", overallWinner.loss));
+		double reportedLoss = Double.isFinite(finalRefinementLoss) ? finalRefinementLoss : overallWinner.loss;
+		summaryBuilder.append(String.format("- **Final Loss:** %.4f\n", reportedLoss));
+		summaryBuilder.append(String.format("- **Validation:** %s\n", validationVerdict));
 		summaryBuilder.append(String.format("- **Parameter Count:** %d\n", overallWinner.paramCount));
 		summaryBuilder.append(String.format("- **Winning Candidate Training Duration:** %d ms\n", overallWinner.durationMs));
 		summaryBuilder.append(String.format("- **Total Time Spent on Forging:** %s\n", eu.kalafatic.utils.time.DateUtils.formatDuration(totalForgingDurationMs)));
@@ -1775,6 +1864,20 @@ public class LLMDarwinEngine extends ADarwinEngine {
 	/** Formats a loss metric, rendering non-finite values as "N/A" (never "NaN"). */
 	private static String fmtLoss(double v) {
 		return Double.isFinite(v) ? String.format("%.4f", v) : "N/A";
+	}
+
+	/**
+	 * Lightweight JVM-heap checkpoint log used at training lifecycle boundaries. Reports the
+	 * used / committed / maximum heap so a future OOM can be attributed to a specific phase
+	 * rather than guessed from the final stack trace.
+	 */
+	private void logMemory(String phase) {
+		Runtime rt = Runtime.getRuntime();
+		long used = (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024);
+		long committed = rt.totalMemory() / (1024 * 1024);
+		long max = rt.maxMemory() / (1024 * 1024);
+		context.log(String.format("[FORGE-MEMORY] phase=%s heapUsed=%dMB heapCommitted=%dMB heapMax=%dMB",
+				phase, used, committed, max));
 	}
 
 	/**
@@ -1949,55 +2052,66 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			TrainingDevice device = selectTrainingDevice();
 			double trainLoss = Double.NaN;
 			double valLoss = Double.NaN;
-			List<Double> candLossHist;
+			List<Double> candLossHist = null;
+			boolean cudaCompleted = false;
 			if (device == TrainingDevice.CUDA) {
-				// EVO-CUDA backend: train on GPU; the adapter restores updated weights
-				// into the model in place so the candidate snapshot and export below
-				// operate on the GPU-trained parameters.
-				GpuTrainingAdapter gpu = new GpuTrainingAdapter(model);
-				// The candidate-screening split (80/20) has already been performed above;
-				// disable the adapter's internal re-split so every training sample is used
-				// and the planned step count matches the executed optimizer steps exactly.
-				gpu.setValidationSplitRatio(0.0f);
-				gpu.setMicroBatchSize(candMicroBatch);
-				gpu.setAccumulationSteps(candAccumulation);
-				// Register GPU telemetry so the Forge page / Training Monitor receives
-				// candidate metrics (the previous GPU path published nothing).
-				eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager fsm =
-						eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager.getInstance();
-				fsm.registerActiveGpuTrainer(context.getSessionId(), gpu, false);
 				try {
-					logCalibrationEta(gpu, device, seqLen, candMicroBatch * candAccumulation, candAccumulation,
-							candPlan.totalValidTokens, paramCount, "candidate-screening");
-					gpu.addProgressListener(new EvoLlmTrainer.ProgressListener() {
-						@Override
-						public void onProgress(int epoch, int totalEpochs, int sampleIndex, int totalSamples, double currentLoss) {}
+					// EVO-CUDA backend: train on GPU; the adapter restores updated weights
+					// into the model in place so the candidate snapshot and export below
+					// operate on the GPU-trained parameters.
+					GpuTrainingAdapter gpu = new GpuTrainingAdapter(model);
+					// The candidate-screening split (80/20) has already been performed above;
+					// disable the adapter's internal re-split so every training sample is used
+					// and the planned step count matches the executed optimizer steps exactly.
+					gpu.setValidationSplitRatio(0.0f);
+					gpu.setMicroBatchSize(candMicroBatch);
+					gpu.setAccumulationSteps(candAccumulation);
+					// Register GPU telemetry so the Forge page / Training Monitor receives
+					// candidate metrics (the previous GPU path published nothing).
+					eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager fsm =
+							eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager.getInstance();
+					fsm.registerActiveGpuTrainer(context.getSessionId(), gpu, false);
+					try {
+						logCalibrationEta(gpu, device, seqLen, candMicroBatch * candAccumulation, candAccumulation,
+								candPlan.totalValidTokens, paramCount, "candidate-screening");
+						gpu.addProgressListener(new EvoLlmTrainer.ProgressListener() {
+							@Override
+							public void onProgress(int epoch, int totalEpochs, int sampleIndex, int totalSamples, double currentLoss) {}
 
-						@Override
-						public void onEpochCompleted(int epoch, int totalEpochs, double trainLoss, double valLoss, long durationMs) {
-							context.log(String.format(
-									"[FORGE-EPOCH] Candidate Evaluation - Epoch %d/%d completed in %s | Train Loss: %.4f | Val Loss: %s",
-									epoch, totalEpochs, eu.kalafatic.utils.time.DateUtils.formatDuration(durationMs), trainLoss, fmtLoss(valLoss)));
+							@Override
+							public void onEpochCompleted(int epoch, int totalEpochs, double trainLoss, double valLoss, long durationMs) {
+								context.log(String.format(
+										"[FORGE-EPOCH] Candidate Evaluation - Epoch %d/%d completed in %s | Train Loss: %.4f | Val Loss: %s",
+										epoch, totalEpochs, eu.kalafatic.utils.time.DateUtils.formatDuration(durationMs), trainLoss, fmtLoss(valLoss)));
+								logMemory("screening-epoch-" + epoch);
+							}
+						});
+						if (!trainSamples.isEmpty()) {
+							logMemory("screening-start");
+							gpu.train(trainSamples, screeningEpochs);
+							logMemory("screening-end");
 						}
-					});
-					if (!trainSamples.isEmpty()) {
-						gpu.train(trainSamples, screeningEpochs);
+					} finally {
+						fsm.unregisterActiveTrainer(context.getSessionId());
 					}
-				} finally {
-					fsm.unregisterActiveTrainer(context.getSessionId());
+					context.log(String.format(
+							"[FORGE-TRAINING] selectedDevice=%s actualDevice=%s backend=%s | params=%d | forward=%.1fms backward=%.1fms optimizer=%.1fms (steps=%d)",
+							device.label(), gpu.getActualDevice().label(), gpu.getBackendName(), gpu.getParameterCount(),
+							gpu.getForwardNanos() / 1e6, gpu.getBackwardNanos() / 1e6, gpu.getOptimizerNanos() / 1e6,
+							gpu.getOptimizerStepsExecuted()));
+					candLossHist = gpu.getLossHistory();
+					if (candLossHist.isEmpty()) {
+						throw new IllegalStateException("Candidate GPU training produced no loss history (no training executed)");
+					}
+					trainLoss = candLossHist.get(candLossHist.size() - 1);
+					valLoss = !valSamples.isEmpty() ? gpu.evaluateValidation(valSamples) : Double.NaN;
+					cudaCompleted = true;
+				} catch (RuntimeException gpuEx) {
+					context.log("[FORGE] CUDA candidate training failed: " + gpuEx.getMessage()
+							+ " — falling back to CPU trainer.");
 				}
-				context.log(String.format(
-						"[FORGE-TRAINING] selectedDevice=%s actualDevice=%s backend=%s | params=%d | forward=%.1fms backward=%.1fms optimizer=%.1fms (steps=%d)",
-						device.label(), gpu.getActualDevice().label(), gpu.getBackendName(), gpu.getParameterCount(),
-						gpu.getForwardNanos() / 1e6, gpu.getBackwardNanos() / 1e6, gpu.getOptimizerNanos() / 1e6,
-						gpu.getOptimizerStepsExecuted()));
-				candLossHist = gpu.getLossHistory();
-				if (candLossHist.isEmpty()) {
-					throw new IllegalStateException("Candidate GPU training produced no loss history (no training executed)");
-				}
-				trainLoss = candLossHist.get(candLossHist.size() - 1);
-				valLoss = !valSamples.isEmpty() ? gpu.evaluateValidation(valSamples) : Double.NaN;
-			} else {
+			}
+			if (!cudaCompleted) {
 				trainer = new EvoLlmTrainer(model);
 				// Candidate screening already split 80/20 above; disable the trainer's
 				// internal re-split and align micro-batch/accumulation with the workload plan.

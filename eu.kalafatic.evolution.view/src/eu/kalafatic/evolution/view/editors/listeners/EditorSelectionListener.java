@@ -45,7 +45,6 @@ public class EditorSelectionListener implements ISelectionListener {
                         Task t = (Task) firstElement;
                         selectedName = t.getName() != null ? t.getName() : "Task";
                     }
-                    editor.selectNode(firstElement);
                 } else if (firstElement instanceof IResource) {
                     IResource res = (IResource) firstElement;
                     selectedName = res.getName();

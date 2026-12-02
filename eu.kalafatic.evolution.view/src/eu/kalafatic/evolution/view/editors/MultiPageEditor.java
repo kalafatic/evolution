@@ -63,7 +63,6 @@ import eu.kalafatic.evolution.view.editors.pages.ApprovalPage;
 import eu.kalafatic.evolution.view.editors.pages.DevelopmentPage;
 import eu.kalafatic.evolution.view.editors.pages.BrowserPage;
 import eu.kalafatic.evolution.view.editors.pages.ContextPage;
-import eu.kalafatic.evolution.view.editors.pages.GraphPage;
 import eu.kalafatic.evolution.view.editors.pages.IterationPage;
 import eu.kalafatic.evolution.view.editors.pages.McpSettingsPage;
 import eu.kalafatic.evolution.view.editors.compare.ResourceCompareInput.StringElement;
@@ -92,7 +91,6 @@ public class MultiPageEditor extends MultiPageEditorPart {
 	private eu.kalafatic.evolution.view.editors.pages.TeipProtocolPage teipProtocolPage;
 	private eu.kalafatic.evolution.view.editors.pages.AdminPage adminPage;
 	private eu.kalafatic.evolution.view.editors.pages.CognitiveAdminPage cognitiveAdminPage;
-	private GraphPage graphPage;
 	private BrowserPage browserPage;
 	private ApprovalPage approvalPage;
 	private DevelopmentPage developmentPage;
@@ -240,8 +238,6 @@ public class MultiPageEditor extends MultiPageEditorPart {
 
 				approvalPage = ApprovalPageFactory.createApprovalPage(this, orchestrator);
 				peerReviewPage = PeerReviewPageFactory.createPeerReviewPage(this, orchestrator);
-
-				graphPage = GraphPageFactory.createGraphPage(this, orchestrator);
 
 				toolsPage = ToolsPageFactory.createToolsPage(this, orchestrator);
 
@@ -497,8 +493,6 @@ public class MultiPageEditor extends MultiPageEditorPart {
 			propertiesPage.setOrchestrator(orchestrator);
 		if (mcpSettingsPage != null)
 			mcpSettingsPage.setOrchestrator(orchestrator);
-		if (graphPage != null)
-			graphPage.setOrchestrator(orchestrator);
 		if (browserPage != null)
 			browserPage.setOrchestrator(orchestrator);
 		if (approvalPage != null)
@@ -753,12 +747,6 @@ public class MultiPageEditor extends MultiPageEditorPart {
 				setActivePage(i);
 				break;
 			}
-		}
-	}
-
-	public void selectNode(Object element) {
-		if (graphPage != null) {
-			graphPage.selectNode(element);
 		}
 	}
 

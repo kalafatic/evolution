@@ -9,11 +9,19 @@ public class FeedForward {
     private final Tensor W3; // Up (dModel, dff) - for SwiGLU
     
     public FeedForward(int dModel, int dff) {
+        this(dModel, dff, new java.util.Random(42));
+    }
+
+    /**
+     * Constructor with an explicit RNG so a parent model can pass a single shared
+     * stream and keep every layer's weights distinct (see weight-init symmetry).
+     */
+    public FeedForward(int dModel, int dff, java.util.Random rng) {
         this.W1 = new SimpleTensor(dModel, dff);
         this.W2 = new SimpleTensor(dff, dModel);
         this.W3 = new SimpleTensor(dModel, dff);
         
-        java.util.Random r = new java.util.Random(42);
+        java.util.Random r = rng != null ? rng : new java.util.Random(42);
         float stdIn = (float) (1.0 / Math.sqrt(dModel));
         float stdOut = (float) (1.0 / Math.sqrt(dff));
 
