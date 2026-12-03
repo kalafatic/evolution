@@ -246,6 +246,9 @@ public class LlmRouter {
                 eu.kalafatic.utils.log.Log.log("[AI-CMD][DISCOVERY] ENR service lookup started (key=enr, provider="
                         + (enrProvider != null ? "registered" : "null") + ")");
                 if (enrProvider == null) {
+                    ensureEnrBundleStarted();
+                }
+                if (enrProvider == null) {
                     throw new IllegalStateException("ENR provider is not registered: "
                             + describeEnrBundle());
                 }
@@ -326,6 +329,46 @@ public class LlmRouter {
     }
 
     /**
+     * Self-healing ENR wiring: when the ENR provider has not yet been wired into this
+     * router (typically because the ENR bundle is RESOLVED but not ACTIVE — its
+     * {@code EnrActivator} never ran), attempt to start the bundle on demand so the
+     * activator registers the provider and the ENR lifecycle. This makes ENR model
+     * discovery on the AI Commander page robust regardless of the product/launch
+     * autoStart configuration, without introducing a second wiring path: the bundle's own
+     * activator remains the single authority that calls {@link #setEnrProvider}.
+     */
+    private static void ensureEnrBundleStarted() {
+        try {
+            Bundle bundle = org.eclipse.core.runtime.Platform.getBundle("eu.kalafatic.evolution.enr");
+            if (bundle == null) {
+                return;
+            }
+            int state = bundle.getState();
+            if (state == Bundle.RESOLVED || state == Bundle.INSTALLED) {
+                eu.kalafatic.utils.log.Log.log("[AI-CMD][DISCOVERY] ENR bundle is "
+                        + bundleStateName(state) + "; starting it to wire the ENR provider.");
+                bundle.start();
+                eu.kalafatic.utils.log.Log.log("[AI-CMD][DISCOVERY] ENR bundle started (state="
+                        + bundleStateName(bundle.getState()) + ").");
+            }
+        } catch (Throwable t) {
+            eu.kalafatic.utils.log.Log.log("[AI-CMD][DISCOVERY] Could not auto-start the ENR bundle: "
+                    + (t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage()));
+        }
+    }
+
+    private static String bundleStateName(int state) {
+        switch (state) {
+            case Bundle.ACTIVE: return "ACTIVE";
+            case Bundle.STARTING: return "STARTING";
+            case Bundle.STOPPING: return "STOPPING";
+            case Bundle.RESOLVED: return "RESOLVED (installed but NOT started)";
+            case Bundle.INSTALLED: return "INSTALLED (not resolved)";
+            default: return "state=" + state;
+        }
+    }
+
+    /**
      * Describes the ENR bundle state for diagnostics when the ENR provider is not
      * registered. Replaces the misleading "ENR bundle not present" wording: the bundle
      * is typically present but simply not started (so its {@code EnrActivator} never
@@ -337,16 +380,7 @@ public class LlmRouter {
             if (bundle == null) {
                 return "the ENR bundle (eu.kalafatic.evolution.enr) is not installed";
             }
-            String state;
-            switch (bundle.getState()) {
-                case Bundle.ACTIVE -> state = "ACTIVE";
-                case Bundle.STARTING -> state = "STARTING";
-                case Bundle.STOPPING -> state = "STOPPING";
-                case Bundle.RESOLVED -> state = "RESOLVED (installed but NOT started)";
-                case Bundle.INSTALLED -> state = "INSTALLED (not resolved)";
-                default -> state = "state=" + bundle.getState();
-            }
-            return "the ENR bundle (eu.kalafatic.evolution.enr) is " + state
+            return "the ENR bundle (eu.kalafatic.evolution.enr) is " + bundleStateName(bundle.getState())
                     + "; its EnrActivator has not wired the provider into LlmRouter "
                     + "(verify autoStart=true in the product/launch configuration)";
         } catch (Throwable t) {
@@ -359,6 +393,9 @@ public class LlmRouter {
         String configured = resolveDefaultLocalProvider();
         switch (configured) {
             case "enr" -> {
+                if (enrProvider == null) {
+                    ensureEnrBundleStarted();
+                }
                 if (enrProvider == null) {
                     throw new IllegalStateException("ENR is selected as the default local provider ("
                             + SYS_DEFAULT_LOCAL_PROVIDER + "=enr) but the ENR provider is not registered");
@@ -377,6 +414,9 @@ public class LlmRouter {
                 // llama.cpp or Ollama provider selection takes precedence over
                 // name-based native detection.
                 if (isEnrRequested(orchestrator, context)) {
+                    if (enrProvider == null) {
+                        ensureEnrBundleStarted();
+                    }
                     if (enrProvider == null) {
                         throw new IllegalStateException("ENR is selected as the local provider "
                                 + "but the ENR provider is not registered (ENR bundle not present)");
@@ -405,6 +445,9 @@ public class LlmRouter {
      * Ollama, llama.cpp and native EVO engines behind one stable inference contract.
      */
     public String sendEnrRequest(Orchestrator orchestrator, String prompt, float temperature, String proxyUrl, TaskContext context) throws Exception {
+        if (enrProvider == null) {
+            ensureEnrBundleStarted();
+        }
         if (enrProvider == null) {
             throw new IllegalStateException("ENR provider is not registered (ENR bundle not present)");
         }

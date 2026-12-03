@@ -16,9 +16,12 @@ import static org.junit.Assert.assertEquals;
  * {@code addProgressListener} must accumulate listeners instead of replacing them.
  *
  * <p>The GPU path fix ({@code GpuTrainingAdapter} listener list +
- * {@code ForgeSessionManager.registerActiveGpuTrainer}) is covered by compilation; the GPU
- * adapter cannot be constructed in this test runtime because the optional
- * {@code eu.kalafatic.evolution.gpu} bundle (GpuTrainingEngine) is not resolved here.
+ * {@code ForgeSessionManager.registerActiveGpuTrainer}) is covered by compilation: the
+ * {@code eu.kalafatic.evolution.forge.trainer} bundle now hard-requires the
+ * {@code eu.kalafatic.evolution.gpu} bundle and imports the
+ * {@code eu.kalafatic.evolution.gpu.trainer} package (see {@code GpuBundleWiringTest}),
+ * so {@code GpuTrainingAdapter} always compiles. This CPU-path test does not construct the
+ * GPU adapter.
  */
 public class GpuTrainingTelemetryTest {
 

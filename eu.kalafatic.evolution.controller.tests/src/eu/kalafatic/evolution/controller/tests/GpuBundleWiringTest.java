@@ -2,6 +2,7 @@ package eu.kalafatic.evolution.controller.tests;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import java.io.File;
@@ -39,7 +40,6 @@ import org.junit.Test;
 public class GpuBundleWiringTest {
 
     private static final String WRAPPER_SYMBOLIC = "eu.kalafatic.evolution.gpu";
-    private static final String NATIVE_SYMBOLIC = "eu.kalafatic.evolution.gpu.native";
     private static final String TRAINER_PACKAGE = "eu.kalafatic.evolution.gpu.trainer";
     private static final String GPU_ENGINE_CLASS = "eu/kalafatic/evolution/gpu/trainer/GpuTrainingEngine.class";
     private static final String GPU_CONFIG_CLASS = "eu/kalafatic/evolution/gpu/trainer/GpuTrainingEngine$Config.class";
@@ -84,15 +84,18 @@ public class GpuBundleWiringTest {
     }
 
     @Test
-    public void standaloneNativeJarDoesNotClaimWrapperSymbolicName() throws Exception {
+    public void standaloneNativeJarIsPlainLibraryJar() throws Exception {
         File nativeManifest = repoFile("eu.kalafatic.evolution.gpu", "META-INF", "MANIFEST.MF");
         Manifest m = readManifest(nativeManifest);
-        String symbolic = header(m, "Bundle-SymbolicName");
-        // The standalone source jar must be distinct from the wrapper so exactly one bundle
-        // is authoritative at runtime; the wrapper remains eu.kalafatic.evolution.gpu.
-        assertTrue("standalone source jar must not claim " + WRAPPER_SYMBOLIC
-                        + " (got: " + symbolic + ")",
-                symbolic.startsWith(NATIVE_SYMBOLIC));
+        // The standalone native jar is a plain library jar embedded via Bundle-ClassPath,
+        // so it must carry no OSGi identity of its own: only the wrapper bundle
+        // (eu.kalafatic.evolution.gpu) is the authoritative OSGi bundle. A nested-jar
+        // Bundle-SymbolicName/Export-Package would make Eclipse PDE's classpath resolution
+        // ambiguous and break "The import eu.kalafatic.evolution.gpu cannot be resolved".
+        assertNull("standalone native jar must not declare a Bundle-SymbolicName",
+                m.getMainAttributes().getValue("Bundle-SymbolicName"));
+        assertNull("standalone native jar must not declare Export-Package",
+                m.getMainAttributes().getValue("Export-Package"));
     }
 
     @Test

@@ -12,9 +12,10 @@
     <description>
         Standalone GPU compute module compiled against the STABLE Java 22 Foreign
         Function &amp; Memory API (no --enable-preview). Built independently of the
-        Tycho reactor so the rest of EVO remains on Java 21. The resulting jar is an
-        OSGi bundle (manifest is packaged via maven-jar-plugin) and is embedded into the
-        eu.kalafatic.evolution.gpu.bundle OSGi bundle via Bundle-ClassPath.
+        Tycho reactor so the rest of EVO remains on Java 21. The resulting plain library
+        jar is embedded into the eu.kalafatic.evolution.gpu.bundle OSGi bundle via
+        Bundle-ClassPath; that wrapper bundle is the sole OSGi identity (Bundle-SymbolicName
+        eu.kalafatic.evolution.gpu) and exports the cuda/diag/trainer packages.
     </description>
 
     <properties>
@@ -50,7 +51,8 @@
                 </configuration>
             </plugin>
 
-            <!-- Package the jar as an OSGi bundle using the checked-in MANIFEST.MF. -->
+            <!-- Package the jar as a plain library jar (no OSGi headers) so it can be
+                 embedded unambiguously via Bundle-ClassPath. -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-jar-plugin</artifactId>
