@@ -96,7 +96,7 @@ public class ServerEntry {
     }
 
     public boolean isRunning() {
-        return state == ServerState.RUNNING;
+        return state != null && state.isRunning();
     }
 
     public List<String> getAvailableActions() {

@@ -23,6 +23,7 @@ Require-Bundle: org.eclipse.core.runtime,
  eu.kalafatic.evolution.forge.model,
  eu.kalafatic.evolution.forge.trainer,
  eu.kalafatic.evolution.forge.agent.api
+Import-Package: org.json
 Export-Package: eu.kalafatic.evolution.forge.controller.api,
  eu.kalafatic.evolution.forge.controller.bridge,
  eu.kalafatic.evolution.forge.controller.diagnostics,
@@ -32,12 +33,5 @@ Export-Package: eu.kalafatic.evolution.forge.controller.api,
  eu.kalafatic.evolution.forge.controller.service.impl,
  eu.kalafatic.evolution.forge.controller.service.impl.agents
 Bundle-ClassPath: .,
- lib/json-20140107.jar,
- lib/jackson-annotations-2.17.0.jar,
- lib/jackson-core-2.17.0.jar,
- lib/jackson-databind-2.17.0.jar,
- lib/jbcrypt-0.4.jar,
- lib/nanohttpd-2.3.1.jar,
  lib/slf4j-api-1.7.36.jar,
- lib/slf4j-nop-1.7.36.jar,
- lib/sqlite-jdbc-3.45.2.0.jar
+ lib/slf4j-nop-1.7.36.jar

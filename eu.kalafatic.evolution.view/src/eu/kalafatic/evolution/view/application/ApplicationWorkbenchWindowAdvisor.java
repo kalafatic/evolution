@@ -341,11 +341,28 @@ public class ApplicationWorkbenchWindowAdvisor extends WorkbenchWindowAdvisor im
 				sb.append("  - Services info unavailable: ").append(t.getMessage()).append("\n");
 			}
 
+			// Authoritative runtime state per server (real state, not configuration).
+			try {
+				List<eu.kalafatic.evolution.controller.orchestration.ServerEntry> entries =
+						eu.kalafatic.evolution.controller.orchestration.ServerManager.getInstance().getServerEntries();
+				sb.append("Runtime Server States:\n");
+				if (entries.isEmpty()) {
+					sb.append("  - (no server entries registered)\n");
+				}
+				for (eu.kalafatic.evolution.controller.orchestration.ServerEntry e : entries) {
+					String state = String.valueOf(e.getState());
+					sb.append(String.format("  - %-20s : %s (state=%s%s)\n", e.getServiceId(),
+							e.getEndpointUrl(), state,
+							e.getLastError() != null ? ", error=" + e.getLastError() : ""));
+				}
+			} catch (Throwable t) {
+				sb.append("  - Runtime server states unavailable: ").append(t.getMessage()).append("\n");
+			}
+
 			sb.append("System Status    : Workbench initialization complete. Auto-scanning disabled.\n");
 			sb.append("================================================================================\n");
 
 			Log.log(sb.toString());
-			System.out.print(sb.toString());
 		} catch (Throwable t) {
 			Log.log("[STARTUP_MONITOR] Error generating post-startup report: " + t.getMessage());
 		}

@@ -344,10 +344,14 @@ public class SettingsGroup extends AToolGroup implements ServerLifecycleListener
                             return group.getDisplay().getSystemColor(SWT.COLOR_DARK_GREEN);
                         case STARTING:
                         case STOPPING:
+                        case DEGRADED:
                             return group.getDisplay().getSystemColor(SWT.COLOR_DARK_YELLOW);
                         case FAILED:
+                        case BLOCKED:
                             return group.getDisplay().getSystemColor(SWT.COLOR_RED);
                         case STOPPED:
+                        case CONFIGURED:
+                        case DISABLED:
                         default:
                             return group.getDisplay().getSystemColor(SWT.COLOR_GRAY);
                     }

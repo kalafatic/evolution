@@ -268,14 +268,15 @@ public class ServerManager {
             }
         }
         // Update web applications bound to this port
-        boolean isRunning = (entry.getState() == ServerState.RUNNING);
+        boolean isRunning = (entry.getState() == ServerState.RUNNING || entry.getState() == ServerState.DEGRADED);
         for (WebApplicationDescriptor app : webApplications.values()) {
             if (app.getServerPort() == entry.getPort()) {
                 for (ServerLifecycleListener l : listeners) {
                     try {
                         if (isRunning) {
                             l.onWebApplicationReady(app);
-                        } else if (entry.getState() == ServerState.STOPPED || entry.getState() == ServerState.FAILED) {
+                        } else if (entry.getState() == ServerState.STOPPED || entry.getState() == ServerState.FAILED
+                                || entry.getState() == ServerState.BLOCKED) {
                             l.onWebApplicationUnavailable(app);
                         }
                     } catch (Throwable t) {
@@ -475,7 +476,7 @@ public class ServerManager {
                 PortAvailabilityChecker.ConflictReport report = PortAvailabilityChecker.inspectPort(port, "Secondary Evolution Server (AI Chat / Portal)");
                 if (report.isInUse()) {
                     Log.log("[ServerManager] " + report.toString());
-                    updateState(port, ServerState.FAILED, report.toString());
+                    updateState(port, ServerState.BLOCKED, report.toString());
                     throw new IOException(report.toString());
                 }
 
@@ -507,7 +508,7 @@ public class ServerManager {
             PortAvailabilityChecker.ConflictReport report = PortAvailabilityChecker.inspectPort(port, "Primary Evolution Server");
             if (report.isInUse()) {
                 Log.log("[ServerManager] " + report.toString());
-                updateState(port, ServerState.FAILED, report.toString());
+                updateState(port, ServerState.BLOCKED, report.toString());
                 throw new IOException(report.toString());
             }
 
@@ -651,7 +652,7 @@ public class ServerManager {
 
     public boolean isPortRunning(int port) {
         ServerEntry entry = serverEntries.get(port);
-        if (entry != null && entry.getState() == ServerState.RUNNING) {
+        if (entry != null && entry.isRunning()) {
             return true;
         }
         return isRunning(port);
@@ -702,7 +703,7 @@ public class ServerManager {
     public Map<Integer, Boolean> getServerStatuses() {
         Map<Integer, Boolean> statuses = new HashMap<>();
         for (ServerEntry entry : serverEntries.values()) {
-            statuses.put(entry.getPort(), entry.getState() == ServerState.RUNNING);
+            statuses.put(entry.getPort(), entry.isRunning());
         }
         return statuses;
     }
@@ -719,7 +720,7 @@ public class ServerManager {
             if (alive) {
                 entry.setState(ServerState.RUNNING);
                 entry.setLastError(null);
-            } else if (entry.getState() == ServerState.RUNNING) {
+            } else if (entry.getState() == ServerState.RUNNING || entry.getState() == ServerState.DEGRADED) {
                 entry.setState(ServerState.STOPPED);
             }
             notifyStateChanged(entry);

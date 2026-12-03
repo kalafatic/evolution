@@ -974,13 +974,14 @@ public class BrowserPage extends Composite implements ServerLifecycleListener {
         if (isDisposed()) return;
         Display.getDefault().asyncExec(() -> {
             if (isDisposed()) return;
-            boolean isRunning = (entry.getState() == ServerState.RUNNING);
+            boolean isRunning = (entry.getState() == ServerState.RUNNING || entry.getState() == ServerState.DEGRADED);
             for (WebApplicationDescriptor webApp : ServerManager.getInstance().getWebApplications()) {
                 if (webApp.getServerPort() == entry.getPort()) {
                     if (isRunning) {
                         tabManager.updateAppAvailability(webApp.getId(), true);
                         tabManager.openOrActivate(webApp.getFullUrl(), webApp.getName(), webApp);
-                    } else if (entry.getState() == ServerState.STOPPED || entry.getState() == ServerState.FAILED) {
+                    } else if (entry.getState() == ServerState.STOPPED || entry.getState() == ServerState.FAILED
+                            || entry.getState() == ServerState.BLOCKED) {
                         tabManager.updateAppAvailability(webApp.getId(), false);
                     }
                 }
