@@ -281,4 +281,32 @@ public class ForgeSettingsDialogHardwareEstimationTest {
             }
         }
     }
+
+    @Test
+    public void testPreferMeasuredThroughputReducesEstimate() throws Exception {
+        ForgeTrainingEstimationAgent agent = ForgeTrainingEstimationAgent.getInstance();
+        java.nio.file.Path store = tempFolder.newFolder("forge-measurements").toPath();
+        try {
+            agent.configureMeasurementsStore(store);
+            agent.resetMeasurementsForTesting();
+
+            long bytes = 10L * 1024 * 1024;
+            int epochs = 10;
+            double analytical = agent.calculateEstimatedForgingSeconds("SMALL", epochs, bytes);
+            double noMeasured = agent.calculateEstimatedForgingSecondsPreferMeasured("SMALL", epochs, bytes);
+            assertEquals("without measurements the prefer-measured estimate must equal the analytical one",
+                    analytical, noMeasured, 1.0);
+
+            // A real recorded run must be preferred over the pessimistic analytical baseline.
+            agent.recordTrainingMeasurement("SMALL", 2000.0, 10.0, 1000L);
+            double measured = agent.calculateEstimatedForgingSecondsPreferMeasured("SMALL", epochs, bytes);
+            assertTrue("with a recorded run the estimate must shrink well below the analytical one",
+                    measured < noMeasured / 2.0);
+            double expected = (bytes / 4.0) * epochs / 2000.0;
+            assertEquals("estimate must use the measured throughput", expected, measured, expected * 0.01);
+        } finally {
+            agent.configureMeasurementsStore(null); // restore the default store
+            agent.resetMeasurementsForTesting();
+        }
+    }
 }

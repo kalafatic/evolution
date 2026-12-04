@@ -8,7 +8,10 @@ import static org.junit.Assert.assertTrue;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Properties;
 import java.util.Set;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
@@ -106,6 +109,80 @@ public class GpuBundleWiringTest {
                 content.contains("id=\"" + WRAPPER_SYMBOLIC + "\""));
     }
 
+    /**
+     * Guards the exact Eclipse PDE build.properties conditions that made the GPU bundle
+     * unresolvable in the IDE. When any of them is violated PDE marks the project with
+     * fatal {@code org.eclipse.pde.core.problem} markers, the bundle is not exported to the
+     * requiredPlugins classpath container, and {@code forge.trainer} fails with
+     * "The import eu.kalafatic.evolution.gpu cannot be resolved".
+     */
+    @Test
+    public void wrapperBuildPropertiesArePdeConsistent() throws Exception {
+        File wrapperDir = new File(repoRoot(), "eu.kalafatic.evolution.gpu.bundle");
+        File buildProperties = new File(wrapperDir, "build.properties");
+        assertTrue("gpu.bundle/build.properties must exist", buildProperties.isFile());
+
+        Properties bp = new Properties();
+        try (InputStream is = new java.io.FileInputStream(buildProperties)) {
+            bp.load(is);
+        }
+
+        // The wrapper owns no source (all classes live in the embedded lib/gpu.jar), so it
+        // must declare neither source.. nor output... A source.. pointing at a missing folder
+        // triggers "The folder 'X' does not exist in the workspace", and an output.. pointing
+        // at a never-created output folder (e.g. bin/) triggers "The folder 'bin/' does not
+        // exist". Either error marks the bundle unresolvable and breaks forge.trainer's
+        // Require-Bundle with "The import eu.kalafatic.evolution.gpu cannot be resolved".
+        assertNull("source-less wrapper must not declare a source.. entry", bp.getProperty("source.."));
+        assertNull("source-less wrapper must not declare an output.. entry", bp.getProperty("output.."));
+
+        // The embedded native jar must actually be packed into the OSGi bundle.
+        String binIncludes = bp.getProperty("bin.includes");
+        assertNotNull("build.properties bin.includes is required", binIncludes);
+        assertTrue("bin.includes must pack META-INF/", binIncludes.contains("META-INF/"));
+        assertTrue("bin.includes must pack lib/ (the embedded GPU jar)", binIncludes.contains("lib/"));
+    }
+
+    /**
+     * The wrapper has no source of its own; Jackson is only referenced by the embedded jar at
+     * runtime. A mandatory Jackson Import-Package makes Eclipse PDE report an unsatisfied
+     * constraint and refuse to resolve the bundle. Keep every Jackson import optional.
+     */
+    @Test
+    public void wrapperJacksonImportsStayOptional() throws Exception {
+        File wrapperManifest = repoFile("eu.kalafatic.evolution.gpu.bundle", "META-INF", "MANIFEST.MF");
+        Manifest m = readManifest(wrapperManifest);
+        String imports = m.getMainAttributes().getValue("Import-Package");
+        if (imports == null) {
+            return; // no package imports is also a valid (resolvable) configuration
+        }
+        for (String clause : splitHeaderClauses(imports)) {
+            if (clause.contains("com.fasterxml.jackson")) {
+                assertTrue("Jackson import must stay resolution:=optional: " + clause.trim(),
+                        clause.contains("resolution:=optional"));
+            }
+        }
+    }
+
+    /**
+     * The jar that actually ships inside the wrapper must not carry its own OSGi identity;
+     * otherwise PDE sees a second bundle with the same exported packages (a duplicate
+     * Bundle-SymbolicName) and resolution becomes ambiguous.
+     */
+    @Test
+    public void embeddedGpuJarHasNoOsgiIdentity() throws Exception {
+        File gpuJar = repoFile("eu.kalafatic.evolution.gpu.bundle", "lib", "gpu.jar");
+        try (JarFile jf = new JarFile(gpuJar)) {
+            Manifest m = jf.getManifest();
+            assertNotNull("lib/gpu.jar must carry a manifest", m);
+            assertNull("embedded lib/gpu.jar must not declare Bundle-SymbolicName"
+                            + " (a duplicate OSGi identity breaks PDE resolution)",
+                    m.getMainAttributes().getValue("Bundle-SymbolicName"));
+            assertNull("embedded lib/gpu.jar must not declare Export-Package",
+                    m.getMainAttributes().getValue("Export-Package"));
+        }
+    }
+
     // ------------------------------------------------------------------
     // helpers
     // ------------------------------------------------------------------
@@ -123,6 +200,36 @@ public class GpuBundleWiringTest {
             f = new File(f, s);
         }
         return f;
+    }
+
+    private static File repoRoot() {
+        return findRepoRoot(new File(System.getProperty("user.dir")));
+    }
+
+    /**
+     * Splits an OSGi header value into clauses, honouring double-quoted strings so that a
+     * comma inside a version range (e.g. {@code [2.17.0,3.0.0)}) does not split a clause.
+     */
+    private static List<String> splitHeaderClauses(String header) {
+        List<String> clauses = new ArrayList<>();
+        StringBuilder current = new StringBuilder();
+        boolean inQuote = false;
+        for (int i = 0; i < header.length(); i++) {
+            char c = header.charAt(i);
+            if (c == '"') {
+                inQuote = !inQuote;
+            }
+            if (c == ',' && !inQuote) {
+                clauses.add(current.toString());
+                current.setLength(0);
+            } else {
+                current.append(c);
+            }
+        }
+        if (current.length() > 0) {
+            clauses.add(current.toString());
+        }
+        return clauses;
     }
 
     private static File findRepoRoot(File start) {

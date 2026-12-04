@@ -16,4 +16,3 @@ Export-Package: eu.kalafatic.evolution.forge.trainer.api,
   eu.kalafatic.evolution.forge.trainer.impl.llm,
   eu.kalafatic.evolution.forge.trainer.device,
   eu.kalafatic.evolution.forge.trainer.service
-Import-Package: eu.kalafatic.evolution.gpu.trainer

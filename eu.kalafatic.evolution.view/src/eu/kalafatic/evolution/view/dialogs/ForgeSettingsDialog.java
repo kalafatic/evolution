@@ -22,6 +22,9 @@ import org.eclipse.swt.events.ModifyListener;
 import org.eclipse.swt.events.SelectionAdapter;
 import org.eclipse.swt.events.SelectionEvent;
 import org.eclipse.swt.events.SelectionListener;
+import org.eclipse.swt.graphics.Color;
+import org.eclipse.swt.graphics.Font;
+import org.eclipse.swt.graphics.FontData;
 import org.eclipse.swt.graphics.Point;
 import org.eclipse.swt.layout.GridData;
 import org.eclipse.swt.layout.GridLayout;
@@ -216,7 +219,11 @@ public class ForgeSettingsDialog extends Dialog {
     }
 
     public double getEstimatedForgingSeconds() {
-        return calculateEstimatedForgingSeconds(selectedModelSize, selectedEpochs, calculateTotalDatasetBytes());
+        // Prefer real measured throughput for this model size (falls back to the
+        // analytical preliminary baseline when no measurement exists). This keeps the
+        // displayed estimate consistent with the "measured history" throughput label.
+        return ForgeTrainingEstimationAgent.getInstance()
+                .calculateEstimatedForgingSecondsPreferMeasured(selectedModelSize, selectedEpochs, calculateTotalDatasetBytes());
     }
 
     public static double calculateEstimatedForgingSeconds(String modelSize, int epochs, long datasetBytes) {
@@ -271,6 +278,15 @@ public class ForgeSettingsDialog extends Dialog {
     private ProgressBar liveProgressBar;
     private Label liveMetricsLabel;
     private Label liveEtaLabel;
+    private Label liveBudgetLabel;
+
+    // Status/budget color coding + bold emphasis (created lazily, disposed on close)
+    private Color statusOkColor;
+    private Color statusRunColor;
+    private Color statusWarnColor;
+    private Color statusFailColor;
+    private Color statusIdleColor;
+    private Font boldFont;
 
     // Live monitor zoom (applied to both the center graphs and the monitoring tabs)
     private Label zoomLevelLabel;
@@ -408,11 +424,61 @@ public class ForgeSettingsDialog extends Dialog {
     @Override
     public boolean close() {
         stopAutoRefresh();
+        disposeUiResources();
         return super.close();
     }
 
     private void stopAutoRefresh() {
         disposedTimer = true;
+    }
+
+    /** Disposes SWT colors/fonts created by this dialog (avoids resource leak reports). */
+    private void disposeUiResources() {
+        Color[] colors = { statusOkColor, statusRunColor, statusWarnColor, statusFailColor, statusIdleColor };
+        for (Color c : colors) {
+            if (c != null && !c.isDisposed()) c.dispose();
+        }
+        statusOkColor = null;
+        statusRunColor = null;
+        statusWarnColor = null;
+        statusFailColor = null;
+        statusIdleColor = null;
+        if (boldFont != null && !boldFont.isDisposed()) boldFont.dispose();
+        boldFont = null;
+    }
+
+    /** Lazily creates and caches a bold variant of the system font. */
+    private Font getBoldFont(Display display) {
+        if (boldFont == null || boldFont.isDisposed()) {
+            FontData[] data = display.getSystemFont().getFontData();
+            for (FontData d : data) {
+                d.setStyle(d.getStyle() | SWT.BOLD);
+            }
+            boldFont = new Font(display, data);
+        }
+        return boldFont;
+    }
+
+    /** Maps a training status to an emphasis color for the status label. */
+    private Color colorForStatus(String status) {
+        String s = status == null ? "" : status.trim().toUpperCase();
+        if (s.startsWith("RUNNING") || s.startsWith("TRAINING") || s.startsWith("PROCESSING")) return statusRunColor;
+        if (s.startsWith("PAUSED") || s.startsWith("INTERRUPTED") || s.startsWith("STOPPED")) return statusWarnColor;
+        if (s.startsWith("COMPLETED") || s.startsWith("FINISHED")) return statusOkColor;
+        if (s.startsWith("FAILED") || s.startsWith("ABORTED") || s.startsWith("CANCELLED") || s.startsWith("ERROR")) return statusFailColor;
+        return statusIdleColor;
+    }
+
+    /** Maps a budget state to an emphasis color for the live budget label. */
+    private Color colorForBudget(ForgeTelemetrySnapshot snap) {
+        if (snap == null) return statusIdleColor;
+        switch (snap.budgetState) {
+            case ON_TRACK:
+            case COMPLETED: return statusOkColor;
+            case AT_RISK: return statusWarnColor;
+            case EXCEEDS_BUDGET: return statusFailColor;
+            default: return statusIdleColor;
+        }
     }
 
     @Override
@@ -512,8 +578,11 @@ public class ForgeSettingsDialog extends Dialog {
 
         sashForm.setWeights(new int[] { 28, 48, 24 });
 
-        // Initial HTML render
-        renderAll();
+        // Initial render: capture telemetry once so the status strip, live cards,
+        // action-button enablement and graphs all reflect the real state on open
+        // (previously only the HTML graphs were rendered and the buttons/status
+        // stayed at their default enabled/UNKNOWN state until the first tick).
+        captureAndRender(true);
 
         // Start the automatic refresh loop (UI-thread timer; never blocks SWT).
         disposedTimer = false;
@@ -541,6 +610,15 @@ public class ForgeSettingsDialog extends Dialog {
         sessionStatusLabel = new Label(strip, SWT.NONE);
         sessionStatusLabel.setText("UNKNOWN");
         sessionStatusLabel.setLayoutData(new GridData(SWT.FILL, SWT.CENTER, true, false));
+        sessionStatusLabel.setFont(getBoldFont(sessionStatusLabel.getDisplay()));
+        Display statusDisplay = sessionStatusLabel.getDisplay();
+        if (statusOkColor == null) {
+            statusOkColor = new Color(statusDisplay, 16, 185, 129);   // emerald-500
+            statusRunColor = new Color(statusDisplay, 37, 99, 235);   // blue-600
+            statusWarnColor = new Color(statusDisplay, 245, 158, 11); // amber-500
+            statusFailColor = new Color(statusDisplay, 239, 68, 68);  // red-500
+            statusIdleColor = new Color(statusDisplay, 107, 114, 128); // slate-500
+        }
 
         GUIFactory.INSTANCE.createLabel(strip, "Phase:");
         phaseLabel = new Label(strip, SWT.NONE);
@@ -617,6 +695,10 @@ public class ForgeSettingsDialog extends Dialog {
         liveEtaLabel = new Label(cards, SWT.WRAP);
         liveEtaLabel.setText("ETA: N/A");
         liveEtaLabel.setLayoutData(new GridData(SWT.FILL, SWT.CENTER, true, false, 4, 1));
+
+        liveBudgetLabel = new Label(cards, SWT.WRAP);
+        liveBudgetLabel.setText("Budget: —");
+        liveBudgetLabel.setLayoutData(new GridData(SWT.FILL, SWT.CENTER, true, false, 4, 1));
     }
 
     private void buildZoomBar(Composite parent) {
@@ -1263,6 +1345,7 @@ public class ForgeSettingsDialog extends Dialog {
 
         Label titleLabel = new Label(headerComp, SWT.NONE);
         titleLabel.setText(titleText);
+        titleLabel.setFont(getBoldFont(titleLabel.getDisplay()));
         titleLabel.setLayoutData(new GridData(SWT.FILL, SWT.CENTER, true, false));
 
         Button maxBtn = new Button(headerComp, SWT.PUSH | SWT.FLAT);
@@ -1438,6 +1521,15 @@ public class ForgeSettingsDialog extends Dialog {
         }
         if (liveEtaLabel != null && !liveEtaLabel.isDisposed() && changed) {
             liveEtaLabel.setText(etaText(snap));
+        }
+        if (sessionStatusLabel != null && !sessionStatusLabel.isDisposed()) {
+            Color statusColor = colorForStatus(snap.status);
+            if (statusColor != null) sessionStatusLabel.setForeground(statusColor);
+        }
+        if (liveBudgetLabel != null && !liveBudgetLabel.isDisposed() && changed) {
+            liveBudgetLabel.setText(budgetTitle(snap) + " — " + budgetSubtitle(snap));
+            Color budgetColor = colorForBudget(snap);
+            if (budgetColor != null) liveBudgetLabel.setForeground(budgetColor);
         }
         if (changed) {
             updateActionButtonStates(snap);
@@ -1790,11 +1882,13 @@ public class ForgeSettingsDialog extends Dialog {
             long tokens = estimateTotalTrainingTokens();
             double params = getModelParameterCount(selectedModelSize);
             double measured = ForgeTrainingEstimationAgent.getInstance().getMeasuredTokensPerSecond(selectedModelSize);
-            String basis = measured > 0
+            boolean measuredBasis = measured > 0;
+            String basis = measuredBasis
                     ? String.format("Measured history: %.1f tok/s", measured)
                     : "ANALYTICAL PRELIMINARY (no measured runs yet)";
-            estTimeLabel.setText(String.format("Data: %.2f MB | Tokens: %.2f M | Model: %s (%.1fM params) | Preliminary Est. Time: %s | %s",
-                bytes / (1024.0 * 1024.0), tokens / 1_000_000.0, selectedModelSize, params / 1_000_000.0, formatDuration(estSec), basis));
+            String estPrefix = measuredBasis ? "Est. Time (measured history)" : "Preliminary Est. Time";
+            estTimeLabel.setText(String.format("Data: %.2f MB | Tokens: %.2f M | Model: %s (%.1fM params) | %s: %s | %s",
+                bytes / (1024.0 * 1024.0), tokens / 1_000_000.0, selectedModelSize, params / 1_000_000.0, estPrefix, formatDuration(estSec), basis));
         }
     }
 
@@ -3242,7 +3336,7 @@ public class ForgeSettingsDialog extends Dialog {
             }
         });
 
-        cancelBtn = createButton(parent, 2004, "Cancel", false);
+        cancelBtn = createButton(parent, 2004, "Abort Training", false);
         cancelBtn.setToolTipText("Immediately cancel (abort) training and discard the unfinished model.");
         cancelBtn.addSelectionListener(new SelectionAdapter() {
             @Override
@@ -3260,7 +3354,7 @@ public class ForgeSettingsDialog extends Dialog {
             }
         });
 
-        finishBtn = createButton(parent, 1001, "Stop & Finalize", false);
+        finishBtn = createButton(parent, 1001, "Stop and Finalize", false);
         finishBtn.setToolTipText("Gracefully stop training at current state/epoch and export valid .evo model files");
         finishBtn.addSelectionListener(new SelectionAdapter() {
             @Override

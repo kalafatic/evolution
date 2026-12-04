@@ -132,6 +132,6 @@ public final class ForgeGpuVerificationReport {
     }
 
     private static String fmtLoss(double v) {
-        return Double.isNaN(v) || Double.isInfinite(v) ? "N/A" : String.format("%.4f", v);
+        return (Double.isNaN(v) || Double.isInfinite(v) || v <= 0.0) ? "N/A" : String.format("%.4f", v);
     }
 }

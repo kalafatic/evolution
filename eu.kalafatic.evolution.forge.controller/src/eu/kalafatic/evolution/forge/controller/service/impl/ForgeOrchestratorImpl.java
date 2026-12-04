@@ -360,8 +360,9 @@ public class ForgeOrchestratorImpl implements ForgeOrchestrator {
                 @Override
                 public void onEpochCompleted(int epoch, int totalEpochs, double trainLoss, double valLoss, long durationMs) {
                     // Note: epoch argument is 1-based (1..totalEpochs)
-                    logToFile(logFile, String.format("[FORGE][EPOCH] Epoch %d/%d completed in %s | Train Loss: %.4f | Val Loss: %.4f",
-                            epoch, totalEpochs, eu.kalafatic.evolution.forge.trainer.impl.llm.EvoLlmTrainer.formatDuration(durationMs), trainLoss, valLoss));
+                    logToFile(logFile, String.format("[FORGE][EPOCH] Epoch %d/%d completed in %s | Train Loss: %.4f | Val Loss: %s",
+                            epoch, totalEpochs, eu.kalafatic.evolution.forge.trainer.impl.llm.EvoLlmTrainer.formatDuration(durationMs), trainLoss,
+                            valLoss > 0 ? String.format("%.4f", valLoss) : "N/A"));
 
                     boolean isPeriodic = (epoch % checkpointFreq == 0);
                     boolean isFinal = (epoch == totalEpochs);

@@ -14,6 +14,7 @@ import eu.kalafatic.evolution.forge.trainer.api.TrainingResult;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingTerminationStatus;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingWorkloadPlan;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingWorkloadPlanner;
+import eu.kalafatic.evolution.forge.trainer.api.ValidationStatus;
 
 import java.util.*;
 
@@ -96,6 +97,12 @@ public class EvoLlmTrainer {
     private float beta2 = 0.95f;
     private float eps = 1e-8f;
     private float maxGradNorm = 1.0f;
+    // Divergence detection: a completed epoch whose loss exceeds the best-seen loss by the
+    // threshold ratio (or the previous epoch by the spike ratio) for `patience` consecutive
+    // epochs triggers a safe stop with the best checkpoint preserved.
+    private float divergenceThreshold = 2.0f;
+    private int divergencePatience = 3;
+    private float suddenSpikeRatio = 5.0f;
     private float validationSplitRatio = 0.1f;
     private int microBatchSize = 4;
     private int accumulationSteps = 2;
@@ -164,6 +171,12 @@ public class EvoLlmTrainer {
     public void setValidationSplitRatio(float ratio) { this.validationSplitRatio = Math.max(0.0f, Math.min(0.5f, ratio)); }
     public void setLearningRate(float lr) { this.initialLr = lr; }
     public void setMaxGradNorm(float maxGradNorm) { this.maxGradNorm = maxGradNorm; }
+    /** Loss ratio over the best-seen loss that counts as a divergent epoch (default 2.0). */
+    public void setDivergenceThreshold(float threshold) { this.divergenceThreshold = Math.max(1.0f, threshold); }
+    /** Number of consecutive divergent epochs required before a safe divergence stop (default 3). */
+    public void setDivergencePatience(int patience) { this.divergencePatience = Math.max(1, patience); }
+    /** Loss ratio over the previous epoch that counts as a sudden spike (default 5.0). */
+    public void setSuddenSpikeRatio(float ratio) { this.suddenSpikeRatio = Math.max(2.0f, ratio); }
 
     public void setWarmupSteps(int warmupSteps) { this.configuredWarmupSteps = warmupSteps > 0 ? warmupSteps : -1; }
     public int getWarmupSteps() { return configuredWarmupSteps; }
@@ -553,6 +566,11 @@ public class EvoLlmTrainer {
         bestEpoch = -1;
         bestCheckpointWeights = null;
 
+        // Divergence detection state (best train-loss reference + sudden-spike reference).
+        double bestTrainLoss = Double.POSITIVE_INFINITY;
+        int consecutiveAboveBest = 0;
+        double prevEpochLoss = Double.NaN;
+
         try {
             for (int epoch = startEpoch; epoch < epochs; epoch++) {
                 if (Thread.currentThread().isInterrupted()) {
@@ -691,6 +709,15 @@ public class EvoLlmTrainer {
                     optimizerNanosTotal += (System.nanoTime() - optStart);
                     optimizerStepsExecuted++;
 
+                    if (Float.isNaN(optimizer.getLastGradNorm()) || Float.isInfinite(optimizer.getLastGradNorm())) {
+                        result.setTerminationStatus(TrainingTerminationStatus.TRAINING_FAILED);
+                        result.setTerminationReason(TerminationReason.NAN_OR_INF_LOSS);
+                        result.setModelValid(false);
+                        result.setFailureDetails("Non-finite global gradient norm at optimizer step " + optStep);
+                        epochStoppedEarly = true;
+                        break;
+                    }
+
                     totalProcessedTokens += windowValidTokens;
                     lastProcessedTokens = totalProcessedTokens;
 
@@ -759,6 +786,49 @@ public class EvoLlmTrainer {
                     break;
                 }
 
+                // Parameter finiteness guard: a non-finite weight is unrecoverable and must
+                // never be silently accepted.
+                if (!allParametersFinite()) {
+                    System.err.printf("[EVO Trainer] Non-finite parameter detected after epoch %d.%n", epoch + 1);
+                    result.setTerminationStatus(TrainingTerminationStatus.TRAINING_FAILED);
+                    result.setTerminationReason(TerminationReason.PARAM_NOT_FINITE);
+                    result.setModelValid(false);
+                    result.setFailureDetails("Non-finite parameter detected after epoch " + (epoch + 1));
+                    break;
+                }
+
+                // Divergence detection: sudden spike or persistent degradation vs the
+                // best-seen train loss. On divergence the best checkpoint is preserved.
+                if (bestTrainLoss != Double.POSITIVE_INFINITY) {
+                    boolean persistent = avgTrainLoss > bestTrainLoss * divergenceThreshold;
+                    boolean spike = !Double.isNaN(prevEpochLoss) && prevEpochLoss > 0.0
+                            && avgTrainLoss > prevEpochLoss * suddenSpikeRatio;
+                    if (spike || persistent) {
+                        consecutiveAboveBest++;
+                    } else {
+                        consecutiveAboveBest = 0;
+                    }
+                    if (consecutiveAboveBest >= divergencePatience) {
+                        System.err.printf("[EVO Trainer] Divergence detected after epoch %d (train %.4f vs best %.4f).%n",
+                                epoch + 1, avgTrainLoss, bestTrainLoss);
+                        result.setTerminationStatus(TrainingTerminationStatus.TRAINING_FAILED);
+                        result.setTerminationReason(TerminationReason.DIVERGENCE_DETECTED);
+                        result.setModelValid(false);
+                        result.setFailureDetails("Loss diverged at epoch " + (epoch + 1) + ": train " + avgTrainLoss
+                                + " vs best " + bestTrainLoss + " (best checkpoint preserved)");
+                        break;
+                    }
+                }
+                if (bestTrainLoss == Double.POSITIVE_INFINITY || avgTrainLoss < bestTrainLoss) {
+                    bestTrainLoss = avgTrainLoss;
+                }
+                prevEpochLoss = avgTrainLoss;
+
+                // Per-epoch telemetry (LR, gradient norm, clipping, steps, tokens, samples).
+                result.addEpochMetrics(new TrainingResult.EpochMetrics(epoch + 1, avgTrainLoss, avgValLoss,
+                        optimizer.getLr(), optimizer.getLastGradNorm(), optimizer.getClippedSteps(), optStep,
+                        totalProcessedTokens, trainSamples.size(), epochDuration));
+
                 lossHistory.add(avgTrainLoss);
                 if (lossHistory.size() > MAX_LOSS_HISTORY) {
                     lossHistory.remove(0);
@@ -771,10 +841,11 @@ public class EvoLlmTrainer {
                 result.setCompletedSteps(optStep);
                 result.setLastLoss(avgTrainLoss);
                 result.setValLoss(avgValLoss);
+                applyValidationResult(result, valSamples, avgValLoss);
 
                 // Track the best-validation checkpoint so the caller can restore the
                 // best-generalizing model rather than the final (possibly overfit) one.
-                if (!valSamples.isEmpty() && !Double.isNaN(avgValLoss) && avgValLoss < bestValLoss) {
+                if (avgValLoss > 0 && avgValLoss < bestValLoss) {
                     bestValLoss = avgValLoss;
                     bestEpoch = epoch + 1;
                     List<Tensor> params = model.parameters();
@@ -791,8 +862,8 @@ public class EvoLlmTrainer {
                     }
                 }
 
-                System.out.printf("[EVO Epoch %d/%d] Train Loss (NLL/token): %.4f | Val Loss (NLL/token): %.4f | Time: %s%n",
-                        epoch + 1, epochs, avgTrainLoss, avgValLoss, formatDuration(epochDuration));
+                System.out.printf("[EVO Epoch %d/%d] Train Loss (NLL/token): %.4f | Val Loss (NLL/token): %s | Time: %s%n",
+                        epoch + 1, epochs, avgTrainLoss, avgValLoss > 0 ? String.format("%.4f", avgValLoss) : "N/A", formatDuration(epochDuration));
 
                 for (ProgressListener listener : progressListeners) {
                     listener.onEpochCompleted(epoch + 1, epochs, avgTrainLoss, avgValLoss, epochDuration);
@@ -850,6 +921,32 @@ public class EvoLlmTrainer {
         // Consume the control flags of this run so a later train() invocation
         // on the same trainer instance is not immediately stopped/paused/aborted.
         clearRequestFlags();
+        return result;
+    }
+
+    /**
+     * Trains with controlled divergence recovery. On
+     * {@link TerminationReason#DIVERGENCE_DETECTED} (and when a best-validation checkpoint
+     * exists), restores the best checkpoint, halves the learning rate (never below
+     * {@link #minLr}) and retries, up to {@code maxRecoveries} times. Each retry starts from
+     * the restored weights with freshly initialised optimizer moments, so this is an
+     * evidence-based recovery rather than an arbitrary hyperparameter change.
+     */
+    public TrainingResult trainWithRecovery(List<?> rawSamples, int epochs, int maxRecoveries) {
+        TrainingResult result = train(rawSamples, epochs);
+        int recoveries = 0;
+        while (result.getTerminationReason() == TerminationReason.DIVERGENCE_DETECTED
+                && recoveries < maxRecoveries
+                && hasBestCheckpoint()) {
+            recoveries++;
+            float previousLr = this.initialLr;
+            this.initialLr = Math.max(this.minLr, this.initialLr * 0.5f);
+            restoreBestCheckpoint();
+            System.err.printf("[EVO Trainer] Divergence recovery %d/%d: restored best checkpoint, LR %.6f -> %.6f.%n",
+                    recoveries, maxRecoveries, previousLr, this.initialLr);
+            result = train(rawSamples, epochs);
+        }
+        result.getMetadata().put("divergenceRecoveries", recoveries);
         return result;
     }
 
@@ -937,7 +1034,10 @@ public class EvoLlmTrainer {
     }
 
     public double evaluateValidation(List<TrainingSample> valSamples) {
-        if (valSamples.isEmpty()) return 0.0;
+        // Sentinel: a negative value means "validation was not performed / not measurable".
+        // A genuine cross-entropy loss is always > 0, so -1 is unambiguous and must never
+        // be confused with a measured 0.0 loss (see ValidationStatus / "Val Loss: N/A").
+        if (valSamples == null || valSamples.isEmpty()) return -1.0;
         double totalLoss = 0.0;
         long totalValidTokens = 0;
 
@@ -964,7 +1064,45 @@ public class EvoLlmTrainer {
                 totalLoss += (logSumExp - logitsData[offset + target]);
             }
         }
-        return totalValidTokens > 0 ? (totalLoss / totalValidTokens) : 0.0;
+        return totalValidTokens > 0 ? (totalLoss / totalValidTokens) : -1.0;
+    }
+
+    /**
+     * Derives the explicit {@link ValidationStatus} from a completed epoch's measured or
+     * unmeasured validation loss. Never substitutes {@code 0.0} for missing validation: a
+     * negative sentinel loss is mapped to INVALID and an empty split to NOT_VALIDATED.
+     */
+    private void applyValidationResult(TrainingResult result, List<TrainingSample> valSamples, double avgValLoss) {
+        if (valSamples == null || valSamples.isEmpty()) {
+            result.setValidationStatus(ValidationStatus.NOT_VALIDATED);
+        } else if (Double.isNaN(avgValLoss) || Double.isInfinite(avgValLoss)) {
+            result.setValidationStatus(ValidationStatus.ERROR);
+        } else if (avgValLoss < 0.0) {
+            result.setValidationStatus(ValidationStatus.INVALID);
+        } else {
+            result.setValidationStatus(ValidationStatus.PASS);
+            result.setValidationSampleCount(valSamples.size());
+            long tokens = 0;
+            for (TrainingSample s : valSamples) {
+                for (boolean m : s.lossMask) {
+                    if (m) tokens++;
+                }
+            }
+            result.setValidationTokenCount(tokens);
+        }
+        result.getMetadata().put("validationStatus", result.getValidationStatus().name());
+        result.getMetadata().put("validationSamples", result.getValidationSampleCount());
+        result.getMetadata().put("validationTokens", result.getValidationTokenCount());
+    }
+
+    /** True when every model parameter is finite (no NaN / ±Inf weights). */
+    private boolean allParametersFinite() {
+        for (Tensor p : model.parameters()) {
+            for (float v : p.getData()) {
+                if (Float.isNaN(v) || Float.isInfinite(v)) return false;
+            }
+        }
+        return true;
     }
 
     private List<TrainingBatch> buildBatches(List<TrainingSample> samples, int batchSize) {
@@ -1038,6 +1176,9 @@ public class EvoLlmTrainer {
         private int stepCounter = 0;
         private final Map<Tensor, float[]> m = new IdentityHashMap<>();
         private final Map<Tensor, float[]> v = new IdentityHashMap<>();
+        private float lastGradNorm = 0.0f;
+        private boolean lastClipped = false;
+        private int clippedSteps = 0;
 
         public EmbeddedAdamW(float lr, float beta1, float beta2, float eps, float weightDecay) {
             this.lr = lr; this.beta1 = beta1; this.beta2 = beta2; this.eps = eps; this.weightDecay = weightDecay;
@@ -1111,7 +1252,10 @@ public class EvoLlmTrainer {
             sumSquareGrads += calculateGroupGradNorm(groups.noDecayParameters);
 
             float globalNorm = (float) Math.sqrt(sumSquareGrads);
+            this.lastGradNorm = globalNorm;
             float clipScale = (maxGradNorm > 0.0f && globalNorm > maxGradNorm) ? (maxGradNorm / globalNorm) : 1.0f;
+            this.lastClipped = clipScale < 1.0f;
+            if (this.lastClipped) this.clippedSteps++;
 
             float biasCorrection1 = 1.0f - (float) Math.pow(beta1, stepCounter);
             float biasCorrection2 = 1.0f - (float) Math.pow(beta2, stepCounter);
@@ -1119,6 +1263,15 @@ public class EvoLlmTrainer {
             updateGroup(groups.decayParameters, clipScale, biasCorrection1, biasCorrection2, true);
             updateGroup(groups.noDecayParameters, clipScale, biasCorrection1, biasCorrection2, false);
         }
+
+        /** Global gradient norm of the most recent step (pre-clipping). */
+        public float getLastGradNorm() { return lastGradNorm; }
+
+        /** True when the most recent step was clipped to maxGradNorm. */
+        public boolean isLastClipped() { return lastClipped; }
+
+        /** Cumulative number of clipped optimizer steps. */
+        public int getClippedSteps() { return clippedSteps; }
 
         private double calculateGroupGradNorm(List<Tensor> params) {
             double sum = 0.0;

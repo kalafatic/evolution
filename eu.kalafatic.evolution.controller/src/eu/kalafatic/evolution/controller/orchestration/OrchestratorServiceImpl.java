@@ -584,10 +584,25 @@ public class OrchestratorServiceImpl implements OrchestratorService {
                 }
             } catch (Throwable e) {
                 Log.log("CRITICAL ERROR in orchestration thread: " + e.getMessage());
+                String failure = buildTerminalFailureMessage(e);
                 processLogEntry("Error: " + e.getMessage(), sessionId, turnId);
-                bus.publish(new RuntimeEvent(RuntimeEventType.TASK_FAILED, sessionId, "OrchestratorService", e.getMessage()));
+                // Every terminal state must be user-visible: emit a clear final bubble so a
+                // failed workflow never ends silently (checkpoints/artifacts are preserved).
+                processLogEntry("Final Response: " + failure, sessionId, turnId);
+                bus.publish(new RuntimeEvent(RuntimeEventType.TASK_FAILED, sessionId, "OrchestratorService", failure));
             }
         });
+    }
+
+    /** Builds a user-facing terminal message for a failed workflow run. */
+    private String buildTerminalFailureMessage(Throwable e) {
+        String msg = (e.getMessage() != null && !e.getMessage().isEmpty())
+                ? e.getMessage()
+                : e.getClass().getSimpleName();
+        return "⚠ **Workflow failed to complete.**\n\n"
+                + "- **Error:** " + msg + "\n"
+                + "- The training computation and its checkpoints are preserved where applicable; you can retry export or resume without repeating training.\n"
+                + "- Check the Forge session status for the exact lifecycle state.";
     }
 
     private void processLogEntry(String log, String sessionId, String turnId) {

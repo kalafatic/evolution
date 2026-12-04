@@ -8,5 +8,5 @@ Bundle-ClassPath: ., lib/gpu.jar
 Export-Package: eu.kalafatic.evolution.gpu.cuda,
  eu.kalafatic.evolution.gpu.diag,
  eu.kalafatic.evolution.gpu.trainer
-Import-Package: com.fasterxml.jackson.databind;version="[2.17.0,3.0.0)";resolution:=optional,com.fasterxml.jackson.databind.node;version="[2.17.0,3.0.0)";resolution:=optional
+Import-Package: com.fasterxml.jackson.databind;resolution:=optional,com.fasterxml.jackson.databind.node;resolution:=optional
 Automatic-Module-Name: eu.kalafatic.evolution.gpu

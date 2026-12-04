@@ -33,7 +33,6 @@
         <setEntry value="eu.kalafatic.dstudio.tests"/>
         <setEntry value="eu.kalafatic.dstudio.ui"/>
         <setEntry value="eu.kalafatic.dstudio.ui.inference"/>
-        <setEntry value="eu.kalafatic.evolution.gpu*2.6.11.qualifier"/>
         <setEntry value="eu.kalafatic.evolution.module"/>
         <setEntry value="eu.kalafatic.evolution.repository"/>
         <setEntry value="eu.kalafatic.evolution.supervisor"/>
@@ -315,7 +314,7 @@
         <setEntry value="eu.kalafatic.evolution.forge.runtime@default:default"/>
         <setEntry value="eu.kalafatic.evolution.forge.tokenizer@default:default"/>
         <setEntry value="eu.kalafatic.evolution.forge.trainer@default:default"/>
-        <setEntry value="eu.kalafatic.evolution.gpu*2.6.11.qualifier@default:default"/>
+        <setEntry value="eu.kalafatic.evolution.gpu@default:default"/>
         <setEntry value="eu.kalafatic.evolution.media@default:default"/>
         <setEntry value="eu.kalafatic.evolution.model.edit@default:default"/>
         <setEntry value="eu.kalafatic.evolution.model.editor@default:default"/>

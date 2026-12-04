@@ -5,9 +5,11 @@ import eu.kalafatic.evolution.forge.math.core.SimpleTensor;
 import eu.kalafatic.evolution.forge.model.protocol.*;
 
 import java.io.*;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.util.*;
 
 import org.json.JSONArray;
@@ -194,11 +196,11 @@ public class EvoModelArtifact {
         configJson.put("dff", getDff());
         configJson.put("max_seq_len", getMaxSeqLen());
         configJson.put("maxSeqLen", getMaxSeqLen());
-        configJson.put("temperature", temperature);
-        configJson.put("top_p", topP);
+        configJson.put("temperature", (double) temperature);
+        configJson.put("top_p", (double) topP);
         configJson.put("topK", topK);
         configJson.put("top_k", topK);
-        configJson.put("repeat_penalty", repeatPenalty);
+        configJson.put("repeat_penalty", (double) repeatPenalty);
         safeWriteString(dir.resolve("config.json"), configJson.toString(2));
 
         // 3. tokenizer.json
@@ -252,23 +254,38 @@ public class EvoModelArtifact {
         metadata.put("inference_frequency_penalty", String.valueOf(frequencyPenalty));
         metadata.put("inference_presence_penalty", String.valueOf(presencePenalty));
 
-        EvoModelWriter writer = new EvoModelWriter();
-        writer.writeModel(
-                path,
-                modelName,
-                architectureDescriptor,
-                tokenizerDescriptor,
-                weightNames,
-                weightShapes,
-                weightDtypes,
-                weightData,
-                metadata
-        );
+        Path dir = path.toAbsolutePath().getParent();
+        Files.createDirectories(dir);
+        Path vocabJsonPath = dir.resolve(path.getFileName().toString().replace(".evo", "_vocab.json"));
 
-        Path vocabJsonPath = path.getParent() != null ?
-                path.getParent().resolve(path.getFileName().toString().replace(".evo", "_vocab.json")) :
-                Paths.get(path.toString().replace(".evo", "_vocab.json"));
-        saveVocabularyJson(vocabJsonPath);
+        String uuid = UUID.randomUUID().toString();
+        Path tmpEvo = dir.resolve(path.getFileName().toString() + "." + uuid + ".tmp");
+        Path tmpVocab = dir.resolve(vocabJsonPath.getFileName().toString() + "." + uuid + ".tmp");
+
+        try {
+            EvoModelWriter writer = new EvoModelWriter();
+            writer.writeModel(tmpEvo, modelName, architectureDescriptor, tokenizerDescriptor,
+                    weightNames, weightShapes, weightDtypes, weightData, metadata);
+            saveVocabularyJson(tmpVocab);
+
+            // Atomic promotion: expose the .evo (and its _vocab.json) only once fully and
+            // consistently written. A failed export must never leave a partial artifact at
+            // the public path (which would then be mistaken for a valid model).
+            moveAtomically(tmpEvo, path);
+            moveAtomically(tmpVocab, vocabJsonPath);
+        } catch (IOException | RuntimeException e) {
+            try { Files.deleteIfExists(tmpEvo); } catch (IOException ignored) {}
+            try { Files.deleteIfExists(tmpVocab); } catch (IOException ignored) {}
+            throw e;
+        }
+    }
+
+    private static void moveAtomically(Path src, Path dst) throws IOException {
+        try {
+            Files.move(src, dst, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (AtomicMoveNotSupportedException e) {
+            Files.move(src, dst, StandardCopyOption.REPLACE_EXISTING);
+        }
     }
 
     public static EvoModelArtifact load(Path path) throws IOException {

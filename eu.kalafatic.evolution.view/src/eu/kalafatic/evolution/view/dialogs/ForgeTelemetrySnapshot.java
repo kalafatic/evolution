@@ -348,9 +348,10 @@ public final class ForgeTelemetrySnapshot {
 
     private static double computeInitialEstimateSeconds(Builder b) {
         if (b.totalDatasetBytes <= 0 || b.configuredEpochs <= 0) return -1.0;
-        double params = resolveParamCount(b.configuredModelSize);
+        // Prefer measured history so the summary/budget shown to the user agrees with the
+        // "measured history" throughput; fall back to the analytical estimate otherwise.
         return ForgeTrainingEstimationAgent.getInstance()
-                .calculateEstimatedForgingSecondsWithParams(params, b.configuredEpochs, b.totalDatasetBytes);
+                .calculateEstimatedForgingSecondsPreferMeasured(b.configuredModelSize, b.configuredEpochs, b.totalDatasetBytes);
     }
 
     /** Total checked dataset bytes used for the preliminary estimate. */

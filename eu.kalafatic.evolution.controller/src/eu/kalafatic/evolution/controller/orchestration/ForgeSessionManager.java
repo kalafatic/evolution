@@ -1262,8 +1262,9 @@ public class ForgeSessionManager {
                         telemetry.processedTokens, telemetry.totalTokens,
                         telemetry.tokensPerSec, telemetry.stepsPerSec,
                         telemetry.estimatedRemainingSeconds, trainLoss, valLoss, telemetry.learningRate);
-                telemetry.addLog("INFO", String.format("Epoch %d/%d completed in %s | Train Loss: %.4f | Val Loss: %.4f",
-                        epoch, totalEpochs, eu.kalafatic.utils.time.DateUtils.formatDuration(durationMs), trainLoss, valLoss));
+                telemetry.addLog("INFO", String.format("Epoch %d/%d completed in %s | Train Loss: %.4f | Val Loss: %s",
+                        epoch, totalEpochs, eu.kalafatic.utils.time.DateUtils.formatDuration(durationMs), trainLoss,
+                        valLoss > 0 ? String.format("%.4f", valLoss) : "N/A"));
             }
 
             @Override

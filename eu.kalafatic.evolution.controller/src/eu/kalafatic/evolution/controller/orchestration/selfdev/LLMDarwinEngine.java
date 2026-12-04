@@ -60,6 +60,11 @@ import eu.kalafatic.evolution.forge.trainer.impl.llm.EvoLlmTrainer;
 import eu.kalafatic.evolution.forge.trainer.device.GpuTrainingAdapter;
 import eu.kalafatic.evolution.forge.trainer.device.ForgeDeviceSelector;
 import eu.kalafatic.evolution.forge.trainer.device.TrainingDevice;
+import eu.kalafatic.evolution.forge.controller.service.gpu.GpuAdmissionGate;
+import eu.kalafatic.evolution.forge.controller.service.gpu.GpuAdmissionResult;
+import eu.kalafatic.evolution.forge.controller.service.gpu.GpuAdmissionService;
+import eu.kalafatic.evolution.forge.controller.service.gpu.NvidiaSmiGpuVramInspector;
+import eu.kalafatic.evolution.forge.controller.service.gpu.TrainingMemoryRequest;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingWorkloadPlan;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingWorkloadPlanner;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingCalibrationResult;
@@ -1377,7 +1382,9 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			}
 		}
 
-		TrainingDevice refineDevice = selectTrainingDevice();
+		TrainingDevice refineDevice = admitTrainingDevice("final-refinement",
+				actualVocabSize, overallWinner.config.embeddingSize, overallWinner.config.layers,
+				overallWinner.config.heads, dff, finalSeqLen, effectiveBatch);
 		List<Double> lossHist = null;
 		boolean cudaCompleted = false;
 		if (refineDevice == TrainingDevice.CUDA) {
@@ -1526,6 +1533,18 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		artifact.getMetadata().put("forge_mode", modelSource.getForgeMode());
 		if (modelSource.getParentIdentifier() != null) {
 			artifact.getMetadata().put("parent_model", modelSource.getParentIdentifier());
+		}
+
+		// P0-6 (crash-safe lifecycle): durably persist the trained weights, architecture,
+		// tokenizer and metadata as a reloadable directory checkpoint BEFORE packaging the
+		// .evo. If the .evo export (or any later registration step) fails, this checkpoint
+		// survives so export can be retried without repeating the training computation.
+		Path checkpointDir = Paths.get(workspaceDir.getAbsolutePath(), "forge-output", "checkpoint", dynamicModelName);
+		try {
+			artifact.saveToDirectory(checkpointDir);
+			context.log("[FORGE] Training checkpoint persisted (reloadable): " + checkpointDir);
+		} catch (Exception cpEx) {
+			context.log("[FORGE] WARNING: checkpoint persistence failed (export continues): " + cpEx.getMessage());
 		}
 
 		artifact.save(evoFilePath);
@@ -1853,6 +1872,64 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		return sel.selected;
 	}
 
+	/**
+	 * GPU admission gate for a training phase. Resolves the device policy, runs VRAM
+	 * inspection + memory estimation, and admits CUDA only on READY_GPU, CPU only on an
+	 * explicit CPU selection. Any other state BLOCKS training (no silent CUDA→CPU fallback):
+	 * the admission result is persisted and an explanatory failure is thrown.
+	 */
+	private TrainingDevice admitTrainingDevice(String phase, int vocabSize, int hiddenSize, int layers,
+			int heads, int dff, int seqLen, int batchSize) {
+		ForgeDeviceSelector.Policy policy = ForgeDeviceSelector.resolvePolicy();
+		if (policy == ForgeDeviceSelector.Policy.CPU) {
+			context.log("[FORGE-GPU-ADMISSION] phase=" + phase + " policy=CPU (explicit) — admitted to CPU.");
+			return TrainingDevice.CPU;
+		}
+
+		GpuAdmissionService service = new GpuAdmissionService(new NvidiaSmiGpuVramInspector());
+		GpuAdmissionGate gate = new GpuAdmissionGate(service, policy);
+		GpuAdmissionGate.GateResult gateResult = gate.gate(new TrainingMemoryRequest(
+				vocabSize, hiddenSize, layers, heads, dff, seqLen, batchSize, 1));
+
+		if (gateResult.admitted()) {
+			context.log("[FORGE-GPU-ADMISSION] phase=" + phase + " policy=" + policy + " state=READY_GPU — admitted to GPU.");
+			return gateResult.admittedDevice;
+		}
+
+		GpuAdmissionResult a = gateResult.admission;
+		String stateName = a != null ? a.state.name() : "UNKNOWN";
+		String detail = a != null ? a.message : "admission blocked";
+		context.log("[FORGE-GPU-ADMISSION] phase=" + phase + " state=" + stateName + " — " + detail);
+		persistGpuAdmission(phase, a);
+		throw new IllegalStateException("GPU admission failed (" + stateName + "): " + detail
+				+ " Training has NOT started. Release VRAM (unload inference models), reduce batch/seq length, or select CPU mode.");
+	}
+
+	/** Persists the admission result into the forge session state for the UI / AI Commander. */
+	private void persistGpuAdmission(String phase, GpuAdmissionResult a) {
+		try {
+			org.json.JSONObject json = new org.json.JSONObject();
+			json.put("phase", phase);
+			json.put("state", a != null ? a.state.name() : "UNKNOWN");
+			json.put("message", a != null ? a.message : "");
+			if (a != null && a.snapshot != null) {
+				json.put("gpu", a.snapshot.deviceName);
+				json.put("totalBytes", a.snapshot.totalBytes);
+				json.put("freeBytes", a.snapshot.freeBytes);
+				json.put("usedBytes", a.snapshot.usedBytes);
+			}
+			if (a != null && a.estimate != null) {
+				json.put("requiredBytes", a.estimate.requiredBytes);
+				json.put("deficitBytes", a.deficitBytes);
+				json.put("safetyMarginBytes", a.safetyMarginBytes);
+			}
+			eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager.getInstance()
+					.updateUiState(context.getSessionId(), "gpuAdmission", json.toString());
+		} catch (Exception ex) {
+			context.log("[FORGE-GPU-ADMISSION] WARNING: failed to persist admission state: " + ex.getMessage());
+		}
+	}
+
 	/** Computes the native model parameter count for a given vocabulary size (matching {@code EvoLlmArchitecture}). */
 	private static long parameterCountFor(int vocabSize, int dModel, int numBlocks, int dff) {
 		return (long) vocabSize * dModel
@@ -1861,9 +1938,9 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				+ (long) dModel * vocabSize;
 	}
 
-	/** Formats a loss metric, rendering non-finite values as "N/A" (never "NaN"). */
+	/** Formats a loss metric, rendering non-finite or non-measured (<= 0) values as "N/A" (never "NaN" or "0.0000"). */
 	private static String fmtLoss(double v) {
-		return Double.isFinite(v) ? String.format("%.4f", v) : "N/A";
+		return (Double.isFinite(v) && v > 0.0) ? String.format("%.4f", v) : "N/A";
 	}
 
 	/**
@@ -2049,7 +2126,9 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			context.log(String.format("[FORGE-CANDIDATE-METRICS] VocabSize: %d | Params: %d | Samples (Train/Val/Total): %d/%d/%d | Tokens (Train/Val): %d/%d | TokPrep: %d ms | DataPrep: %d ms",
 					actualVocabSize, paramCount, trainSamples.size(), valSamples.size(), totalCount, totalTrainTokens, totalValTokens, tTokDuration, tDataDuration));
 
-			TrainingDevice device = selectTrainingDevice();
+			TrainingDevice device = admitTrainingDevice("candidate-screening",
+					actualVocabSize, config.embeddingSize, config.layers, config.heads,
+					config.dff, seqLen, candMicroBatch * candAccumulation);
 			double trainLoss = Double.NaN;
 			double valLoss = Double.NaN;
 			List<Double> candLossHist = null;

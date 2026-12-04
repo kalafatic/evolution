@@ -578,6 +578,31 @@ public class ForgeTrainingEstimationAgent {
         return Double.isNaN(seconds) || Double.isInfinite(seconds) ? 0.0 : seconds;
     }
 
+    /**
+     * Training-duration estimate that prefers REAL measured throughput for the given
+     * model size (median of recorded completed runs) and only falls back to the
+     * analytical preliminary baseline when no measurement exists.
+     *
+     * <p>This keeps the displayed estimate consistent with the "measured history"
+     * throughput shown in the UI. The analytical baseline is deliberately pessimistic
+     * (e.g. ~47 tok/s for SMALL); without preferring measured history the dialog
+     * reported ~24 days even though the recorded throughput implied ~10 hours.</p>
+     */
+    public double calculateEstimatedForgingSecondsPreferMeasured(String modelSize, int epochs, long datasetBytes) {
+        if (datasetBytes <= 0 || epochs <= 0) return 0.0;
+        long estimatedDatasetTokens = Math.max(1L, datasetBytes / 4L);
+        double totalTokensToTrain = (double) estimatedDatasetTokens * (double) Math.max(1, epochs);
+        double tokPerSec = getMeasuredTokensPerSecond(modelSize);
+        if (!(tokPerSec > 0.0) || Double.isNaN(tokPerSec) || Double.isInfinite(tokPerSec)) {
+            tokPerSec = getBaselineTokensPerSecond(modelSize);
+        }
+        if (tokPerSec <= 0.0 || Double.isNaN(tokPerSec) || Double.isInfinite(tokPerSec)) {
+            return 0.0;
+        }
+        double seconds = totalTokensToTrain / tokPerSec;
+        return Double.isNaN(seconds) || Double.isInfinite(seconds) ? 0.0 : seconds;
+    }
+
     public String formatDuration(double seconds) {
         if (Double.isNaN(seconds) || Double.isInfinite(seconds) || seconds <= 0) {
             return "0 seconds";

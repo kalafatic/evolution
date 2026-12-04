@@ -48,10 +48,13 @@ public class EvoArchitectureDescriptor {
         obj.put("dff", dff);
         obj.put("max_seq_len", maxSeqLen);
         obj.put("norm_type", normType);
-        obj.put("norm_eps", normEps);
+        // Cast to double: org.json's JSONObject has no put(String, float) overload in the
+        // runtime bundle (json-20140107), which caused a NoSuchMethodError that aborted the
+        // FORGE export. put(String, double) is present in every org.json version.
+        obj.put("norm_eps", (double) normEps);
         obj.put("activation_type", activationType);
         obj.put("positional_encoding", positionalEncoding);
-        obj.put("rope_theta", ropeTheta);
+        obj.put("rope_theta", (double) ropeTheta);
         obj.put("embedding_tied", embeddingTied);
         return obj;
     }
