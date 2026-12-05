@@ -303,7 +303,7 @@ public class ForgeSettingsDialog extends Dialog {
     private Button refreshBtn;
     private Button reportBtn;
 
-    private String selectedModelSize = "SMALL";
+    private String selectedModelSize = "AUTO";
     private int selectedEpochs = 4;
     private int selectedBatchSize = 16;
     private double selectedLearningRate = 0.01;
@@ -878,14 +878,17 @@ public class ForgeSettingsDialog extends Dialog {
         GUIFactory.INSTANCE.createLabel(settingsGroup, "Preset Model Size:");
         modelSizeCombo = GUIFactory.INSTANCE.createCombo(settingsGroup);
         modelSizeCombo.setLayoutData(new GridData(SWT.FILL, SWT.CENTER, true, false));
+        // "AUTO" is the default: Forge derives the architecture from the dataset and
+        // hardware. Fixed sizes remain as explicit backward-compatible overrides.
+        modelSizeCombo.add("AUTO (Forge decides)");
         for (ModelSizePreset.Size size : ModelSizePreset.Size.values()) {
             modelSizeCombo.add(size.getDisplayName());
         }
-        int defaultSizeIdx = 3;
+        int defaultSizeIdx = 0; // AUTO
         for (int i = 0; i < ModelSizePreset.Size.values().length; i++) {
             if (ModelSizePreset.Size.values()[i].name().equalsIgnoreCase(selectedModelSize) ||
                 ModelSizePreset.Size.values()[i].getDisplayName().equalsIgnoreCase(selectedModelSize)) {
-                defaultSizeIdx = i;
+                defaultSizeIdx = i + 1; // +1 for the leading AUTO entry
                 break;
             }
         }
@@ -894,8 +897,10 @@ public class ForgeSettingsDialog extends Dialog {
             @Override
             public void widgetSelected(SelectionEvent e) {
                 int idx = modelSizeCombo.getSelectionIndex();
-                if (idx >= 0 && idx < ModelSizePreset.Size.values().length) {
-                    selectedModelSize = ModelSizePreset.Size.values()[idx].name();
+                if (idx <= 0) {
+                    selectedModelSize = "AUTO";
+                } else if (idx - 1 < ModelSizePreset.Size.values().length) {
+                    selectedModelSize = ModelSizePreset.Size.values()[idx - 1].name();
                 } else {
                     selectedModelSize = modelSizeCombo.getText();
                 }
@@ -1667,8 +1672,10 @@ public class ForgeSettingsDialog extends Dialog {
     private void readEffectiveSettingsFromUi() {
         if (modelSizeCombo != null && !modelSizeCombo.isDisposed()) {
             int idx = modelSizeCombo.getSelectionIndex();
-            if (idx >= 0 && idx < ModelSizePreset.Size.values().length) {
-                selectedModelSize = ModelSizePreset.Size.values()[idx].name();
+            if (idx <= 0) {
+                selectedModelSize = "AUTO";
+            } else if (idx - 1 < ModelSizePreset.Size.values().length) {
+                selectedModelSize = ModelSizePreset.Size.values()[idx - 1].name();
             } else if (!modelSizeCombo.getText().trim().isEmpty()) {
                 selectedModelSize = modelSizeCombo.getText().trim();
             }
@@ -1804,11 +1811,15 @@ public class ForgeSettingsDialog extends Dialog {
 
     private void updateControlsFromFields() {
         if (modelSizeCombo != null && !modelSizeCombo.isDisposed()) {
-            for (int i = 0; i < ModelSizePreset.Size.values().length; i++) {
-                if (ModelSizePreset.Size.values()[i].name().equalsIgnoreCase(selectedModelSize) ||
-                    ModelSizePreset.Size.values()[i].getDisplayName().equalsIgnoreCase(selectedModelSize)) {
-                    modelSizeCombo.select(i);
-                    break;
+            if ("AUTO".equalsIgnoreCase(selectedModelSize)) {
+                modelSizeCombo.select(0);
+            } else {
+                for (int i = 0; i < ModelSizePreset.Size.values().length; i++) {
+                    if (ModelSizePreset.Size.values()[i].name().equalsIgnoreCase(selectedModelSize) ||
+                        ModelSizePreset.Size.values()[i].getDisplayName().equalsIgnoreCase(selectedModelSize)) {
+                        modelSizeCombo.select(i + 1); // +1 for the leading AUTO entry
+                        break;
+                    }
                 }
             }
         }

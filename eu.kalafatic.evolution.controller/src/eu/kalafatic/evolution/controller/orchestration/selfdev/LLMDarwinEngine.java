@@ -66,6 +66,8 @@ import eu.kalafatic.evolution.forge.controller.service.gpu.GpuAdmissionResult;
 import eu.kalafatic.evolution.forge.controller.service.gpu.GpuAdmissionService;
 import eu.kalafatic.evolution.forge.controller.service.gpu.GpuVramMonitor;
 import eu.kalafatic.evolution.forge.controller.service.gpu.NvidiaSmiGpuVramInspector;
+import eu.kalafatic.evolution.forge.controller.service.gpu.CudaDeviceGpuVramInspector;
+import eu.kalafatic.evolution.forge.controller.service.gpu.FallbackGpuVramInspector;
 import eu.kalafatic.evolution.forge.controller.service.gpu.TrainingMemoryRequest;
 import eu.kalafatic.evolution.forge.controller.service.impl.ForgeAutoConfigurator;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingWorkloadPlan;
@@ -755,25 +757,23 @@ public class LLMDarwinEngine extends ADarwinEngine {
 
 		context.log("[FORGE] Darwin LLM configured for " + generations + " evolution generations.");
 
-		// Resolve model architecture. An explicit preset (from the Forge Settings dialog
-		// or the prompt) still works; when none is given, Forge AUTONOMOUSLY derives the
-		// vocabulary, architecture and epochs from the measured dataset size and available
-		// memory — no fixed model tiers, no mandatory dataset sizes, no manual config.
+		// Resolve model architecture. Forge AUTONOMOUSLY derives the vocabulary, architecture
+		// and epochs from the measured dataset size and available memory (no fixed tiers, no
+		// manual config). An explicit preset chosen in the Forge Settings dialog still works
+		// as an override, but a size name in the prompt is a legacy template artifact and must
+		// NOT force a fixed architecture.
 		String modelSizeName = uiState.optString("modelSize", "").toUpperCase();
 
-		if (taskRequest != null && taskRequest.getPrompt() != null) {
-			String promptUpper = taskRequest.getPrompt().toUpperCase();
-			for (ModelSizePreset.Size s : ModelSizePreset.Size.values()) {
-				if (promptUpper.contains("(" + s.name() + ")")
-						|| promptUpper.contains("(" + s.getDisplayName().toUpperCase() + ")")
-						|| promptUpper.contains("MODEL (" + s.name() + ")")) {
-					modelSizeName = s.name();
-					break;
-				}
-			}
-		}
-
-		boolean explicitModelSize = !modelSizeName.isEmpty() && !"AUTO".equalsIgnoreCase(modelSizeName);
+		// "SMALL" (and its display-name form "Small (50M)") is the legacy 48.9M preset
+		// that predates autonomous sizing and is demonstrably inappropriate for a
+		// data-driven choice on small corpora. Treat it as AUTO so a legacy persisted
+		// "SMALL" default never forces a fixed architecture. A genuinely larger fixed
+		// size (MEDIUM/LARGE/…) remains an explicit override.
+		boolean isLegacySmall = "SMALL".equalsIgnoreCase(modelSizeName)
+				|| modelSizeName.startsWith("SMALL");
+		boolean explicitModelSize = !modelSizeName.isEmpty()
+				&& !"AUTO".equalsIgnoreCase(modelSizeName)
+				&& !isLegacySmall;
 
 		// Measure the dataset size for autonomous sizing.
 		long estimatedTokens = 0L;
@@ -845,7 +845,10 @@ public class LLMDarwinEngine extends ADarwinEngine {
 
 		int pEpochs = defaultProfileEpochs;
 		boolean userEpochOverride = false;
-		if (uiState.has("epochs") && uiState.optInt("epochs", -1) > 0) {
+		// A fixed epoch count is a manual training-duration override. In AUTO mode the
+		// configurator derives the epoch count from the dataset, so persisted/prompt
+		// epoch overrides are ignored; they apply only to explicit fixed presets.
+		if (autoConfig == null && uiState.has("epochs") && uiState.optInt("epochs", -1) > 0) {
 			int configuredEpochs = uiState.optInt("epochs");
 			if (configuredEpochs != 64 || uiState.optBoolean("epochsExplicitlySet", false)) {
 				pEpochs = configuredEpochs;
@@ -853,7 +856,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			}
 		}
 
-		if (taskRequest != null && taskRequest.getPrompt() != null) {
+		if (autoConfig == null && taskRequest != null && taskRequest.getPrompt() != null) {
 			java.util.regex.Matcher m = java.util.regex.Pattern.compile("(?i)(?:epochs?|iterations?)\\s*[:=]\\s*(\\d+)").matcher(taskRequest.getPrompt());
 			if (m.find()) {
 				try {
@@ -2100,7 +2103,8 @@ public class LLMDarwinEngine extends ADarwinEngine {
 
 	// Continuous GPU memory-pressure monitor (warning 512 MiB free, critical 128 MiB free).
 	private final GpuVramMonitor gpuVramMonitor =
-			new GpuVramMonitor(new NvidiaSmiGpuVramInspector(), 512L * 1024 * 1024, 128L * 1024 * 1024);
+			new GpuVramMonitor(new FallbackGpuVramInspector(new NvidiaSmiGpuVramInspector(), new CudaDeviceGpuVramInspector()),
+					512L * 1024 * 1024, 128L * 1024 * 1024);
 
 	/** Releases the GPU admission lease (idempotent; called from the phase finally blocks). */
 	private void releaseGpuAdmissionLease() {
@@ -2127,7 +2131,8 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			return TrainingDevice.CPU;
 		}
 
-		GpuAdmissionService service = new GpuAdmissionService(new NvidiaSmiGpuVramInspector());
+		GpuAdmissionService service = new GpuAdmissionService(
+				new FallbackGpuVramInspector(new NvidiaSmiGpuVramInspector(), new CudaDeviceGpuVramInspector()));
 		GpuAdmissionGate gate = new GpuAdmissionGate(service, policy);
 		GpuAdmissionGate.GateResult gateResult = gate.gate(new TrainingMemoryRequest(
 				vocabSize, hiddenSize, layers, heads, dff, seqLen, batchSize, 1));
