@@ -61,8 +61,10 @@ import eu.kalafatic.evolution.forge.trainer.device.GpuTrainingAdapter;
 import eu.kalafatic.evolution.forge.trainer.device.ForgeDeviceSelector;
 import eu.kalafatic.evolution.forge.trainer.device.TrainingDevice;
 import eu.kalafatic.evolution.forge.controller.service.gpu.GpuAdmissionGate;
+import eu.kalafatic.evolution.forge.controller.service.gpu.GpuAdmissionLease;
 import eu.kalafatic.evolution.forge.controller.service.gpu.GpuAdmissionResult;
 import eu.kalafatic.evolution.forge.controller.service.gpu.GpuAdmissionService;
+import eu.kalafatic.evolution.forge.controller.service.gpu.GpuVramMonitor;
 import eu.kalafatic.evolution.forge.controller.service.gpu.NvidiaSmiGpuVramInspector;
 import eu.kalafatic.evolution.forge.controller.service.gpu.TrainingMemoryRequest;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingWorkloadPlan;
@@ -341,6 +343,65 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			}
 		}
 		return "'" + best + "' " + bestCount + "/" + words.length + " words";
+	}
+
+	/**
+	 * Structural assessment of a generated response. This is <em>structural</em>
+	 * validation only: it detects empty output, control characters, invalid Unicode
+	 * (unpaired surrogates), collapsed single-character output and repetitive
+	 * token salad. It deliberately makes <em>no</em> claim of linguistic or semantic
+	 * quality — a coherent-looking but meaningless response is NOT detected here, and
+	 * the numerical baseline gate is the authoritative defence against a model that
+	 * has learned nothing.
+	 */
+	private static final class OutputAssessment {
+		final boolean pass;
+		final String reason;
+
+		OutputAssessment(boolean pass, String reason) {
+			this.pass = pass;
+			this.reason = reason;
+		}
+	}
+
+	private static OutputAssessment assessOutput(String response) {
+		if (response == null || response.trim().isEmpty()) {
+			return new OutputAssessment(false, "empty response");
+		}
+		String t = response.trim();
+
+		// Control characters (excluding common whitespace) are a definitive signature of
+		// a broken tokenizer/model — e.g. the U+0006 token observed in the previous
+		// incoherent run. This rejects such output explicitly.
+		for (int i = 0; i < t.length(); i++) {
+			char c = t.charAt(i);
+			if (Character.isISOControl(c) && c != '\n' && c != '\r' && c != '\t') {
+				return new OutputAssessment(false,
+						"control character U+" + String.format("%04X", (int) c) + " at index " + i);
+			}
+		}
+
+		// Invalid Unicode (unpaired surrogates) must never be accepted as model output.
+		for (int i = 0; i < t.length(); i++) {
+			char c = t.charAt(i);
+			if (Character.isHighSurrogate(c)
+					&& (i + 1 >= t.length() || !Character.isLowSurrogate(t.charAt(i + 1)))) {
+				return new OutputAssessment(false, "unpaired high surrogate at index " + i);
+			}
+			if (Character.isLowSurrogate(c)
+					&& (i == 0 || !Character.isHighSurrogate(t.charAt(i - 1)))) {
+				return new OutputAssessment(false, "unpaired low surrogate at index " + i);
+			}
+		}
+
+		if (t.length() >= 4 && isSingleRepeatedChar(t)) {
+			return new OutputAssessment(false,
+					"repeated character '" + t.charAt(0) + "' (" + t.length() + " occurrences)");
+		}
+		if (isRepetitiveTokenSalad(t)) {
+			return new OutputAssessment(false, "repetitive token salad (" + mostFrequentWord(t) + ")");
+		}
+		return new OutputAssessment(true, "non-degenerate response");
 	}
 
 	/**
@@ -1415,6 +1476,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 									"[EVO Training Progress] Global Winner Refinement - Epoch %d/%d completed in %s | Train Loss: %.4f | Val Loss: %s",
 									epoch, totalEpochs, eu.kalafatic.utils.time.DateUtils.formatDuration(durationMs), trainLoss, fmtLoss(valLoss)));
 							logMemory("refinement-epoch-" + epoch);
+							checkGpuMemoryPressure("refinement-epoch-" + epoch);
 						}
 					});
 					logMemory("refinement-start");
@@ -1615,66 +1677,119 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			context.log("[FORGE] Warning during Ollama/GGUF export: " + ex.getMessage());
 		}
 
-		// Copy forged model and native inference artifacts to controller lib/models
-		try {
-			Path exportedGguf = forgeOutputDir.toPath().resolve("evo.gguf");
-			if (Files.exists(exportedGguf)) {
-				eu.kalafatic.evolution.controller.manager.LlamaService.copyToModelsDir(exportedGguf, dynamicModelName);
-				context.log("[FORGE] Copied forged GGUF and evo-native inference artifacts to controller lib/models directory.");
-			}
-		} catch (Exception ex) {
-			context.log("[FORGE] Warning copying forged model to controller lib/models: " + ex.getMessage());
-		}
-
-		// Final model quality verdict, set by the post-training validation gate and
-		// reported truthfully in the summary and training-report instead of the
-		// previous unconditional "completed successfully".
+		// ------------------------------------------------------------------
+		// Post-training quality gate. A candidate must pass BOTH numerical
+		// validation (final loss demonstrably below the uniform baseline
+		// ln(vocab)) and generation validation (no empty/control/invalid/
+		// repetitive output) before it may be published. Publication — the
+		// production 'evo' alias and the models-dir copy — happens ONLY after a
+		// full PASS, so a failed candidate can never replace the active model.
+		// ------------------------------------------------------------------
 		String validationVerdict = "NOT_VALIDATED";
+		String validationFailureReasons = "";
 
-		// Register evolved models in Ollama via Ollama Protocol using Modelfile
-		// generated by OllamaExporter
+		// Numerical validation: a loss at or above ln(vocab) means the model predicts
+		// no better than uniform — it has learned nothing useful, regardless of output.
+		int validationVocabSize = winningModel != null ? winningModel.getVocabSize() : overallWinner.config.vocabSize;
+		double uniformBaseline = Math.log(Math.max(2, validationVocabSize));
+		double reportedLoss = Double.isFinite(finalRefinementLoss) ? finalRefinementLoss : overallWinner.loss;
+		boolean numericalPass = Double.isFinite(reportedLoss) && reportedLoss < uniformBaseline;
+
+		if (!Double.isFinite(reportedLoss)) {
+			validationVerdict = "ERROR";
+			validationFailureReasons = "non-finite final loss";
+		} else if (!numericalPass) {
+			validationVerdict = "FAILED";
+			validationFailureReasons = String.format(
+					"final loss %.4f is not below the uniform baseline ln(%d)=%.4f (model did not learn)",
+					reportedLoss, validationVocabSize, uniformBaseline);
+		}
+		context.log(String.format(
+				"[FORGE][VALIDATION] Numerical gate: loss=%.4f baseline=ln(%d)=%.4f -> %s",
+				reportedLoss, validationVocabSize, uniformBaseline, numericalPass ? "PASS" : "FAIL"));
+
+		// Register the candidate under its UNIQUE dynamic name only (required to query it
+		// for generation validation). The 'evo' production alias is NOT registered here.
+		eu.kalafatic.evolution.controller.manager.OllamaService managedService = null;
+		boolean registeredForValidation = false;
 		try {
-			// Register evolved models in Ollama via Ollama Protocol
-			eu.kalafatic.evolution.controller.manager.OllamaService managedService = eu.kalafatic.evolution.controller.manager.OllamaManager
+			managedService = eu.kalafatic.evolution.controller.manager.OllamaManager
 					.getInstance().getService(ollamaUrl);
-
 			Path finalModelfilePath = forgeOutputDir.toPath().resolve("Modelfile");
 			if (Files.exists(finalModelfilePath)) {
 				String finalModelfileContent = safeReadString(finalModelfilePath);
 				context.log("[FORGE] Registering evolved model in Ollama via Ollama Protocol: " + dynamicModelName);
 				managedService.createModel(dynamicModelName, finalModelfileContent);
-
-				context.log("[FORGE] Registering evolved model 'evo' alias via Ollama Protocol");
-				managedService.createModel("evo", finalModelfileContent);
-
-				context.log("[FORGE] Evolved Ollama model registration complete!");
-			}
-
-			// Final validation - query the newly generated custom EVO model itself
-			context.log(
-					"[FORGE] Initiating final validation on the generated custom EVO artifact: " + dynamicModelName);
-			try {
-				String validationPrompt = "Explain evolution genome data management in exactly one sentence.";
-				String validationResponse = queryOllama(ollamaUrl, dynamicModelName, validationPrompt,
-						overallWinner.config);
-				context.log("[FORGE] Custom EVO Model Response: " + safePreview(validationResponse.trim(), 500));
-				// Quality gate: a model that emits only whitespace, a single repeated
-				// character, or otherwise degenerate output must NOT be reported as a
-				// successful model. Log a clear FAILED verdict rather than claiming success.
-				if (isDegenerateOutput(validationResponse)) {
-					validationVerdict = "FAILED";
-					context.log("[FORGE][VALIDATION] FAILED — generated model produced degenerate output ("
-							+ describeDegenerateOutput(validationResponse) + "). "
-							+ "The model is not a functional language model.");
-				} else {
-					validationVerdict = "PASS";
-					context.log("[FORGE][VALIDATION] PASS — generated model produced a non-degenerate response.");
-				}
-			} catch (Exception ex) {
-				context.log("[FORGE] Warning: Querying the registered custom EVO model failed: " + ex.getMessage());
+				registeredForValidation = true;
 			}
 		} catch (Exception ex) {
 			context.log("[FORGE] Warning: Evolved Ollama model registration failed: " + ex.getMessage());
+		}
+
+		// Generation validation: several controlled prompts with a multi-signal
+		// structural check. Structural validation only — not a semantic quality claim.
+		if (registeredForValidation && ("PASS".equals(validationVerdict) || "NOT_VALIDATED".equals(validationVerdict))) {
+			try {
+				context.log("[FORGE] Initiating final validation on the generated custom EVO artifact: "
+						+ dynamicModelName);
+				String[] validationPrompts = {
+						"Explain evolution genome data management in exactly one sentence.",
+						"What is a transformer model?"
+				};
+				boolean generationPass = true;
+				for (String prompt : validationPrompts) {
+					String validationResponse = queryOllama(ollamaUrl, dynamicModelName, prompt,
+							overallWinner.config);
+					context.log("[FORGE] Custom EVO Model Response: " + safePreview(validationResponse.trim(), 500));
+					OutputAssessment assessment = assessOutput(validationResponse);
+					if (!assessment.pass) {
+						generationPass = false;
+						if (!validationFailureReasons.isEmpty()) {
+							validationFailureReasons += "; ";
+						}
+						validationFailureReasons += assessment.reason;
+						break;
+					}
+				}
+				if (generationPass) {
+					validationVerdict = "PASS";
+					context.log("[FORGE][VALIDATION] PASS — numerical and generation validation both passed.");
+				} else {
+					validationVerdict = "FAILED";
+					context.log("[FORGE][VALIDATION] FAILED — " + validationFailureReasons
+							+ ". The model is not a functional language model.");
+				}
+			} catch (Exception ex) {
+				context.log("[FORGE] Warning: Querying the registered custom EVO model failed: " + ex.getMessage());
+				if ("PASS".equals(validationVerdict)) {
+					validationVerdict = "NOT_VALIDATED";
+				}
+			}
+		}
+
+		// Publication gate: only a PASSed candidate may become the active production
+		// model. A FAILED / NOT_VALIDATED / ERROR candidate is retained for diagnostics
+		// but must not overwrite the 'evo' alias or the models-dir GGUF.
+		if ("PASS".equals(validationVerdict)) {
+			try {
+				Path finalModelfilePath = forgeOutputDir.toPath().resolve("Modelfile");
+				if (managedService != null && Files.exists(finalModelfilePath)) {
+					context.log("[FORGE] Registering evolved model 'evo' alias via Ollama Protocol");
+					managedService.createModel("evo", safeReadString(finalModelfilePath));
+				}
+				Path exportedGguf = forgeOutputDir.toPath().resolve("evo.gguf");
+				if (Files.exists(exportedGguf)) {
+					eu.kalafatic.evolution.controller.manager.LlamaService.copyToModelsDir(exportedGguf, dynamicModelName);
+					context.log("[FORGE] Copied forged GGUF and evo-native inference artifacts to controller lib/models directory.");
+				}
+				context.log("[FORGE] Evolved Ollama model registration complete!");
+			} catch (Exception ex) {
+				context.log("[FORGE] Warning publishing model: " + ex.getMessage());
+			}
+		} else {
+			context.log("[FORGE] Quality gate BLOCKED publication (verdict=" + validationVerdict
+					+ (validationFailureReasons.isEmpty() ? "" : ", reason=" + validationFailureReasons)
+					+ "). Artifacts retained for diagnostics; production 'evo' model left untouched.");
 		}
 
 		long totalForgingDurationMs = System.currentTimeMillis() - overallForgingStartTime;
@@ -1694,6 +1809,11 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			reportJson.put("finalLoss", Double.isFinite(finalRefinementLoss) ? finalRefinementLoss : overallWinner.loss);
 			reportJson.put("screeningLoss", overallWinner.loss);
 			reportJson.put("validation", validationVerdict);
+			reportJson.put("uniformBaseline", uniformBaseline);
+			reportJson.put("numericalValidationPassed", numericalPass);
+			if (!validationFailureReasons.isEmpty()) {
+				reportJson.put("validationFailureReasons", validationFailureReasons);
+			}
 			reportJson.put("parameterCount", overallWinner.paramCount);
 			reportJson.put("durationMs", overallWinner.durationMs);
 			reportJson.put("totalForgingDurationMs", totalForgingDurationMs);
@@ -1709,7 +1829,8 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			context.log("[FORGE] Warning saving training report: " + ex.getMessage());
 		}
 
-		context.log("[FORGE] Saved winning model artifacts successfully to " + forgeOutputDir.getAbsolutePath());
+		context.log("[FORGE] Saved model artifacts to " + forgeOutputDir.getAbsolutePath()
+				+ " (validation verdict: " + validationVerdict + ")");
 
 		// Record all created artifacts in FileChangeTracker
 		recordCreatedFile(evoFilePath.toFile());
@@ -1727,10 +1848,10 @@ public class LLMDarwinEngine extends ADarwinEngine {
 
 		// Prepare Final Markdown Summary
 		StringBuilder summaryBuilder = new StringBuilder();
-		if ("FAILED".equals(validationVerdict)) {
-			summaryBuilder.append("# Generation completed — model VALIDATION FAILED\n\n");
-		} else {
+		if ("PASS".equals(validationVerdict)) {
 			summaryBuilder.append("# Generation completed successfully!\n\n");
+		} else {
+			summaryBuilder.append("# Generation completed — model VALIDATION " + validationVerdict + "\n\n");
 		}
 		summaryBuilder.append(String.join("\n", logs)).append("\n");
 		summaryBuilder.append("### Winning Model: **" + dynamicModelName + "**\n\n");
@@ -1741,9 +1862,12 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		summaryBuilder.append(String.format("- **Attention Heads:** %d\n\n", overallWinner.config.heads));
 
 		summaryBuilder.append("**Training Statistics:**\n");
-		double reportedLoss = Double.isFinite(finalRefinementLoss) ? finalRefinementLoss : overallWinner.loss;
 		summaryBuilder.append(String.format("- **Final Loss:** %.4f\n", reportedLoss));
+		summaryBuilder.append(String.format("- **Uniform Baseline ln(%d):** %.4f\n", validationVocabSize, uniformBaseline));
 		summaryBuilder.append(String.format("- **Validation:** %s\n", validationVerdict));
+		if (!validationFailureReasons.isEmpty()) {
+			summaryBuilder.append(String.format("- **Validation Failure:** %s\n", validationFailureReasons));
+		}
 		summaryBuilder.append(String.format("- **Parameter Count:** %d\n", overallWinner.paramCount));
 		summaryBuilder.append(String.format("- **Winning Candidate Training Duration:** %d ms\n", overallWinner.durationMs));
 		summaryBuilder.append(String.format("- **Total Time Spent on Forging:** %s\n", eu.kalafatic.utils.time.DateUtils.formatDuration(totalForgingDurationMs)));
@@ -1785,6 +1909,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		return response;
 		} finally {
 			clearEngineRunCaches();
+			releaseGpuAdmissionLease();
 			eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager.getInstance().unregisterActiveTrainer(sid, true);
 		}
 	}
@@ -1878,6 +2003,31 @@ public class LLMDarwinEngine extends ADarwinEngine {
 	 * explicit CPU selection. Any other state BLOCKS training (no silent CUDA→CPU fallback):
 	 * the admission result is persisted and an explanatory failure is thrown.
 	 */
+	// Process-wide GPU admission lease: prevents concurrent Forge training jobs from
+	// independently passing admission against the same free VRAM.
+	private static final GpuAdmissionLease GPU_ADMISSION_LEASE = new GpuAdmissionLease();
+
+	// Continuous GPU memory-pressure monitor (warning 512 MiB free, critical 128 MiB free).
+	private final GpuVramMonitor gpuVramMonitor =
+			new GpuVramMonitor(new NvidiaSmiGpuVramInspector(), 512L * 1024 * 1024, 128L * 1024 * 1024);
+
+	/** Releases the GPU admission lease (idempotent; called from the phase finally blocks). */
+	private void releaseGpuAdmissionLease() {
+		GPU_ADMISSION_LEASE.release();
+	}
+
+	/** Polls GPU memory pressure at a training boundary and logs WARNING/CRITICAL. */
+	private void checkGpuMemoryPressure(String phase) {
+		try {
+			GpuVramMonitor.Level level = gpuVramMonitor.check();
+			if (level == GpuVramMonitor.Level.WARNING || level == GpuVramMonitor.Level.CRITICAL) {
+				context.log("[FORGE-GPU-MONITOR] phase=" + phase + " memory-pressure=" + level);
+			}
+		} catch (Exception ignored) {
+			// monitoring must never break training
+		}
+	}
+
 	private TrainingDevice admitTrainingDevice(String phase, int vocabSize, int hiddenSize, int layers,
 			int heads, int dff, int seqLen, int batchSize) {
 		ForgeDeviceSelector.Policy policy = ForgeDeviceSelector.resolvePolicy();
@@ -1892,7 +2042,11 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				vocabSize, hiddenSize, layers, heads, dff, seqLen, batchSize, 1));
 
 		if (gateResult.admitted()) {
-			context.log("[FORGE-GPU-ADMISSION] phase=" + phase + " policy=" + policy + " state=READY_GPU — admitted to GPU.");
+			if (!GPU_ADMISSION_LEASE.tryAcquire(context.getSessionId())) {
+				throw new IllegalStateException("GPU admission blocked: another Forge training job ("
+						+ GPU_ADMISSION_LEASE.getHolder() + ") already holds the GPU admission lease.");
+			}
+			context.log("[FORGE-GPU-ADMISSION] phase=" + phase + " policy=" + policy + " state=READY_GPU — admitted to GPU (lease acquired).");
 			return gateResult.admittedDevice;
 		}
 
@@ -2163,6 +2317,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 										"[FORGE-EPOCH] Candidate Evaluation - Epoch %d/%d completed in %s | Train Loss: %.4f | Val Loss: %s",
 										epoch, totalEpochs, eu.kalafatic.utils.time.DateUtils.formatDuration(durationMs), trainLoss, fmtLoss(valLoss)));
 								logMemory("screening-epoch-" + epoch);
+								checkGpuMemoryPressure("screening-epoch-" + epoch);
 							}
 						});
 						if (!trainSamples.isEmpty()) {
@@ -2288,6 +2443,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			valSamples = null;
 			model = null;
 			trainer = null;
+			releaseGpuAdmissionLease();
 		}
 	}
 

@@ -163,9 +163,18 @@ public final class GpuTrainingEngine {
                     float p = expf(scores[c] - maxv);
                     scores[c] = p;
                     sum += p;
-                    // Persist softmax probabilities so the backward kernels can reuse them
-                    // instead of recomputing the whole attention (removes the O(T^3) path).
-                    probs[(h * seqLen + r) * seqLen + c] = p;
+                }
+                // Persist NORMALIZED softmax probabilities (p / sum) so the backward
+                // kernels can reuse them directly. The previous code stored the
+                // unnormalized exp() here, which made attn_bwd_dv / attn_bwd_dqdk omit
+                // the 1/sum softmax denominator and therefore compute attention
+                // gradients that were wrong by a factor of the per-row softmax sum
+                // (growing with sequence length). That corrupted gradient dominated the
+                // global norm, was clipped away, and effectively suppressed all correct
+                // learning signal — the root cause of the "loss stuck at ~ln(vocab)"
+                // non-learning failure.
+                for (int c = 0; c <= r; c++) {
+                    probs[(h * seqLen + r) * seqLen + c] = scores[c] / sum;
                 }
                 for (int d = 0; d < headDim; d++) {
                     float acc = 0.0f;
@@ -294,6 +303,15 @@ public final class GpuTrainingEngine {
     private static String cudaSource(int maxSeqLen) {
         int maxT = Math.max(64, Math.min(4096, maxSeqLen));
         return CUDA_SOURCE.replace("__MAXT__", Integer.toString(maxT));
+    }
+
+    /**
+     * Exposes the raw CUDA kernel source to same-package tests so they can statically
+     * verify that correctness-critical kernel details (e.g. the softmax-normalisation in
+     * {@code attn_fwd}) are present without requiring a GPU at test time.
+     */
+    static String cudaSourceForTest() {
+        return CUDA_SOURCE;
     }
 
     // =====================================================================
@@ -491,6 +509,12 @@ public final class GpuTrainingEngine {
             result.freeMemBytesAfter = dev.memGetInfo()[0];
 
             dev.free(dW); dev.free(dGrad); dev.free(dM); dev.free(dV); dev.free(dCos); dev.free(dSin);
+            // Synchronize so the cuMemFree calls are fully observed by the driver before
+            // returning. Without this, a caller's immediate memGetInfo() may still report
+            // the freed memory as allocated (the driver may retire async frees lazily),
+            // which made device-memory-release checks (e.g. the SMALL-profile smoke test)
+            // flaky when many GPU tests ran back-to-back in one JVM.
+            dev.synchronize();
         } catch (Throwable t) {
             result.gpuUsed = false;
             result.failureReason = t.toString();
