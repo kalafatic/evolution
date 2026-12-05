@@ -353,64 +353,19 @@ public class ForgeTrainingEstimationAgent {
     }
 
     /**
-     * Dynamically calculates optimal model architecture based on available training tokens,
-     * system memory constraints, and GPU accelerator availability.
+     * Dynamically calculates model architecture from the measured dataset size and
+     * memory budget. This is a compatibility wrapper over the single authoritative
+     * {@link eu.kalafatic.evolution.forge.controller.service.impl.ForgeAutoConfigurator}:
+     * there are no fixed model tiers — sizing is a continuous, data-efficient function
+     * of the token count and memory budget. {@code targetVocabSize} is retained for
+     * signature compatibility but is ignored (the vocabulary is derived from the data,
+     * not assumed or user-fixed).
      */
     public DynamicSizingResult calculateDynamicModelSizing(long usableTokens, int targetVocabSize, long maxMemoryBudgetMb) {
-        long safeTokens = Math.max(1_000L, usableTokens);
-        int vocab = Math.max(256, targetVocabSize);
-        long memoryBudget = maxMemoryBudgetMb > 0 ? maxMemoryBudgetMb : (getMaxMemoryMb() / 2);
-
-        int dModel;
-        int numBlocks;
-        int numHeads;
-        int dff;
-        int maxSeqLen;
-        String rationale;
-
-        if (safeTokens < 50_000L || memoryBudget < 1024) {
-            // Nano tier: <50k tokens or <1GB RAM
-            dModel = 128;
-            numBlocks = 3;
-            numHeads = 4;
-            dff = 256;
-            maxSeqLen = 128;
-            rationale = "Dataset <50k tokens or restricted memory budget: sized as Nano architecture for fast convergence.";
-        } else if (safeTokens < 500_000L || memoryBudget < 2048) {
-            // Micro tier: 50k - 500k tokens
-            dModel = 256;
-            numBlocks = 4;
-            numHeads = 8;
-            dff = 512;
-            maxSeqLen = 256;
-            rationale = "Dataset between 50k and 500k tokens: sized as Micro architecture (~2-5M parameters).";
-        } else if (safeTokens < 2_000_000L || memoryBudget < 4096) {
-            // Tiny tier: 500k - 2M tokens
-            dModel = 384;
-            numBlocks = 6;
-            numHeads = 8;
-            dff = 1024;
-            maxSeqLen = 512;
-            rationale = "Dataset between 500k and 2M tokens: sized as Tiny architecture (~15M parameters).";
-        } else if (safeTokens < 10_000_000L || memoryBudget < 8192) {
-            // Small tier: 2M - 10M tokens
-            dModel = 512;
-            numBlocks = 8;
-            numHeads = 8;
-            dff = 2048;
-            maxSeqLen = 1024;
-            rationale = "Dataset between 2M and 10M tokens: sized as Small architecture (~50M parameters).";
-        } else {
-            // Medium tier: >10M tokens with sufficient memory budget
-            dModel = 768;
-            numBlocks = 12;
-            numHeads = 12;
-            dff = 3072;
-            maxSeqLen = 2048;
-            rationale = "Large dataset exceeding 10M tokens: sized as Medium architecture (~250M parameters).";
-        }
-
-        return new DynamicSizingResult(dModel, numBlocks, numHeads, dff, maxSeqLen, vocab, rationale);
+        long memoryBytes = maxMemoryBudgetMb > 0 ? maxMemoryBudgetMb * 1024L * 1024L : 0L;
+        eu.kalafatic.evolution.forge.controller.service.impl.ForgeAutoConfigurator.Config c =
+                eu.kalafatic.evolution.forge.controller.service.impl.ForgeAutoConfigurator.suggest(usableTokens, memoryBytes);
+        return new DynamicSizingResult(c.dModel, c.numBlocks, c.numHeads, c.dff, c.maxSeqLen, c.vocabSize, c.rationale);
     }
 
     public double getModelComplexityFactor(String sizeName) {

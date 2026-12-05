@@ -109,6 +109,19 @@ public class DatasetPreparationService {
                         result.getSuccessfulSources().add(item.getPath());
                     }
                     populateResultMetrics(result, cachedArtifact.getSamples(), checkedItems.size());
+                    // Restore the record/duplicate counters from the cached artifact's
+                    // statistics so the cache-reuse path does not log a misleading
+                    // "Records Read: 0" (the records were read on the original run).
+                    DatasetSourceStats cachedStats = cachedArtifact.getStats();
+                    if (cachedStats != null) {
+                        result.setRecordsRead(cachedStats.getTotalSamplesRead() > 0
+                                ? cachedStats.getTotalSamplesRead()
+                                : cachedStats.getAcceptedRecords() + cachedStats.getRejectedRecords() + cachedStats.getDuplicateRecords());
+                        result.setRecordsAccepted(cachedStats.getAcceptedRecords());
+                        result.setRecordsRejected(cachedStats.getRejectedRecords());
+                        result.setDuplicateCount(cachedStats.getDuplicateRecords());
+                        result.setDuplicateBytes(cachedStats.getDuplicateBytes());
+                    }
                     logFinalSummary(context, result, cacheFile.getAbsolutePath());
                     return result;
                 }
@@ -253,6 +266,13 @@ public class DatasetPreparationService {
         context.log(String.format("[FORGE-MERGE] sources=%d records=%d usableBytes=%d",
                 result.getSuccessfulSources().size(), deduplicatedSamples.size(), currentUsableBytes));
 
+        // Data-driven dataset profile: information content, diversity and redundancy.
+        // This drives the architecture/vocabulary/training decisions, so a redundant
+        // large corpus is not over-valued relative to a smaller, diverse one.
+        eu.kalafatic.evolution.forge.data.api.DatasetProfile profile =
+                eu.kalafatic.evolution.forge.data.api.DatasetProfile.compute(deduplicatedSamples);
+        context.log("[FORGE-PROFILE] " + profile.summarize());
+
         if (deduplicatedSamples.isEmpty()) {
             context.log("[FORGE-COMPILER] Error: No usable normalized samples generated from sources.");
             result.setStatus(DatasetPreparationResult.Status.FAILED);
@@ -305,10 +325,17 @@ public class DatasetPreparationService {
         context.log(String.format("[FORGE-COMPILER] output=%s usableBytes=%d status=SUCCESS",
                 evodataFile.getName(), result.getAcceptedBytes()));
 
-        double coverage = targetBytes > 0 ? (currentUsableBytes * 100.0 / targetBytes) : 100.0;
-        String quantityStatus = (targetBytes > 0 && currentUsableBytes < targetBytes) ? "INSUFFICIENT_DATA" : "TARGET_REACHED";
-        context.log(String.format("[FORGE-QUANTITY] targetBytes=%d actualBytes=%d coverage=%.2f%% status=%s",
-                targetBytes, currentUsableBytes, coverage, quantityStatus));
+        if (targetBytes > 0) {
+            double coverage = (currentUsableBytes * 100.0 / targetBytes);
+            String quantityStatus = (currentUsableBytes < targetBytes) ? "INSUFFICIENT_DATA" : "TARGET_REACHED";
+            context.log(String.format("[FORGE-QUANTITY] targetBytes=%d actualBytes=%d coverage=%.2f%% status=%s",
+                    targetBytes, currentUsableBytes, coverage, quantityStatus));
+        } else {
+            // No explicit target: report the actual data volume without inventing a
+            // misleading "coverage %" against an arbitrary cap.
+            context.log(String.format("[FORGE-QUANTITY] targetBytes=unlimited actualBytes=%d status=READY",
+                    currentUsableBytes));
+        }
 
         logFinalSummary(context, result, evodataFile.getAbsolutePath());
         return result;
@@ -363,7 +390,7 @@ public class DatasetPreparationService {
         context.log("Records Rejected: " + result.getRecordsRejected());
         context.log("Duplicate Count: " + result.getDuplicateCount());
         context.log("Usable Bytes: " + result.getAcceptedBytes());
-        context.log("Target Bytes: " + result.getTargetBytes());
+        context.log("Target Bytes: " + (result.getTargetBytes() > 0 ? String.valueOf(result.getTargetBytes()) : "unlimited"));
         context.log("Output: " + outputPath);
         context.log("Status: " + result.getStatus().name());
     }

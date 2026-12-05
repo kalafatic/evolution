@@ -135,7 +135,29 @@ public class EvoDatasetArtifact {
         totalValTokens = 0;
 
         List<NormalizedSample> samplesToSplit = new ArrayList<>(allSamples);
-        java.util.Collections.shuffle(samplesToSplit, new java.util.Random(42));
+
+        // TREE-LEVEL isolation: group messages by conversation tree, then split whole
+        // trees (never individual messages). A parent message and its child replies from
+        // the same OASST tree can therefore never leak across the train/validation
+        // boundary. Samples without a conversation id are each their own atomic unit.
+        java.util.Map<String, java.util.List<NormalizedSample>> treeGroups = new java.util.LinkedHashMap<>();
+        java.util.List<NormalizedSample> ungrouped = new java.util.ArrayList<>();
+        for (NormalizedSample s : samplesToSplit) {
+            String treeId = treeIdentity(s);
+            if (treeId != null) {
+                treeGroups.computeIfAbsent(treeId, k -> new java.util.ArrayList<>()).add(s);
+            } else {
+                ungrouped.add(s);
+            }
+        }
+
+        java.util.List<java.util.List<NormalizedSample>> units = new java.util.ArrayList<>(treeGroups.values());
+        for (NormalizedSample s : ungrouped) {
+            java.util.List<NormalizedSample> unit = new java.util.ArrayList<>(1);
+            unit.add(s);
+            units.add(unit);
+        }
+        java.util.Collections.shuffle(units, new java.util.Random(42));
 
         int valCount = (int) Math.round(samplesToSplit.size() * valSplit);
         if (samplesToSplit.size() >= 2 && valSplit > 0.0 && valCount == 0) {
@@ -144,14 +166,25 @@ public class EvoDatasetArtifact {
         if (valCount >= samplesToSplit.size()) {
             valCount = Math.max(0, samplesToSplit.size() - 1);
         }
-        int trainCount = samplesToSplit.size() - valCount;
+
+        // Greedily mark whole trees for the validation partition until the target sample
+        // count is reached. A tree is atomic: it is never split across partitions.
+        boolean[] unitToVal = new boolean[units.size()];
+        int valAssigned = 0;
+        for (int u = 0; u < units.size(); u++) {
+            unitToVal[u] = valAssigned < valCount;
+            if (unitToVal[u]) {
+                valAssigned += units.get(u).size();
+            }
+        }
 
         java.util.Set<String> trainHashes = new java.util.HashSet<>();
         java.util.Set<String> trainNormHashes = new java.util.HashSet<>();
 
-        for (int i = 0; i < samplesToSplit.size(); i++) {
-            NormalizedSample sample = samplesToSplit.get(i);
-            if (i < trainCount) {
+        // Pass 1: assign all training trees and collect the complete train hash set.
+        for (int u = 0; u < units.size(); u++) {
+            if (unitToVal[u]) continue;
+            for (NormalizedSample sample : units.get(u)) {
                 trainSamples.add(sample);
                 if (sample.getHash() != null) {
                     trainHashes.add(sample.getHash());
@@ -161,19 +194,24 @@ public class EvoDatasetArtifact {
                     trainNormHashes.add(normText);
                 }
                 totalTrainTokens += sample.getTokenCount() > 0 ? sample.getTokenCount() : (sample.getCharCount() / 4);
-            } else {
-                // Check leakage against training set
+            }
+        }
+
+        // Pass 2: assign validation trees, excluding any sample whose exact or normalized
+        // text duplicates a training sample (a cross-tree near-duplicate safety net).
+        for (int u = 0; u < units.size(); u++) {
+            if (!unitToVal[u]) continue;
+            for (NormalizedSample sample : units.get(u)) {
                 String sampleHash = sample.getHash();
                 String normText = sample.toFullText().toLowerCase().replaceAll("[^a-z0-9]", "");
                 boolean isLeaking = (sampleHash != null && trainHashes.contains(sampleHash)) ||
-                                   (!normText.isEmpty() && trainNormHashes.contains(normText));
+                        (!normText.isEmpty() && trainNormHashes.contains(normText));
                 if (isLeaking) {
                     if (stats != null) {
                         stats.incrementTrainValLeakage();
                     }
-                    continue; // Exclude leaking validation sample
+                    continue;
                 }
-
                 valSamples.add(sample);
                 totalValTokens += sample.getTokenCount() > 0 ? sample.getTokenCount() : (sample.getCharCount() / 4);
             }
@@ -718,6 +756,25 @@ public class EvoDatasetArtifact {
     public Status getStatus() { return status; }
     public void setStatus(Status status) { this.status = status; }
     public List<NormalizedSample> getTrainSamples() { return trainSamples; }
+
+    /** Returns the dataset statistics (record/duplicate/leakage counts, byte totals). */
+    public DatasetSourceStats getStats() { return stats; }
+
+    /**
+     * Resolves the conversation-tree identity of a sample for tree-level train/val
+     * splitting. OASST {@code conversationId} values are either a bare tree id or
+     * {@code "treeId:messageId"}; the tree id is the prefix before the first colon.
+     * Returns {@code null} when no conversation id is present (caller treats the sample
+     * as its own atomic unit).
+     */
+    private static String treeIdentity(NormalizedSample sample) {
+        String convId = sample != null ? sample.getConversationId() : null;
+        if (convId == null || convId.isEmpty()) {
+            return null;
+        }
+        int colon = convId.indexOf(':');
+        return colon >= 0 ? convId.substring(0, colon) : convId;
+    }
 
     /**
      * Rewrites only the metadata.json entry of an existing archive to record the

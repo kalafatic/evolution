@@ -67,6 +67,7 @@ import eu.kalafatic.evolution.forge.controller.service.gpu.GpuAdmissionService;
 import eu.kalafatic.evolution.forge.controller.service.gpu.GpuVramMonitor;
 import eu.kalafatic.evolution.forge.controller.service.gpu.NvidiaSmiGpuVramInspector;
 import eu.kalafatic.evolution.forge.controller.service.gpu.TrainingMemoryRequest;
+import eu.kalafatic.evolution.forge.controller.service.impl.ForgeAutoConfigurator;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingWorkloadPlan;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingWorkloadPlanner;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingCalibrationResult;
@@ -641,7 +642,12 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			datasetItems.add(new eu.kalafatic.evolution.forge.data.api.source.DatasetItem(true, targetPath, "FOLDER"));
 		}
 
-		long targetUsableBytes = uiState.optLong("targetUsableBytes", uiState.optLong("minimumUsableBytes", 524_288_000L));
+		// The training path consumes ALL data the selected source provides. A value of 0
+		// means "no explicit target" (unlimited) — the previous 524_288_000 (500 MB)
+		// default was an *acquisition* target that leaked into the training path and made
+		// a fixed ~30 MB source log "Target Bytes: 524288000 / INSUFFICIENT_DATA", a
+		// false alarm that never actually gated training.
+		long targetUsableBytes = uiState.optLong("targetUsableBytes", uiState.optLong("minimumUsableBytes", 0L));
 		eu.kalafatic.evolution.forge.data.api.source.DatasetPreparationContext prepContext =
 				new eu.kalafatic.evolution.forge.data.api.source.DatasetPreparationContext(targetUsableBytes, context::log);
 
@@ -749,7 +755,10 @@ public class LLMDarwinEngine extends ADarwinEngine {
 
 		context.log("[FORGE] Darwin LLM configured for " + generations + " evolution generations.");
 
-		// Resolve model size preset from prompt or ForgeSessionManager uiState
+		// Resolve model architecture. An explicit preset (from the Forge Settings dialog
+		// or the prompt) still works; when none is given, Forge AUTONOMOUSLY derives the
+		// vocabulary, architecture and epochs from the measured dataset size and available
+		// memory — no fixed model tiers, no mandatory dataset sizes, no manual config.
 		String modelSizeName = uiState.optString("modelSize", "").toUpperCase();
 
 		if (taskRequest != null && taskRequest.getPrompt() != null) {
@@ -764,40 +773,74 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			}
 		}
 
-		if (modelSizeName.isEmpty()) {
-			modelSizeName = "SMALL";
-		}
+		boolean explicitModelSize = !modelSizeName.isEmpty() && !"AUTO".equalsIgnoreCase(modelSizeName);
 
-		ModelSizePreset.Size selectedPreset = ModelSizePreset.Size.SMALL;
-		for (ModelSizePreset.Size s : ModelSizePreset.Size.values()) {
-			if (s.name().equalsIgnoreCase(modelSizeName) || s.getDisplayName().toUpperCase().contains(modelSizeName)
-					|| modelSizeName.contains(s.name())) {
-				selectedPreset = s;
-				break;
+		// Measure the dataset size for autonomous sizing.
+		long estimatedTokens = 0L;
+		if (prepResult != null && prepResult.getEstimatedTokens() > 0) {
+			estimatedTokens = prepResult.getEstimatedTokens();
+		}
+		if (estimatedTokens <= 0) {
+			estimatedTokens = Math.max(1L, cleanCorpus.length() / 4L);
+		}
+		long memoryBudgetBytes = Runtime.getRuntime().maxMemory();
+
+		ForgeAutoConfigurator.Config autoConfig = null;
+		ModelSizePreset.Size selectedPreset = null;
+
+		if (!explicitModelSize) {
+			autoConfig = ForgeAutoConfigurator.suggest(estimatedTokens, memoryBudgetBytes);
+			context.log("[FORGE][AUTO] Autonomous configuration derived from dataset (tokens=" + estimatedTokens
+					+ "): " + autoConfig.rationale);
+		} else {
+			for (ModelSizePreset.Size s : ModelSizePreset.Size.values()) {
+				if (s.name().equalsIgnoreCase(modelSizeName) || s.getDisplayName().toUpperCase().contains(modelSizeName)
+						|| modelSizeName.contains(s.name())) {
+					selectedPreset = s;
+					break;
+				}
+			}
+			if (selectedPreset == null) {
+				selectedPreset = ModelSizePreset.Size.SMALL;
 			}
 		}
 
-		int pVocabSize = selectedPreset.getVocabSize() > 0 ? selectedPreset.getVocabSize() : 8000;
-		int pEmbedSize = selectedPreset.getDModel() > 0 ? selectedPreset.getDModel() : 384;
-		int pLayers = selectedPreset.getNumBlocks() > 0 ? selectedPreset.getNumBlocks() : 6;
-		int pHeads = selectedPreset.getNumHeads() > 0 ? selectedPreset.getNumHeads() : 8;
-		int pDff = selectedPreset.getDff() > 0 ? selectedPreset.getDff() : 1024;
-		int pMaxSeqLen = selectedPreset.getMaxSeqLen() > 0 ? selectedPreset.getMaxSeqLen() : 128;
-
-		// Deterministic epoch resolution:
-		// Default profiles specify their own epochs (SMALL=4, DEFAULT=4, LARGE=10).
-		// Do not silently inherit 64 from unconfigured uiState.
+		int pVocabSize;
+		int pEmbedSize;
+		int pLayers;
+		int pHeads;
+		int pDff;
+		int pMaxSeqLen;
 		int defaultProfileEpochs;
-		if (selectedPreset == ModelSizePreset.Size.SMALL) {
-			defaultProfileEpochs = Profile.SMALL.epochs; // 4
-		} else if (selectedPreset == ModelSizePreset.Size.NANO || selectedPreset == ModelSizePreset.Size.MICRO) {
-			defaultProfileEpochs = 2;
-		} else if (selectedPreset == ModelSizePreset.Size.TINY) {
-			defaultProfileEpochs = Profile.DEFAULT.epochs; // 4
-		} else if (selectedPreset == ModelSizePreset.Size.MEDIUM) {
-			defaultProfileEpochs = Profile.LARGE.epochs; // 10
+		if (autoConfig != null) {
+			pVocabSize = autoConfig.vocabSize;
+			pEmbedSize = autoConfig.dModel;
+			pLayers = autoConfig.numBlocks;
+			pHeads = autoConfig.numHeads;
+			pDff = autoConfig.dff;
+			pMaxSeqLen = autoConfig.maxSeqLen;
+			defaultProfileEpochs = autoConfig.epochs;
 		} else {
-			defaultProfileEpochs = 6;
+			pVocabSize = selectedPreset.getVocabSize() > 0 ? selectedPreset.getVocabSize() : 8000;
+			pEmbedSize = selectedPreset.getDModel() > 0 ? selectedPreset.getDModel() : 384;
+			pLayers = selectedPreset.getNumBlocks() > 0 ? selectedPreset.getNumBlocks() : 6;
+			pHeads = selectedPreset.getNumHeads() > 0 ? selectedPreset.getNumHeads() : 8;
+			pDff = selectedPreset.getDff() > 0 ? selectedPreset.getDff() : 1024;
+			pMaxSeqLen = selectedPreset.getMaxSeqLen() > 0 ? selectedPreset.getMaxSeqLen() : 128;
+
+			// Deterministic epoch resolution for explicit presets (SMALL=4, DEFAULT=4,
+			// LARGE=10). Do not silently inherit 64 from unconfigured uiState.
+			if (selectedPreset == ModelSizePreset.Size.SMALL) {
+				defaultProfileEpochs = Profile.SMALL.epochs; // 4
+			} else if (selectedPreset == ModelSizePreset.Size.NANO || selectedPreset == ModelSizePreset.Size.MICRO) {
+				defaultProfileEpochs = 2;
+			} else if (selectedPreset == ModelSizePreset.Size.TINY) {
+				defaultProfileEpochs = Profile.DEFAULT.epochs; // 4
+			} else if (selectedPreset == ModelSizePreset.Size.MEDIUM) {
+				defaultProfileEpochs = Profile.LARGE.epochs; // 10
+			} else {
+				defaultProfileEpochs = 6;
+			}
 		}
 
 		int pEpochs = defaultProfileEpochs;
@@ -833,9 +876,9 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		}
 
 		context.log(String.format(
-				"[FORGE] Model size preset selected: %s (%s) -> Vocab: %d, Embed: %d, Layers: %d, Heads: %d, DFF: %d, MaxSeqLen: %d | Effective Epochs: %d (Override: %b)",
-				selectedPreset.name(), selectedPreset.getDisplayName(), pVocabSize, pEmbedSize, pLayers, pHeads, pDff,
-				pMaxSeqLen, pEpochs, userEpochOverride));
+				"[FORGE] Model configuration: %s -> Vocab: %d, Embed: %d, Layers: %d, Heads: %d, DFF: %d, MaxSeqLen: %d | Effective Epochs: %d (Override: %b)",
+				(autoConfig != null ? "AUTO (derived from dataset)" : selectedPreset.name() + " (" + selectedPreset.getDisplayName() + ")"),
+				pVocabSize, pEmbedSize, pLayers, pHeads, pDff, pMaxSeqLen, pEpochs, userEpochOverride));
 
 		// Initial Candidates based on selected preset
 		List<LlmConfig> candidates = new ArrayList<>();
@@ -1679,34 +1722,79 @@ public class LLMDarwinEngine extends ADarwinEngine {
 
 		// ------------------------------------------------------------------
 		// Post-training quality gate. A candidate must pass BOTH numerical
-		// validation (final loss demonstrably below the uniform baseline
-		// ln(vocab)) and generation validation (no empty/control/invalid/
-		// repetitive output) before it may be published. Publication — the
-		// production 'evo' alias and the models-dir copy — happens ONLY after a
-		// full PASS, so a failed candidate can never replace the active model.
+		// validation (final loss demonstrably better than the empirical
+		// unigram baseline) and generation validation (no empty/control/
+		// invalid/repetitive output) before it may be published. Publication —
+		// the production 'evo' alias and the models-dir copy — happens ONLY
+		// after a full PASS, so a failed candidate can never replace the
+		// active model.
 		// ------------------------------------------------------------------
 		String validationVerdict = "NOT_VALIDATED";
 		String validationFailureReasons = "";
 
-		// Numerical validation: a loss at or above ln(vocab) means the model predicts
-		// no better than uniform — it has learned nothing useful, regardless of output.
+		// Numerical validation. The uniform baseline ln(vocab) is only a sanity check.
+		// The meaningful baseline is the EMPIRICAL UNIGRAM predictor: predict token
+		// frequencies with no context, fitted exclusively on the training partition and
+		// evaluated on the same validation targets as the model. A candidate that does
+		// not beat the unigram predictor has learned nothing beyond token statistics.
 		int validationVocabSize = winningModel != null ? winningModel.getVocabSize() : overallWinner.config.vocabSize;
 		double uniformBaseline = Math.log(Math.max(2, validationVocabSize));
 		double reportedLoss = Double.isFinite(finalRefinementLoss) ? finalRefinementLoss : overallWinner.loss;
-		boolean numericalPass = Double.isFinite(reportedLoss) && reportedLoss < uniformBaseline;
+
+		double unigramBaseline = Double.NaN;
+		try {
+			int[][] trainSeqIds = new int[refineTrainSamples.size()][];
+			for (int i = 0; i < refineTrainSamples.size(); i++) {
+				eu.kalafatic.evolution.forge.data.api.TrainingSample s = refineTrainSamples.get(i);
+				trainSeqIds[i] = (s != null && s.inputIds != null) ? s.inputIds : new int[0];
+			}
+			java.util.List<Integer> valTargetList = new java.util.ArrayList<>();
+			for (eu.kalafatic.evolution.forge.data.api.TrainingSample s : refineValSamples) {
+				if (s == null || s.labels == null) continue;
+				for (int i = 0; i < s.labels.length; i++) {
+					if (s.lossMask == null || i >= s.lossMask.length || s.lossMask[i]) {
+						valTargetList.add(s.labels[i]);
+					}
+				}
+			}
+			if (!valTargetList.isEmpty()) {
+				int[] targets = new int[valTargetList.size()];
+				for (int i = 0; i < targets.length; i++) targets[i] = valTargetList.get(i);
+				unigramBaseline = eu.kalafatic.evolution.forge.model.llm.UnigramBaseline.evaluate(
+						trainSeqIds, targets, validationVocabSize);
+			}
+		} catch (Exception ex) {
+			context.log("[FORGE][VALIDATION] Unigram baseline computation failed: " + ex.getMessage());
+		}
+
+		boolean numericalPass;
+		if (!Double.isFinite(unigramBaseline)) {
+			// Unigram baseline unavailable: fall back to the uniform sanity check.
+			numericalPass = Double.isFinite(reportedLoss) && reportedLoss < uniformBaseline;
+		} else {
+			numericalPass = Double.isFinite(reportedLoss) && reportedLoss < unigramBaseline;
+		}
 
 		if (!Double.isFinite(reportedLoss)) {
 			validationVerdict = "ERROR";
 			validationFailureReasons = "non-finite final loss";
 		} else if (!numericalPass) {
 			validationVerdict = "FAILED";
-			validationFailureReasons = String.format(
-					"final loss %.4f is not below the uniform baseline ln(%d)=%.4f (model did not learn)",
-					reportedLoss, validationVocabSize, uniformBaseline);
+			if (Double.isFinite(unigramBaseline)) {
+				validationFailureReasons = String.format(
+						"final loss %.4f is not below the empirical unigram baseline %.4f (model did not learn beyond token frequencies)",
+						reportedLoss, unigramBaseline);
+			} else {
+				validationFailureReasons = String.format(
+						"final loss %.4f is not below the uniform baseline ln(%d)=%.4f (model did not learn)",
+						reportedLoss, validationVocabSize, uniformBaseline);
+			}
 		}
 		context.log(String.format(
-				"[FORGE][VALIDATION] Numerical gate: loss=%.4f baseline=ln(%d)=%.4f -> %s",
-				reportedLoss, validationVocabSize, uniformBaseline, numericalPass ? "PASS" : "FAIL"));
+				"[FORGE][VALIDATION] Numerical gate: loss=%.4f uniform=ln(%d)=%.4f unigram=%s -> %s",
+				reportedLoss, validationVocabSize, uniformBaseline,
+				Double.isFinite(unigramBaseline) ? String.format("%.4f", unigramBaseline) : "N/A",
+				numericalPass ? "PASS" : "FAIL"));
 
 		// Register the candidate under its UNIQUE dynamic name only (required to query it
 		// for generation validation). The 'evo' production alias is NOT registered here.
@@ -1810,6 +1898,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			reportJson.put("screeningLoss", overallWinner.loss);
 			reportJson.put("validation", validationVerdict);
 			reportJson.put("uniformBaseline", uniformBaseline);
+			reportJson.put("unigramBaseline", Double.isFinite(unigramBaseline) ? unigramBaseline : JSONObject.NULL);
 			reportJson.put("numericalValidationPassed", numericalPass);
 			if (!validationFailureReasons.isEmpty()) {
 				reportJson.put("validationFailureReasons", validationFailureReasons);
@@ -1864,6 +1953,8 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		summaryBuilder.append("**Training Statistics:**\n");
 		summaryBuilder.append(String.format("- **Final Loss:** %.4f\n", reportedLoss));
 		summaryBuilder.append(String.format("- **Uniform Baseline ln(%d):** %.4f\n", validationVocabSize, uniformBaseline));
+		summaryBuilder.append(String.format("- **Unigram Baseline:** %s\n",
+				Double.isFinite(unigramBaseline) ? String.format("%.4f", unigramBaseline) : "N/A"));
 		summaryBuilder.append(String.format("- **Validation:** %s\n", validationVerdict));
 		if (!validationFailureReasons.isEmpty()) {
 			summaryBuilder.append(String.format("- **Validation Failure:** %s\n", validationFailureReasons));

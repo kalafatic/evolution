@@ -1,0 +1,165 @@
+package eu.kalafatic.evolution.forge.controller.service.impl;
+
+/**
+ * ForgeAutoConfigurator — autonomous, data-driven training configuration.
+ *
+ * <p>Derives the tokenizer vocabulary size, model architecture and training
+ * hyperparameters from the measured dataset size and available device memory. There are
+ * no fixed model tiers, no mandatory dataset sizes and no manually selected training
+ * configurations: the configuration is a pure, deterministic function of
+ * {@code (usableTokens, vramBytes)} using documented, monotonic heuristics tuned for
+ * small, fixed corpora.</p>
+ *
+ * <p>The single guiding principle is <em>data efficiency</em>: the model parameter count
+ * is derived from the token count so that every parameter is trained on a meaningful
+ * number of tokens (target ~20 tokens/parameter, Chinchilla-informed), instead of
+ * assuming a fixed architecture that may be orders of magnitude too large for the data.
+ * All dimensions are internally consistent (head dimension divides {@code dModel},
+ * {@code dff = 4·dModel}).</p>
+ */
+public final class ForgeAutoConfigurator {
+
+    /** Standard attention head width. */
+    private static final int HEAD_DIM = 64;
+    private static final int MIN_VOCAB = 1024;
+    private static final int MAX_VOCAB = 32000;
+    private static final long MIN_PARAMS = 600_000L;
+    private static final long MAX_PARAMS = 200_000_000L;
+    private static final int MIN_BLOCKS = 2;
+    private static final int MAX_BLOCKS = 32;
+    private static final int MIN_DMODEL = 64;
+    private static final int MAX_DMODEL = 2048;
+    private static final int MIN_SEQLEN = 128;
+    private static final int MAX_SEQLEN = 4096;
+    /** Target tokens per parameter — the data-efficiency anchor (Chinchilla-informed). */
+    private static final long TOKENS_PER_PARAM = 20L;
+    private static final int MIN_EPOCHS = 3;
+    private static final int MAX_EPOCHS = 20;
+
+    private ForgeAutoConfigurator() {}
+
+    /** Immutable result of autonomous configuration. */
+    public static final class Config {
+        public final int vocabSize;
+        public final int dModel;
+        public final int numHeads;
+        public final int numBlocks;
+        public final int dff;
+        public final int maxSeqLen;
+        public final int epochs;
+        public final long paramCount;
+        public final String rationale;
+
+        Config(int vocabSize, int dModel, int numHeads, int numBlocks, int dff,
+               int maxSeqLen, int epochs, long paramCount, String rationale) {
+            this.vocabSize = vocabSize;
+            this.dModel = dModel;
+            this.numHeads = numHeads;
+            this.numBlocks = numBlocks;
+            this.dff = dff;
+            this.maxSeqLen = maxSeqLen;
+            this.epochs = epochs;
+            this.paramCount = paramCount;
+            this.rationale = rationale;
+        }
+
+        @Override
+        public String toString() {
+            return String.format("vocab=%d dModel=%d heads=%d blocks=%d dff=%d seqLen=%d epochs=%d params=%d",
+                    vocabSize, dModel, numHeads, numBlocks, dff, maxSeqLen, epochs, paramCount);
+        }
+    }
+
+    /**
+     * Autonomous configuration for the given dataset size and device memory. The result
+     * is deterministic and reproducible for identical inputs.
+     *
+     * @param usableTokens measured/estimated token count of the prepared training corpus
+     * @param vramBytes   available accelerator memory (informational; small-data models fit trivially)
+     */
+    public static Config suggest(long usableTokens, long vramBytes) {
+        long tokens = Math.max(1024L, usableTokens);
+        int vocab = suggestVocabularySize(tokens);
+
+        // Data efficiency: target ~TOKENS_PER_PARAM tokens per parameter.
+        long targetParams = clamp(tokens / TOKENS_PER_PARAM, MIN_PARAMS, MAX_PARAMS);
+
+        // Choose dModel so the embedding+output head (2·V·D) is ≈ 1/3 of the total,
+        // leaving ~2/3 for the transformer body. Solve 2·V·D ≈ targetParams / 3.
+        int dModel = (int) Math.round(targetParams / (6.0 * vocab));
+        dModel = roundUpToMultiple(dModel, HEAD_DIM);
+        dModel = clamp(dModel, MIN_DMODEL, MAX_DMODEL);
+        int heads = Math.max(1, dModel / HEAD_DIM);
+
+        // Body budget after embedding+head, then derive block count.
+        long embedHead = 2L * vocab * dModel;
+        long bodyBudget = Math.max(0L, targetParams - embedHead);
+        double perBlock = 16.0 * dModel * dModel + 2.0 * dModel;
+        int blocks = (int) Math.round(bodyBudget / perBlock);
+        blocks = clamp(blocks, MIN_BLOCKS, MAX_BLOCKS);
+
+        int dff = 4 * dModel;
+        int seqLen = suggestSeqLen(dModel, vramBytes);
+        long params = countParameters(vocab, dModel, heads, blocks, dff);
+        int epochs = suggestEpochs(tokens, params);
+
+        String rationale = String.format(
+                "tokens=%d vocab=%d targetParams=%d -> dModel=%d heads=%d blocks=%d dff=%d seqLen=%d epochs=%d (%.1f tokens/param)",
+                tokens, vocab, targetParams, dModel, heads, blocks, dff, seqLen, epochs,
+                (double) tokens / params);
+        return new Config(vocab, dModel, heads, blocks, dff, seqLen, epochs, params, rationale);
+    }
+
+    /**
+     * Vocabulary size grows sub-linearly with corpus size: {@code ≈ 0.6·√tokens}, rounded
+     * up to a multiple of 64. A small corpus receives a small vocabulary so every BPE
+     * merge is backed by enough frequency, and the embedding/output head does not dominate
+     * the parameter budget.
+     */
+    public static int suggestVocabularySize(long usableTokens) {
+        double sqrt = Math.sqrt(Math.max(1024L, usableTokens));
+        int vocab = (int) Math.round(0.6 * sqrt);
+        vocab = clamp(vocab, MIN_VOCAB, MAX_VOCAB);
+        return roundUpToMultiple(vocab, 64);
+    }
+
+    /** Sequence length scales with model width, capped by the device memory budget. */
+    private static int suggestSeqLen(int dModel, long vramBytes) {
+        int seqLen = dModel * 4;
+        seqLen = clamp(seqLen, MIN_SEQLEN, MAX_SEQLEN);
+        // A very constrained memory budget forces a shorter sequence (activations scale
+        // with seqLen² for attention). Small-data models rarely hit this.
+        if (vramBytes > 0 && vramBytes < 1L << 30) { // < 1 GiB
+            seqLen = Math.min(seqLen, 256);
+        }
+        return seqLen;
+    }
+
+    /** Epochs chosen so each token is observed enough times without needless memorization. */
+    public static int suggestEpochs(long usableTokens, long paramCount) {
+        // Aim for ~30M total token exposures; more epochs on tiny corpora, fewer on large.
+        long exposures = 30_000_000L;
+        int epochs = (int) Math.round((double) exposures / Math.max(1024L, usableTokens));
+        return clamp(epochs, MIN_EPOCHS, MAX_EPOCHS);
+    }
+
+    /** Exact parameter count for the produced architecture (matches EvoLlmModel / GpuTrainingEngine). */
+    public static long countParameters(int vocabSize, int dModel, int numHeads, int numBlocks, int dff) {
+        long v = vocabSize, d = dModel, f = dff;
+        long embed = v * d;
+        long perBlock = 4L * d * d + 3L * d * f + 2L * d;
+        long body = numBlocks * perBlock;
+        long head = v * d;
+        long norm = d;
+        return embed + body + norm + head;
+    }
+
+    private static int clamp(int v, int lo, int hi) { return Math.max(lo, Math.min(hi, v)); }
+    private static long clamp(long v, long lo, long hi) { return Math.max(lo, Math.min(hi, v)); }
+
+    private static int roundUpToMultiple(int v, int multiple) {
+        if (multiple <= 0) return v;
+        int rem = v % multiple;
+        return rem == 0 ? v : v + (multiple - rem);
+    }
+}
