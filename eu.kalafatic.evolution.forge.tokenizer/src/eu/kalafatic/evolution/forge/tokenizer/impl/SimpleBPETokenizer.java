@@ -523,6 +523,72 @@ public class SimpleBPETokenizer implements Tokenizer {
         return sb.toString();
     }
 
+    /**
+     * Returns a detailed tokenizer-integrity audit as a human-readable report. In
+     * addition to {@link #validateVocabulary()} this reports Unicode hygiene: control
+     * characters, invalid Unicode (unpaired surrogates), replacement characters
+     * ({@code U+FFFD}) and synthetic placeholder tokens. A vocabulary that contains
+     * control-character tokens (e.g. {@code U+0006} from un-cleaned source data) is a
+     * data-quality defect: the model can emit them and the capacity is wasted.
+     */
+    public String auditVocabulary() {
+        StringBuilder sb = new StringBuilder(validateVocabulary());
+
+        int controlCharTokens = 0;
+        int invalidUnicodeTokens = 0;
+        int replacementCharTokens = 0;
+        int placeholderTokens = 0;
+        StringBuilder controlExamples = new StringBuilder();
+
+        for (String token : vocab.keySet()) {
+            boolean hasControl = false;
+            boolean hasInvalidUnicode = false;
+            boolean hasReplacement = false;
+            for (int i = 0; i < token.length(); ) {
+                int cp = token.codePointAt(i);
+                i += Character.charCount(cp);
+                if (Character.isISOControl(cp)) {
+                    hasControl = true;
+                }
+                if (cp == 0xFFFD) {
+                    hasReplacement = true;
+                }
+            }
+            for (int i = 0; i < token.length(); i++) {
+                char c = token.charAt(i);
+                if (Character.isHighSurrogate(c)
+                        && (i + 1 >= token.length() || !Character.isLowSurrogate(token.charAt(i + 1)))) {
+                    hasInvalidUnicode = true;
+                }
+                if (Character.isLowSurrogate(c)
+                        && (i == 0 || !Character.isHighSurrogate(token.charAt(i - 1)))) {
+                    hasInvalidUnicode = true;
+                }
+            }
+            if (token.startsWith("<pad_")) {
+                placeholderTokens++;
+            }
+            if (hasControl) {
+                controlCharTokens++;
+                if (controlExamples.length() < 200) {
+                    if (controlExamples.length() > 0) controlExamples.append(", ");
+                    controlExamples.append('"').append(token).append('"');
+                }
+            }
+            if (hasInvalidUnicode) invalidUnicodeTokens++;
+            if (hasReplacement) replacementCharTokens++;
+        }
+
+        sb.append(String.format("Control-character tokens: %d%n", controlCharTokens));
+        sb.append(String.format("Invalid-Unicode tokens (unpaired surrogates): %d%n", invalidUnicodeTokens));
+        sb.append(String.format("Replacement-character tokens: %d%n", replacementCharTokens));
+        sb.append(String.format("Synthetic placeholder tokens (<pad_N>): %d%n", placeholderTokens));
+        sb.append(String.format("Control-character token examples: %s%n",
+                controlExamples.length() > 0 ? controlExamples.toString() : "(none)"));
+
+        return sb.toString();
+    }
+
     @Override
     public int getVocabSize() {
         return vocab.size();
