@@ -790,7 +790,9 @@ public class ChatMgmtGroup extends AEvoGroup {
         }
 
         // Defaults
-        if (currentSize == null || currentSize.isEmpty()) currentSize = "SMALL";
+        // Model-Auto is the FORGE default: the architecture is derived from the
+        // dataset and hardware. Fixed sizes remain explicit overrides.
+        if (currentSize == null || currentSize.isEmpty()) currentSize = "AUTO";
         if (currentEpochs <= 0) currentEpochs = 4;
         if (currentLossThresh == null || currentLossThresh.isEmpty()) currentLossThresh = "Epoch 16-30: Loss 2-5 → Learning phrases";
         if (currentDesiredLoss <= 0.0) currentDesiredLoss = 1.0;

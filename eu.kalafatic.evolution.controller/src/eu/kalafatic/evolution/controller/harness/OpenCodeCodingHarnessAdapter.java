@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -267,6 +268,57 @@ public class OpenCodeCodingHarnessAdapter implements CodingHarnessAdapter {
                 destroy(process);
             }
             return HarnessExecutionResult.error("OpenCode execution error: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Rich execution: streams the normalized event sequence. OpenCode's CLI does not emit
+     * structured events, so we derive what we can: EXECUTION_STARTED, PROGRESS_UPDATED per
+     * output line, FILE_MODIFIED from git changes, and a terminal TASK_COMPLETED /
+     * ERROR_OCCURRED / TASK_CANCELLED event.
+     */
+    @Override
+    public HarnessExecutionResult executeTask(File targetDir, String instructions, String prompt,
+            Consumer<String> logConsumer, Consumer<HarnessEvent> eventConsumer,
+            BooleanSupplier cancellationSupplier, Duration timeout) {
+        emit(eventConsumer, HarnessEvent.Type.EXECUTION_STARTED, "OpenCode execution started");
+        Consumer<String> wrappedLog = line -> {
+            if (logConsumer != null) {
+                logConsumer.accept(line);
+            }
+            if (eventConsumer != null && line != null && !line.isBlank()) {
+                eventConsumer.accept(HarnessEvent.of(HarnessEvent.Type.PROGRESS_UPDATED, line));
+            }
+        };
+        HarnessExecutionResult result = executeTask(targetDir, instructions, prompt, wrappedLog,
+                cancellationSupplier, timeout);
+        if (eventConsumer != null) {
+            for (String modifiedFile : result.modifiedFiles()) {
+                eventConsumer.accept(HarnessEvent.of(HarnessEvent.Type.FILE_MODIFIED, modifiedFile));
+            }
+            if (result.cancelled()) {
+                emit(eventConsumer, HarnessEvent.Type.TASK_CANCELLED, result.errorMessage());
+            } else if (!result.success()) {
+                emit(eventConsumer, HarnessEvent.Type.ERROR_OCCURRED, result.errorMessage());
+            } else {
+                eventConsumer.accept(HarnessEvent.of(HarnessEvent.Type.TASK_COMPLETED, result.summary(),
+                        Map.of("modifiedFiles", String.join(",", result.modifiedFiles()))));
+            }
+        }
+        return result;
+    }
+
+    @Override
+    public Set<HarnessEvent.Type> getSupportedEventTypes() {
+        return Set.of(HarnessEvent.Type.EXECUTION_STARTED, HarnessEvent.Type.PROGRESS_UPDATED,
+                HarnessEvent.Type.FILE_MODIFIED, HarnessEvent.Type.TASK_COMPLETED,
+                HarnessEvent.Type.TASK_CANCELLED, HarnessEvent.Type.ERROR_OCCURRED);
+    }
+
+    private static void emit(Consumer<HarnessEvent> eventConsumer, HarnessEvent.Type type,
+            String message) {
+        if (eventConsumer != null) {
+            eventConsumer.accept(HarnessEvent.of(type, message));
         }
     }
 

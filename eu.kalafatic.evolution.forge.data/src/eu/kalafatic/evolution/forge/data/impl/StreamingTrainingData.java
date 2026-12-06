@@ -1,0 +1,245 @@
+package eu.kalafatic.evolution.forge.data.impl;
+
+import eu.kalafatic.evolution.forge.data.api.NormalizedSample;
+import eu.kalafatic.evolution.forge.data.api.TrainingSample;
+import eu.kalafatic.evolution.forge.data.api.TrainingSampleType;
+import eu.kalafatic.evolution.forge.tokenizer.impl.SimpleBPETokenizer;
+
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.FileInputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.List;
+import java.util.NoSuchElementException;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+
+/**
+ * Streaming training-data source: reads the canonical {@code .evodata} archive's
+ * {@code data.jsonl} entry one JSON record at a time (bounded memory), tokenizes each
+ * document, and yields next-token-shifted {@link TrainingSample} sequences incrementally
+ * via a sliding window.
+ *
+ * <p>This is the authoritative streaming replacement for the previous whole-corpus
+ * materialization: no single Java {@code String}, no full token list, and no full sequence
+ * collection is ever retained in JVM heap. Only one document's tokenized content and one
+ * in-flight sequence are held at a time, so total memory is bounded independently of
+ * corpus size. Document boundaries are preserved (windows never cross documents), and the
+ * iterator is exhaustible — {@code hasNext()==false} only after the complete entry has been
+ * consumed, which is the definition of a completed pass.</p>
+ *
+ * <p>Each call to {@link #iterator()} re-opens the archive, so the source can be iterated
+ * multiple times (e.g. once per epoch) with bounded memory.</p>
+ */
+public final class StreamingTrainingData implements Iterable<TrainingSample> {
+
+    private final java.io.File archiveFile;
+    private final String entryName;
+    private final SimpleBPETokenizer tokenizer;
+    private final int seqLen;
+    private final int eosTokenId;
+
+    public StreamingTrainingData(java.io.File archiveFile, String entryName,
+                                 SimpleBPETokenizer tokenizer, int seqLen) {
+        this.archiveFile = archiveFile;
+        this.entryName = entryName;
+        this.tokenizer = tokenizer;
+        this.seqLen = Math.max(2, seqLen);
+        this.eosTokenId = tokenizer.getEosTokenId();
+    }
+
+    /** Opens a fresh iterator over the training records (natural, deterministic order). */
+    @Override
+    public Iterator<TrainingSample> iterator() {
+        return new SequenceIterator();
+    }
+
+    /** Counts documents (records) and tokens in the streamed entry without materializing samples. */
+    public long[] countRecordsAndTokens() throws Exception {
+        long records = 0;
+        long tokens = 0;
+        try (ZipInputStream zis = new ZipInputStream(new FileInputStream(archiveFile), StandardCharsets.UTF_8)) {
+            ZipEntry entry;
+            while ((entry = zis.getNextEntry()) != null) {
+                if (entryName.equals(new java.io.File(entry.getName()).getName())) {
+                    BufferedReader r = new BufferedReader(new InputStreamReader(zis, StandardCharsets.UTF_8));
+                    String line;
+                    while ((line = r.readLine()) != null) {
+                        if (line.trim().isEmpty()) continue;
+                        records++;
+                        try {
+                            NormalizedSample s = parseLine(line, archiveFile.getName());
+                            String text = s.toFullText();
+                            if (text != null && !text.trim().isEmpty()) {
+                                tokens += tokenizer.encode(text).size();
+                            }
+                        } catch (Exception ignored) {
+                            // malformed line is counted as a record but contributes no tokens
+                        }
+                    }
+                    break;
+                }
+                zis.closeEntry();
+            }
+        }
+        return new long[]{records, tokens};
+    }
+
+    private final class SequenceIterator implements Iterator<TrainingSample> {
+        private ZipInputStream zis;
+        private BufferedReader reader;
+        private final ArrayDequeLike pending = new ArrayDequeLike();
+        private TrainingSample next;
+
+        SequenceIterator() {
+            try {
+                zis = new ZipInputStream(new FileInputStream(archiveFile), StandardCharsets.UTF_8);
+                ZipEntry entry;
+                while ((entry = zis.getNextEntry()) != null) {
+                    if (entryName.equals(new java.io.File(entry.getName()).getName())) {
+                        reader = new BufferedReader(new InputStreamReader(zis, StandardCharsets.UTF_8));
+                        break;
+                    }
+                    zis.closeEntry();
+                }
+            } catch (Exception e) {
+                reader = null;
+            }
+            advance();
+        }
+
+        @Override
+        public boolean hasNext() {
+            return next != null;
+        }
+
+        @Override
+        public TrainingSample next() {
+            if (next == null) {
+                throw new NoSuchElementException();
+            }
+            TrainingSample result = next;
+            advance();
+            return result;
+        }
+
+        private void advance() {
+            next = null;
+            while (next == null) {
+                if (pending.hasRemaining()) {
+                    next = pending.nextWindow();
+                } else {
+                    NormalizedSample doc = readNextDocument();
+                    if (doc == null) {
+                        close();
+                        return;
+                    }
+                    pending.loadDocument(doc);
+                }
+            }
+        }
+
+        private NormalizedSample readNextDocument() {
+            try {
+                while (reader != null) {
+                    String line = reader.readLine();
+                    if (line == null) {
+                        reader = null;
+                        return null;
+                    }
+                    if (line.trim().isEmpty()) continue;
+                    return parseLine(line, archiveFile.getName());
+                }
+                return null;
+            } catch (Exception e) {
+                return null;
+            }
+        }
+
+        private void close() {
+            try { if (zis != null) zis.close(); } catch (Exception ignored) {}
+        }
+
+        /** Tokenizes one document and generates its sliding windows (document-local). */
+        private final class ArrayDequeLike {
+            private final List<Integer> tokens = new ArrayList<>();
+            private int pos = 0;
+
+            void loadDocument(NormalizedSample doc) {
+                tokens.clear();
+                pos = 0;
+                String text = (doc.getType() == TrainingSampleType.INSTRUCTION)
+                        ? instructionText(doc)
+                        : doc.toFullText();
+                if (text == null || text.trim().isEmpty()) {
+                    return;
+                }
+                List<Integer> ids = tokenizer.encode(text);
+                if (ids.isEmpty()) return;
+                ids.add(eosTokenId);
+                tokens.addAll(ids);
+            }
+
+            boolean hasRemaining() {
+                return pos < tokens.size();
+            }
+
+            TrainingSample nextWindow() {
+                int end = Math.min(pos + seqLen, tokens.size());
+                int len = end - pos;
+                if (len < 2) {
+                    pos = tokens.size(); // exhausted
+                    return null;
+                }
+                int[] inputIds = new int[len];
+                int[] labels = new int[len];
+                boolean[] lossMask = new boolean[len];
+                float[] attMask = new float[len];
+                for (int j = 0; j < len; j++) {
+                    inputIds[j] = tokens.get(pos + j);
+                    labels[j] = (pos + j + 1 < tokens.size()) ? tokens.get(pos + j + 1) : eosTokenId;
+                    lossMask[j] = true;
+                    attMask[j] = 1.0f;
+                }
+                // Advance by half the window (overlap), but ensure progress.
+                pos += Math.max(1, seqLen / 2);
+                return new TrainingSample(inputIds, labels, lossMask, attMask);
+            }
+        }
+    }
+
+    private static String instructionText(NormalizedSample doc) {
+        String prompt = doc.getInstruction() != null ? doc.getInstruction().trim() : "";
+        String resp = doc.getResponse() != null ? doc.getResponse().trim() : "";
+        return "### Instruction:\n" + prompt + "\n\n### Response:\n" + resp + "\n";
+    }
+
+    private static NormalizedSample parseLine(String line, String sourceName) {
+        JSONObject json = new JSONObject(line.trim());
+        NormalizedSample sample = new NormalizedSample();
+        if (json.has("id") && !json.isNull("id")) {
+            sample.setId(json.optString("id"));
+        }
+        String typeStr = json.optString("type", json.optString("sampleType", "TEXT"));
+        sample.setType(TrainingSampleType.fromString(typeStr));
+        String inst = null;
+        if (json.has("instruction") && !json.isNull("instruction")) {
+            inst = json.optString("instruction");
+        } else if (json.has("prompt") && !json.isNull("prompt")) {
+            inst = json.optString("prompt");
+        }
+        String resp = json.has("response") && !json.isNull("response") ? json.optString("response") : null;
+        if (inst != null || resp != null) {
+            sample.setInstruction(inst);
+            sample.setResponse(resp);
+        } else {
+            sample.setText(json.optString("text", ""));
+        }
+        sample.setSource(json.optString("source", sourceName));
+        return sample;
+    }
+}

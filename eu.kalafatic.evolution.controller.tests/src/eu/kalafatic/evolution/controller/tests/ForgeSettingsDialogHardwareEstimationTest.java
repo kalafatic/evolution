@@ -162,6 +162,23 @@ public class ForgeSettingsDialogHardwareEstimationTest {
     }
 
     @Test
+    public void testQuickPresetDefaultsToModelAuto() {
+        // No persisted last-used preset: AUTO (and the legacy SMALL default) must
+        // resolve to the Model-Auto preset so Model-Auto is the default.
+        ForgeSettingsDialog autoDialog = new ForgeSettingsDialog(null, "AUTO", 4, "Stage 2", 1.0, null, null);
+        assertEquals(ForgeSettingsDialog.PRESET_MODEL_AUTO, autoDialog.getQuickPreset());
+        assertEquals(ForgeSettingsDialog.PRESET_MODEL_AUTO,
+                autoDialog.getUiStateJson().optString("quickPreset"));
+
+        ForgeSettingsDialog legacySmall = new ForgeSettingsDialog(null, "SMALL", 10, "Stage 2", 1.0, null, null);
+        assertEquals(ForgeSettingsDialog.PRESET_MODEL_AUTO, legacySmall.getQuickPreset());
+
+        // Explicit non-legacy model sizes stay Custom so overrides are preserved.
+        ForgeSettingsDialog mediumDialog = new ForgeSettingsDialog(null, "MEDIUM", 64, "Stage 3", 0.5, null, null);
+        assertEquals(ForgeSettingsDialog.PRESET_CUSTOM, mediumDialog.getQuickPreset());
+    }
+
+    @Test
     public void testEstimatedForgingSecondsAndFormatDuration() {
         long datasetBytes = 10 * 1024 * 1024L; // 10 MB
         int epochs = 16;

@@ -108,15 +108,12 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		}
 	}
 
-	// Configurable bounds on corpus files and sizes to prevent OutOfMemory.
-	// Defaults are the documented production limits; they are overridable only
-	// through the existing configuration architecture (the forge session
-	// uiState keys maxCorpusChars / maxCorpusFiles / maxTokensLimit /
-	// maxTrainingSamples).
-	private static final int MAX_CORPUS_CHARS = 10_000_000;
-	private static final int MAX_CORPUS_FILES = 100;
-	private static final int MAX_TOKENS_LIMIT = 100_000;
-	private static final int MAX_TRAINING_SAMPLES = 5_000;
+	// Artificial corpus/sample/token/file caps were removed (Dec 2026 audit). The
+	// previous 10M-char corpus cap and 5,000-sample cap silently discarded ~97% of
+	// large datasets (e.g. Cosmopedia 299.5M chars), catastrophically under-training
+	// the model (~0.85 tokens/param vs the ~20 tokens/param Chinchilla optimum) and
+	// producing word-salad output. The complete eligible dataset is now consumed with
+	// no truncation; bounded-memory streaming is provided by StreamingTrainingData.
 
 	// Supported head counts divisor checking
 	private static final int[] SUPPORTED_HEAD_COUNTS = { 2, 4, 8, 12, 16, 32 };
@@ -525,22 +522,6 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		return normalized;
 	}
 
-	/**
-	 * Helper to safely append bounded corpus information.
-	 */
-	private static void appendBounded(StringBuilder builder, String content, int limit) {
-		if (content == null || content.isEmpty())
-			return;
-		if (builder.length() >= limit)
-			return;
-		int remaining = limit - builder.length();
-		if (content.length() <= remaining) {
-			builder.append(content).append("\n\n");
-		} else {
-			builder.append(content.substring(0, remaining));
-		}
-	}
-
 	@Override
 	public OrchestratorResponse orchestrateEvolution(TaskRequest taskRequest, IterationManager iterationManager)
 			throws Exception {
@@ -630,16 +611,8 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		// falls back to the chat target folder.
 		JSONObject uiState = forgeSessionManager.getUiState(sid);
 
-		// Documented dataset limits, overridable through the existing forge
-		// session configuration (uiState), defaulting to the production limits.
-		int maxCorpusChars = uiState.optInt("maxCorpusChars", MAX_CORPUS_CHARS);
-		if (maxCorpusChars <= 0) maxCorpusChars = MAX_CORPUS_CHARS;
-		int maxCorpusFiles = uiState.optInt("maxCorpusFiles", MAX_CORPUS_FILES);
-		if (maxCorpusFiles <= 0) maxCorpusFiles = MAX_CORPUS_FILES;
-		int maxTokensLimit = uiState.optInt("maxTokensLimit", MAX_TOKENS_LIMIT);
-		if (maxTokensLimit <= 0) maxTokensLimit = MAX_TOKENS_LIMIT;
-		int maxTrainingSamples = uiState.optInt("maxTrainingSamples", MAX_TRAINING_SAMPLES);
-		if (maxTrainingSamples <= 0) maxTrainingSamples = MAX_TRAINING_SAMPLES;
+		// No artificial dataset limits: the complete eligible dataset is consumed.
+		// (Legacy uiState cap keys are intentionally ignored; streaming bounds memory.)
 
 		// Obtain selected datasetItems from Forge configuration as authoritative source of truth
 		List<eu.kalafatic.evolution.forge.data.api.source.DatasetItem> datasetItems = new ArrayList<>();
@@ -712,8 +685,12 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			return failResponse;
 		}
 
+		// Build the clean corpus from ALL accepted records. No artificial character cap:
+		// every valid document's text is preserved. (Streaming tokenization/sample
+		// generation is provided by StreamingTrainingData for the bounded-memory path;
+		// this corpus is retained only for tokenizer training and screening.)
 		for (eu.kalafatic.evolution.forge.data.api.NormalizedSample sample : normSamples) {
-			appendBounded(corpusBuilder, sample.toFullText(), maxCorpusChars);
+			corpusBuilder.append(sample.toFullText()).append("\n\n");
 		}
 
 		String corpus = corpusBuilder.toString();
@@ -721,11 +698,8 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		String cleanCorpus = cleaner.clean(corpus);
 		corpus = null; // release immediately
 
-		if (cleanCorpus.length() > maxCorpusChars) {
-			cleanCorpus = cleanCorpus.substring(0, maxCorpusChars);
-		}
 		context.log("[FORGE] Training Source Dataset built successfully. Clean corpus size: " + cleanCorpus.length()
-				+ " chars.");
+				+ " chars (no truncation).");
 
 		// Resolve generations count from prompt instructions (preferredMaxIterations)
 		// or default to 5
@@ -1422,44 +1396,56 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		// CPU execution safeguards: prevent multi-day stalls on large Parquet files (e.g. 5,630 samples * 1,024 seqLen)
 		boolean hasGpu = eu.kalafatic.evolution.forge.controller.service.impl.agents.ForgeTrainingEstimationAgent.getInstance().isGpuAvailable();
 		int finalSeqLen = hasGpu ? overallWinner.config.maxSeqLen : Math.min(512, overallWinner.config.maxSeqLen);
-		int maxRefineSamples = hasGpu ? maxTrainingSamples : Math.min(800, maxTrainingSamples);
 
-		List<eu.kalafatic.evolution.forge.data.api.TrainingSample> samples;
-		if (normSamples != null && !normSamples.isEmpty()) {
-			samples = finalDatasetBuilder.buildTrainingSamples(normSamples, finalTokenizer, finalSeqLen, maxRefineSamples);
-		} else {
-			List<Integer> allTokens = finalTokenizer.encode(cleanCorpus);
-			if (allTokens.size() > maxTokensLimit) {
-				allTokens = new ArrayList<>(allTokens.subList(0, maxTokensLimit));
+		// Streaming final refinement: no complete training sample list is materialized.
+		// The canonical .evodata archive already carries a deterministic train/validation
+		// partition (data.jsonl = training, val_data.jsonl = validation). The training
+		// entry is consumed incrementally via StreamingTrainingData; the small validation
+		// partition is materialized once.
+		File evodataFile = null;
+		if (prepResult != null && prepResult.getOutputPath() != null && !prepResult.getOutputPath().isEmpty()) {
+			evodataFile = new File(prepResult.getOutputPath());
+		} else if (prepResult != null && prepResult.getArtifact() != null) {
+			evodataFile = prepResult.getArtifact().getArtifactFile();
+		}
+		eu.kalafatic.evolution.forge.data.impl.StreamingTrainingData refineTrainSource = null;
+		if (evodataFile != null && evodataFile.exists()) {
+			refineTrainSource = new eu.kalafatic.evolution.forge.data.impl.StreamingTrainingData(
+					evodataFile, "data.jsonl", finalTokenizer, finalSeqLen);
+		}
+		List<eu.kalafatic.evolution.forge.data.api.TrainingSample> refineValSamples = Collections.emptyList();
+		if (prepResult != null && prepResult.getArtifact() != null && prepResult.getArtifact().getValSamples() != null
+				&& !prepResult.getArtifact().getValSamples().isEmpty()) {
+			refineValSamples = finalDatasetBuilder.buildTrainingSamples(
+					prepResult.getArtifact().getValSamples(), finalTokenizer, finalSeqLen);
+		}
+
+		// Authoritative token accounting: measure the actual streamed training tokens.
+		long refineTrainTokens = 0L;
+		if (refineTrainSource != null) {
+			try {
+				refineTrainTokens = refineTrainSource.countRecordsAndTokens()[1];
+			} catch (Exception e) {
+				context.log("[FORGE] Streaming training token count failed: " + e.getMessage());
 			}
-			int finalStride = Math.max(1, finalSeqLen / 2);
-			List<DatasetBuilder.Sample> slidingSamples = finalDatasetBuilder.buildSlidingWindow(allTokens, finalSeqLen, finalStride);
-			samples = new ArrayList<>();
-			for (DatasetBuilder.Sample s : slidingSamples) {
-				int len = s.input.size();
-				int[] inputIds = new int[len];
-				int[] labels = new int[len];
-				boolean[] lossMask = new boolean[len];
-				float[] attMask = new float[len];
-				for (int i = 0; i < len; i++) {
-					inputIds[i] = s.input.get(i);
-					labels[i] = (i + 1 < len) ? s.input.get(i + 1) : (s.target != null ? s.target : s.input.get(i));
-					lossMask[i] = true;
-					attMask[i] = 1.0f;
-				}
-				samples.add(new eu.kalafatic.evolution.forge.data.api.TrainingSample(inputIds, labels, lossMask, attMask));
-				if (samples.size() >= maxRefineSamples) {
+		}
+
+		// Bounded representative sample of the training partition, used ONLY to fit the
+		// unigram baseline (a heuristic whose frequencies are stable on a sample). The
+		// complete training data is streamed by the trainer — this list is NOT the training set.
+		List<eu.kalafatic.evolution.forge.data.api.TrainingSample> refineTrainSamples = new ArrayList<>();
+		if (refineTrainSource != null) {
+			int baselineSampleCap = 10000;
+			for (eu.kalafatic.evolution.forge.data.api.TrainingSample s : refineTrainSource) {
+				refineTrainSamples.add(s);
+				if (refineTrainSamples.size() >= baselineSampleCap) {
 					break;
 				}
 			}
 		}
 
-		if (samples.size() > maxRefineSamples) {
-			samples = new ArrayList<>(samples.subList(0, maxRefineSamples));
-		}
-
 		int finalEpochs = forceSolution ? 1 : (hasGpu ? overallWinner.config.epochs : Math.min(3, Math.max(1, overallWinner.config.epochs)));
-		long finalEstimatedTokens = (long) samples.size() * finalSeqLen * finalEpochs;
+		long finalEstimatedTokens = refineTrainTokens * finalEpochs;
 		// In AUTO mode the effective batch size is derived from sequence length and VRAM
 		// (shorter sequences allow a larger batch); an explicit preset uses the fixed 16.
 		int effectiveBatch;
@@ -1477,24 +1463,17 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			accumulationSteps = 4;
 			effectiveBatch = microBatchSize * accumulationSteps;
 		}
-		// The trainers apply a validation split internally. Compute the authoritative plan
-		// on the SAME split (10%) so planned == executed optimizer steps; this was the
-		// source of the previous 300-planned vs 270-executed discrepancy.
-		float refineValRatio = 0.1f;
-		int refineValCount = (int) (samples.size() * refineValRatio);
-		int refineTrainCount = Math.max(1, samples.size() - refineValCount);
-		List<eu.kalafatic.evolution.forge.data.api.TrainingSample> refineTrainSamples =
-				new ArrayList<>(samples.subList(0, refineTrainCount));
-		List<eu.kalafatic.evolution.forge.data.api.TrainingSample> refineValSamples = refineValCount > 0
-				? new ArrayList<>(samples.subList(refineTrainCount, samples.size()))
-				: Collections.emptyList();
+		// The .evodata partition is authoritative: the trainers must NOT re-split (0).
+		float refineValRatio = 0.0f;
+		int refineTrainCount = (int) Math.max(1, refineTrainTokens / Math.max(1, finalSeqLen));
+		int refineValCount = refineValSamples.size();
 		TrainingWorkloadPlan refinePlan = TrainingWorkloadPlanner.plan(
-				refineTrainSamples, refineValSamples, microBatchSize, accumulationSteps, finalEpochs);
+				Collections.emptyList(), refineValSamples, microBatchSize, accumulationSteps, finalEpochs);
 
 		context.log(String.format(
-				"[FORGE-WORKLOAD-REPORT] Final Refinement Phase -> Samples: %d (Train/Val: %d/%d) | SeqLen: %d | Epochs: %d | BatchSize: %d | Steps/Epoch: %d | TotalSteps: %d | EstTokenPositions: %d",
-				samples.size(), refineTrainCount, refineValCount,
-				finalSeqLen, finalEpochs, effectiveBatch, refinePlan.optimizerStepsPerEpoch, refinePlan.totalOptimizerSteps, finalEstimatedTokens));
+				"[FORGE-WORKLOAD-REPORT] Final Refinement Phase -> Streaming (Train tokens: %d, Val samples: %d) | SeqLen: %d | Epochs: %d | BatchSize: %d | TotalSteps: %d | EstTokenPositions: %d",
+				refineTrainTokens, refineValCount,
+				finalSeqLen, finalEpochs, effectiveBatch, refinePlan.totalOptimizerSteps, finalEstimatedTokens));
 
 		// Build final model and save configuration & tokenizer
 		int dff = overallWinner.config.dff;
@@ -1588,7 +1567,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 						}
 					});
 					logMemory("refinement-start");
-					gpu.train(samples, finalEpochs);
+					gpu.train(refineTrainSource, refineValSamples, finalEpochs);
 					logMemory("refinement-end");
 					if (gpu.getEarlyStopReason() != null) {
 						context.log("[FORGE][EARLY-STOP] Dynamic training stopped: " + gpu.getEarlyStopReason()
@@ -1652,7 +1631,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 								epoch, totalEpochs, eu.kalafatic.utils.time.DateUtils.formatDuration(durationMs), trainLoss, fmtLoss(valLoss)));
 					}
 				});
-				trainer.train(samples, finalEpochs);
+				trainer.train(refineTrainSource, refineValSamples, finalEpochs);
 			} finally {
 				eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager.getInstance().unregisterActiveTrainer(context.getSessionId());
 			}
@@ -2113,10 +2092,9 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		if (cachedEncodedCorpusTokens != null && cachedTokenizer == tokenizer) {
 			return cachedEncodedCorpusTokens;
 		}
+		// No artificial token cap: the complete corpus is encoded. (Bounded-memory
+		// streaming is handled by StreamingTrainingData for the final training path.)
 		List<Integer> encoded = tokenizer.encode(cleanCorpus);
-		if (encoded.size() > MAX_TOKENS_LIMIT) {
-			encoded = new ArrayList<>(encoded.subList(0, MAX_TOKENS_LIMIT));
-		}
 		this.cachedEncodedCorpusTokens = encoded;
 		return encoded;
 	}
@@ -2718,9 +2696,11 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				+ " (" + result.winner + ") with validation criterion "
 				+ String.format("%.4f", result.winnerMetrics.criterion()) + " — " + result.reason);
 
+		// LlmConfig arg order is (vocab, embed, layers, heads, dff, seqLen, epochs):
+		// map CandidateConfig.numBlocks -> layers and numHeads -> heads (do not swap them).
 		return new CandidateResult("auto-search-winner",
-				new LlmConfig(result.winner.vocabSize, result.winner.dModel, result.winner.numHeads,
-						result.winner.numBlocks, result.winner.dff, result.winner.maxSeqLen, result.winner.epochs),
+				new LlmConfig(result.winner.vocabSize, result.winner.dModel, result.winner.numBlocks,
+						result.winner.numHeads, result.winner.dff, result.winner.maxSeqLen, result.winner.epochs),
 				result.winnerMetrics.criterion(),
 				ForgeAutoConfigurator.countParameters(result.winner.vocabSize, result.winner.dModel,
 						result.winner.numHeads, result.winner.numBlocks, result.winner.dff),
@@ -2947,11 +2927,15 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		cfg.put("numBlocks", config.numBlocks);
 		cfg.put("dff", config.dff);
 		cfg.put("maxSeqLen", config.maxSeqLen);
-		cfg.put("learningRate", config.learningRate);
+		// Cast floats to double explicitly: org.json.JSONObject historically exposes
+		// put(String,double) but not put(String,float) (the float overload was only added
+		// in later json.org releases), so a bare float argument caused a NoSuchMethodError
+		// at runtime against the older bundled org.json.
+		cfg.put("learningRate", (double) config.learningRate);
 		cfg.put("effectiveBatch", config.effectiveBatch);
 		cfg.put("accumulationSteps", config.accumulationSteps);
-		cfg.put("weightDecay", config.weightDecay);
-		cfg.put("clipFactor", config.clipFactor);
+		cfg.put("weightDecay", (double) config.weightDecay);
+		cfg.put("clipFactor", (double) config.clipFactor);
 		try {
 			store.saveCheckpoint(experimentId, candidateId, phase, ForgeExperimentStore.CheckpointKind.LATEST,
 					cp, candidateId, cfg);

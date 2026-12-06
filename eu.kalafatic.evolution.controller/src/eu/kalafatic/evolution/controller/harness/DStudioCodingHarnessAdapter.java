@@ -6,6 +6,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -130,6 +131,14 @@ public class DStudioCodingHarnessAdapter implements CodingHarnessAdapter {
     public HarnessExecutionResult executeTask(File targetDir, String instructions,
             String prompt, Consumer<String> logConsumer, BooleanSupplier cancellationSupplier,
             Duration timeout) {
+        return executeTask(targetDir, instructions, prompt, logConsumer, null,
+                cancellationSupplier, timeout);
+    }
+
+    @Override
+    public HarnessExecutionResult executeTask(File targetDir, String instructions,
+            String prompt, Consumer<String> logConsumer, Consumer<HarnessEvent> eventConsumer,
+            BooleanSupplier cancellationSupplier, Duration timeout) {
         if (targetDir == null || !targetDir.isDirectory()) {
             return HarnessExecutionResult.error(
                     "DStudio target directory does not exist: " + targetDir);
@@ -176,8 +185,11 @@ public class DStudioCodingHarnessAdapter implements CodingHarnessAdapter {
                 parameters.put("harness", harness);
             }
             request.put("parameters", parameters);
+            emit(eventConsumer, HarnessEvent.Type.TASK_ACCEPTED, "DStudio accepted the task");
             JSONObject accepted = client.createExecution(request, null);
             String executionId = accepted.getString("executionId");
+            emit(eventConsumer, HarnessEvent.Type.SESSION_STARTED, "DStudio execution created",
+                    Map.of("executionId", executionId));
             logConsumer.accept("[DStudio] Execution submitted: " + executionId
                     + " (harness platform " + endpoint + ")");
             long deadline = System.currentTimeMillis() + effectiveTimeout.toMillis();
@@ -185,11 +197,16 @@ public class DStudioCodingHarnessAdapter implements CodingHarnessAdapter {
             while (true) {
                 if (cancellationSupplier != null && cancellationSupplier.getAsBoolean()) {
                     client.cancel(executionId);
+                    emit(eventConsumer, HarnessEvent.Type.TASK_CANCELLED,
+                            "DStudio execution cancelled by EVO");
                     return HarnessExecutionResult.cancelled(
                             "DStudio execution cancelled by EVO");
                 }
                 if (System.currentTimeMillis() > deadline) {
                     client.cancel(executionId);
+                    emit(eventConsumer, HarnessEvent.Type.TASK_CANCELLED,
+                            "DStudio execution timed out after "
+                                    + effectiveTimeout.toSeconds() + " s");
                     return HarnessExecutionResult.timedOut(
                             "DStudio execution timed out after "
                                     + effectiveTimeout.toSeconds() + " s");
@@ -198,6 +215,10 @@ public class DStudioCodingHarnessAdapter implements CodingHarnessAdapter {
                     cursor = Math.max(cursor, event.optLong("sequence", cursor));
                     String type = event.optString("type", "");
                     String message = event.optString("message", "");
+                    HarnessEvent.Type normalized = normalizeTeipEvent(type);
+                    if (normalized != null) {
+                        emit(eventConsumer, normalized, message, Map.of("teipType", type));
+                    }
                     if ("EXECUTION_LOG".equals(type) || "TOOL_INVOKED".equals(type)
                             || "PROGRESS_UPDATED".equals(type)
                             || "EXECUTION_STARTED".equals(type)
@@ -222,6 +243,11 @@ public class DStudioCodingHarnessAdapter implements CodingHarnessAdapter {
                         }
                     }
                     String summary = result.optString("summary", "");
+                    for (String modifiedFile : modifiedFiles) {
+                        emit(eventConsumer, HarnessEvent.Type.FILE_MODIFIED, modifiedFile);
+                    }
+                    emit(eventConsumer, HarnessEvent.Type.TASK_COMPLETED, summary,
+                            Map.of("modifiedFiles", String.join(",", modifiedFiles)));
                     logConsumer.accept("[DStudio] Execution completed: " + summary
                             + " (modified files: " + modifiedFiles.size() + ")");
                     return HarnessExecutionResult.ok(
@@ -232,10 +258,14 @@ public class DStudioCodingHarnessAdapter implements CodingHarnessAdapter {
                     JSONObject result = client.result(executionId);
                     String detail = result == null ? ""
                             : result.optString("summary", "");
+                    emit(eventConsumer, HarnessEvent.Type.ERROR_OCCURRED,
+                            "DStudio execution failed: " + detail);
                     return HarnessExecutionResult.error(
                             "DStudio execution failed: " + detail);
                 }
                 if ("CANCELLED".equals(state)) {
+                    emit(eventConsumer, HarnessEvent.Type.TASK_CANCELLED,
+                            "DStudio execution was cancelled");
                     return HarnessExecutionResult.cancelled(
                             "DStudio execution was cancelled");
                 }
@@ -245,8 +275,48 @@ public class DStudioCodingHarnessAdapter implements CodingHarnessAdapter {
             Thread.currentThread().interrupt();
             return HarnessExecutionResult.cancelled("DStudio execution interrupted");
         } catch (Exception e) {
+            emit(eventConsumer, HarnessEvent.Type.ERROR_OCCURRED,
+                    "DStudio execution failed: " + e.getMessage());
             return HarnessExecutionResult.error("DStudio execution failed: "
                     + e.getMessage());
+        }
+    }
+
+    @Override
+    public Set<HarnessEvent.Type> getSupportedEventTypes() {
+        return Set.of(HarnessEvent.Type.TASK_ACCEPTED, HarnessEvent.Type.SESSION_STARTED,
+                HarnessEvent.Type.EXECUTION_STARTED, HarnessEvent.Type.PROGRESS_UPDATED,
+                HarnessEvent.Type.COMMAND_EXECUTED, HarnessEvent.Type.FILE_MODIFIED,
+                HarnessEvent.Type.TASK_COMPLETED, HarnessEvent.Type.TASK_CANCELLED,
+                HarnessEvent.Type.ERROR_OCCURRED);
+    }
+
+    private static HarnessEvent.Type normalizeTeipEvent(String teipType) {
+        if (teipType == null) {
+            return null;
+        }
+        return switch (teipType) {
+            case "EXECUTION_STARTED" -> HarnessEvent.Type.EXECUTION_STARTED;
+            case "PROGRESS_UPDATED", "EXECUTION_LOG" -> HarnessEvent.Type.PROGRESS_UPDATED;
+            case "TOOL_INVOKED" -> HarnessEvent.Type.COMMAND_EXECUTED;
+            case "EXECUTION_COMPLETED" -> HarnessEvent.Type.TASK_COMPLETED;
+            case "EXECUTION_FAILED" -> HarnessEvent.Type.ERROR_OCCURRED;
+            case "EXECUTION_CANCELLED" -> HarnessEvent.Type.TASK_CANCELLED;
+            default -> null;
+        };
+    }
+
+    private static void emit(Consumer<HarnessEvent> eventConsumer, HarnessEvent.Type type,
+            String message) {
+        if (eventConsumer != null) {
+            eventConsumer.accept(HarnessEvent.of(type, message));
+        }
+    }
+
+    private static void emit(Consumer<HarnessEvent> eventConsumer, HarnessEvent.Type type,
+            String message, Map<String, String> metadata) {
+        if (eventConsumer != null) {
+            eventConsumer.accept(HarnessEvent.of(type, message, metadata));
         }
     }
 }

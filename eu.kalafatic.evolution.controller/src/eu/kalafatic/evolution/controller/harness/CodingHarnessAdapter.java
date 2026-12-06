@@ -4,6 +4,7 @@ import java.io.File;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
@@ -114,4 +115,51 @@ public interface CodingHarnessAdapter {
             BooleanSupplier cancellationSupplier,
             Duration timeout
     );
+
+    /**
+     * Rich execution: same contract as {@link #executeTask(File, String, String, Consumer,
+     * BooleanSupplier, Duration)} but additionally streams a normalized
+     * {@link HarnessEvent} sequence (planning, progress, file changes, build/test results,
+     * approval requests, completion, …) to the given consumer.
+     *
+     * <p>Default implementation delegates to the simple form and emits only the terminal
+     * event ({@code TASK_COMPLETED} / {@code TASK_CANCELLED} / {@code ERROR_OCCURRED}).
+     * Adapters with a richer native protocol override this to emit the full sequence.</p>
+     */
+    default HarnessExecutionResult executeTask(
+            File targetDir,
+            String instructions,
+            String prompt,
+            Consumer<String> logConsumer,
+            Consumer<HarnessEvent> eventConsumer,
+            BooleanSupplier cancellationSupplier,
+            Duration timeout
+    ) {
+        HarnessExecutionResult result = executeTask(targetDir, instructions, prompt,
+                logConsumer, cancellationSupplier, timeout);
+        if (eventConsumer != null) {
+            if (result.cancelled()) {
+                eventConsumer.accept(HarnessEvent.of(HarnessEvent.Type.TASK_CANCELLED,
+                        result.errorMessage()));
+            } else if (!result.success()) {
+                eventConsumer.accept(HarnessEvent.of(HarnessEvent.Type.ERROR_OCCURRED,
+                        result.errorMessage()));
+            } else {
+                eventConsumer.accept(HarnessEvent.of(HarnessEvent.Type.TASK_COMPLETED,
+                        result.summary(), Map.of("modifiedFiles",
+                                String.join(",", result.modifiedFiles()))));
+            }
+        }
+        return result;
+    }
+
+    /**
+     * The subset of {@link HarnessEvent.Type} this adapter emits through
+     * {@link #executeTask(File, String, String, Consumer, Consumer, BooleanSupplier, Duration)}.
+     * Defaults to the terminal events emitted by the simple-form delegation.
+     */
+    default Set<HarnessEvent.Type> getSupportedEventTypes() {
+        return Set.of(HarnessEvent.Type.TASK_COMPLETED, HarnessEvent.Type.TASK_CANCELLED,
+                HarnessEvent.Type.ERROR_OCCURRED);
+    }
 }

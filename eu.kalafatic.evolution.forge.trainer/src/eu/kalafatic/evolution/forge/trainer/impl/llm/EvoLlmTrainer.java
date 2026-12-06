@@ -419,6 +419,219 @@ public class EvoLlmTrainer {
         return names;
     }
 
+    /**
+     * Streaming training: consumes an {@link Iterable} of {@link TrainingSample} without
+     * materializing the complete sequence collection. Each epoch opens a fresh iterator,
+     * forms micro-batches incrementally, and groups them into gradient-accumulation
+     * windows. Epoch completion is defined by actual iterator exhaustion; the final partial
+     * micro-batch and partial accumulation window are processed, never dropped.
+     *
+     * <p>This is the production AUTO path for CPU. CPU and GPU consume the same logical
+     * streaming source ({@code StreamingTrainingData}); only physical batch size may differ.</p>
+     */
+    public TrainingResult train(Iterable<TrainingSample> source, List<TrainingSample> valSamples, int epochs) {
+        long startTime = System.currentTimeMillis();
+        TrainingResult result = new TrainingResult();
+        result.setPlannedEpochs(epochs);
+
+        if (source == null) {
+            result.setTerminationStatus(TrainingTerminationStatus.TRAINING_FAILED);
+            result.setTerminationReason(TerminationReason.NO_TRAINING_SAMPLES);
+            result.setModelValid(false);
+            result.setFailureDetails("No streaming training source provided.");
+            this.lastResult = result;
+            clearRequestFlags();
+            return result;
+        }
+
+        ModelParameterGroups paramGroups = ModelParameterGroups.fromModel(model);
+        EmbeddedAdamW optimizer = new EmbeddedAdamW(initialLr, beta1, beta2, eps, weightDecay);
+        this.activeOptimizer = optimizer;
+
+        int startEpoch = 0;
+        int completedStepsPrior = 0;
+        if (resumeCheckpoint != null) {
+            resumeCheckpoint.validateCompatibility(model);
+            Map<String, float[]> restoredM = new HashMap<>();
+            Map<String, float[]> restoredV = new HashMap<>();
+            resumeCheckpoint.restoreInto(model, restoredM, restoredV);
+            optimizer.loadState(model.parameters(), canonicalParameterNames(model.parameters()),
+                    restoredM, restoredV, (int) resumeCheckpoint.getTotalOptimizerSteps());
+            startEpoch = resumeCheckpoint.getCompletedEpochs();
+            completedStepsPrior = (int) resumeCheckpoint.getTotalOptimizerSteps();
+            lossHistory.add((double) resumeCheckpoint.getLastTrainLoss());
+        } else {
+            lossHistory.clear();
+        }
+
+        int effectiveStartEpoch = Math.max(startEpoch, lastCompletedEpochs);
+        if (effectiveStartEpoch >= epochs) {
+            result.setTerminationStatus(TrainingTerminationStatus.TRAINING_COMPLETED);
+            result.setTerminationReason(TerminationReason.PLANNED_COMPLETION);
+            result.setCompletedEpochs(effectiveStartEpoch);
+            result.setCompletedSteps(completedStepsPrior);
+            result.setPlannedSteps(completedStepsPrior);
+            result.setLastLoss(resumeCheckpoint != null ? resumeCheckpoint.getLastTrainLoss()
+                    : (lastResult != null ? lastResult.getLastLoss() : 0.0));
+            result.setValLoss(resumeCheckpoint != null ? resumeCheckpoint.getLastValLoss()
+                    : (lastResult != null ? lastResult.getValLoss() : 0.0));
+            result.setTrainingDurationMs(0);
+            this.lastResult = result;
+            clearRequestFlags();
+            return result;
+        }
+        startEpoch = effectiveStartEpoch;
+
+        final TrainingController controller = trainingController != null
+                ? trainingController : TrainingController.defaultAuto();
+        this.activeController = controller;
+        if (resumeCheckpoint != null) {
+            resumeCheckpoint.restoreControllerState(controller);
+        }
+
+        int optStep = completedStepsPrior;
+        int completedEpochs = startEpoch;
+        double lastLoss = resumeCheckpoint != null ? resumeCheckpoint.getLastTrainLoss() : 0.0;
+        double lastValLoss = resumeCheckpoint != null ? resumeCheckpoint.getLastValLoss() : -1.0;
+        long processedTokens = resumeCheckpoint != null ? resumeCheckpoint.getProcessedTokens() : 0L;
+        boolean trained = false;
+
+        try {
+            for (int epoch = startEpoch; epoch < epochs; epoch++) {
+                if (Thread.currentThread().isInterrupted() || abortRequested || pauseRequested || stopRequested) {
+                    result.setTerminationStatus(TrainingTerminationStatus.TRAINING_STOPPED);
+                    result.setTerminationReason(TerminationReason.USER_STOP_REQUEST);
+                    break;
+                }
+
+                Iterator<TrainingSample> it = source.iterator();
+                double[] epochAcc = new double[]{0.0, 0.0}; // [0]=valid tokens, [1]=total loss
+                List<TrainingSample> microBuffer = new ArrayList<>(microBatchSize);
+                List<TrainingBatch> window = new ArrayList<>(accumulationSteps);
+                boolean epochHadData = false;
+                boolean epochStoppedEarly = false;
+
+                while (it.hasNext()) {
+                    if (Thread.currentThread().isInterrupted() || abortRequested || pauseRequested || stopRequested) {
+                        result.setTerminationStatus(TrainingTerminationStatus.TRAINING_STOPPED);
+                        result.setTerminationReason(TerminationReason.USER_STOP_REQUEST);
+                        epochStoppedEarly = true;
+                        break;
+                    }
+                    TrainingSample s = it.next();
+                    if (s == null || s.inputIds == null || s.inputIds.length == 0) {
+                        continue;
+                    }
+                    epochHadData = true;
+                    microBuffer.add(s);
+                    if (microBuffer.size() == microBatchSize) {
+                        window.add(buildBatches(new ArrayList<>(microBuffer), microBatchSize).get(0));
+                        microBuffer.clear();
+                        if (window.size() == accumulationSteps) {
+                            optStep = processStreamWindow(window, optStep, controller, paramGroups,
+                                    optimizer, epochAcc);
+                            window.clear();
+                        }
+                    }
+                }
+
+                // Final partial micro-batch.
+                if (!microBuffer.isEmpty()) {
+                    window.add(buildBatches(new ArrayList<>(microBuffer), microBatchSize).get(0));
+                    microBuffer.clear();
+                }
+                // Final partial accumulation window (must never be dropped).
+                if (!window.isEmpty()) {
+                    optStep = processStreamWindow(window, optStep, controller, paramGroups,
+                            optimizer, epochAcc);
+                    window.clear();
+                }
+                long epochValidTokens = (long) epochAcc[0];
+                double epochTotalLoss = epochAcc[1];
+
+                if (epochStoppedEarly) {
+                    break;
+                }
+                if (!epochHadData) {
+                    result.setTerminationStatus(TrainingTerminationStatus.TRAINING_FAILED);
+                    result.setTerminationReason(TerminationReason.NO_TRAINING_SAMPLES);
+                    result.setModelValid(false);
+                    result.setFailureDetails("Streaming training source produced no samples.");
+                    break;
+                }
+
+                double avgTrainLoss = epochValidTokens > 0 ? epochTotalLoss / epochValidTokens : 0.0;
+                lossHistory.add(avgTrainLoss);
+                model.getTrainingState().setEpoch(epoch + 1);
+                model.getTrainingState().setStep(optStep);
+                model.getTrainingState().setLastLoss((float) avgTrainLoss);
+                lastLoss = avgTrainLoss;
+                completedEpochs = epoch + 1;
+                trained = true;
+
+                double avgValLoss = evaluateValidation(valSamples != null ? valSamples : Collections.emptyList());
+                lastValLoss = avgValLoss;
+                TrainingController.Action action = controller.observe(epoch + 1, avgTrainLoss, avgValLoss);
+                if (action == TrainingController.Action.STOP_OVERFIT
+                        || action == TrainingController.Action.STOP_STAGNATED) {
+                    break;
+                }
+            }
+        } finally {
+            // Iterator and archive resources are closed on exhaustion by the source; the
+            // trainer holds no persistent reference to the stream.
+            processedTokens = lastProcessedTokens;
+        }
+
+        result.setCompletedEpochs(completedEpochs);
+        result.setCompletedSteps(optStep);
+        result.setPlannedSteps(optStep);
+        result.setLastLoss(lastLoss);
+        result.setValLoss(lastValLoss);
+        result.setTrainingDurationMs(System.currentTimeMillis() - startTime);
+        if (trained && result.getTerminationStatus() == null) {
+            result.setTerminationStatus(TrainingTerminationStatus.TRAINING_COMPLETED);
+            result.setTerminationReason(TerminationReason.PLANNED_COMPLETION);
+        }
+        result.getMetadata().put("trainingMode", (resumeCheckpoint != null) ? "RESUMED" : "FROM_SCRATCH");
+        result.getMetadata().put("streaming", true);
+        result.getMetadata().put("processedTokens", processedTokens);
+        this.lastResult = result;
+        clearRequestFlags();
+        return result;
+    }
+
+    /** Processes one gradient-accumulation window, updating the epoch accumulators in place. */
+    private int processStreamWindow(List<TrainingBatch> window, int optStep, TrainingController controller,
+                                    ModelParameterGroups paramGroups, EmbeddedAdamW optimizer,
+                                    double[] epochAcc) {
+        long wTok = 0L;
+        for (TrainingBatch wb : window) {
+            for (float[] mr : wb.lossMask) {
+                for (float m : mr) {
+                    if (m > 0.0f) wTok++;
+                }
+            }
+        }
+        if (wTok == 0) {
+            return optStep; // all-masked window: no gradient, skip
+        }
+        optStep++;
+        float lr = computeScheduledLr(optStep, Math.max(1, optStep), 0) * controller.getLrMultiplier();
+        optimizer.setLr(lr);
+        paramGroups.zeroGradAll();
+        double wLoss = 0.0;
+        for (TrainingBatch wb : window) {
+            wLoss += processMicroBatch(wb, wTok);
+        }
+        optimizer.step(paramGroups, maxGradNorm);
+        optimizerStepsExecuted++;
+        lastProcessedTokens += wTok;
+        epochAcc[0] += wTok;   // valid tokens
+        epochAcc[1] += wLoss;  // total loss
+        return optStep;
+    }
+
     public TrainingResult train(List<?> rawSamples, int epochs) {
         long startTime = System.currentTimeMillis();
         // NOTE: stop/pause/abort flags are intentionally NOT reset here. A

@@ -6,6 +6,9 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
+import eu.kalafatic.evolution.controller.harness.CodingHarnessAdapter;
+import eu.kalafatic.evolution.controller.harness.HarnessEvent;
+import eu.kalafatic.evolution.controller.harness.HarnessSupervisor;
 import eu.kalafatic.evolution.controller.mediation.model.TargetRealityModel;
 import eu.kalafatic.evolution.controller.mediation.model.TargetSnapshot;
 import eu.kalafatic.evolution.controller.mediation.scanner.TargetClassificationDetector;
@@ -61,6 +64,9 @@ public class DeveloperEngine extends CodingEngine {
 		context.log("[DEVELOPER] Starting autonomous developer evolution for request: " + request);
 		File targetRoot = resolveDevelopmentTarget();
 
+		// Persist the request for the iteration-level delegation path.
+		context.getOrchestrationState().getMetadata().put("developerRequest", request);
+
 		// Inject progressive task-oriented context
 		String devContext = contextProvider.buildInitialContext(targetRoot, context, request);
 		context.getOrchestrationState().getMetadata().put("projectStructure", devContext);
@@ -113,6 +119,78 @@ public class DeveloperEngine extends CodingEngine {
 		return targetRoot;
 	}
 
+	/**
+	 * Resolves the currently selected, available external coding harness, or {@code null}
+	 * when none is usable. Availability is verified against the real binary/endpoint.
+	 */
+	private CodingHarnessAdapter resolveSelectedHarness() {
+		try {
+			return HarnessSupervisor.resolveHarness().orElse(null);
+		} catch (Throwable t) {
+			context.log("[DEVELOPER][HARNESS] Harness resolution failed: " + t.getMessage());
+			return null;
+		}
+	}
+
+	/**
+	 * Delegates the coding task to the selected external harness and converts the supervised
+	 * result into an {@link EvaluationResult} for the Darwin iteration loop. Developer Mode
+	 * never implements the change itself: with no harness available, a failed result with a
+	 * clear diagnostic is returned (never a silent internal fallback).
+	 */
+	private EvaluationResult delegateToHarness(TaskContext context, IterationManager manager,
+			File targetRoot, String request) {
+		CodingHarnessAdapter adapter = resolveSelectedHarness();
+		EvaluationResult result = OrchestrationFactory.eINSTANCE.createEvaluationResult();
+		if (adapter == null) {
+			String message = "Developer Mode requires a connected coding harness. No harness is "
+					+ "selected or available — register and select one (EVO-Code is the default).";
+			context.log("[DEVELOPER][HARNESS] " + message);
+			result.setSuccess(false);
+			result.getErrors().add(message);
+			result.setDecision(eu.kalafatic.evolution.model.orchestration.SelfDevDecision.STOP);
+			return result;
+		}
+
+		context.log("[DEVELOPER][HARNESS] Selected harness: " + adapter.getApplicationName()
+				+ " (" + adapter.getApplicationId() + ")");
+
+		HarnessSupervisor.Supervision supervision = HarnessSupervisor.supervise(
+				targetRoot, request, request,
+				context::log,
+				event -> publishHarnessEvent(context, adapter, event),
+				context::isCancelled,
+				java.time.Duration.ofMinutes(30));
+
+		result.setSuccess(supervision.result().success());
+		if (supervision.result().timedOut()) {
+			result.getErrors().add("Coding harness timed out: " + supervision.result().errorMessage());
+		} else if (supervision.result().cancelled()) {
+			result.getErrors().add("Coding harness cancelled: " + supervision.result().errorMessage());
+		} else if (!supervision.result().success()) {
+			result.getErrors().add("Coding harness failed: " + supervision.result().errorMessage());
+		}
+		result.setDecision(eu.kalafatic.evolution.model.orchestration.SelfDevDecision.STOP);
+
+		// Persist supervision outcome for the UI and audit trail.
+		context.getOrchestrationState().getMetadata().put("developerHarnessId", supervision.harnessId());
+		context.getOrchestrationState().getMetadata().put("developerHarnessName", supervision.harnessName());
+		context.getOrchestrationState().getMetadata().put("developerHarnessEvents", supervision.events());
+		context.getOrchestrationState().getMetadata().put("developerHarnessModifiedFiles",
+				supervision.result().modifiedFiles());
+		return result;
+	}
+
+	/**
+	 * Relays a normalized harness event to the Darwin log so the user can see live harness
+	 * activity (planning, progress, file changes, build/test results, approval requests).
+	 * EVO only observes — it never takes over the harness's execution loop.
+	 */
+	private void publishHarnessEvent(TaskContext context, CodingHarnessAdapter adapter, HarnessEvent event) {
+		context.log("[DEVELOPER][HARNESS:" + adapter.getApplicationId() + "][" + event.type() + "] "
+				+ event.message());
+	}
+
 	@Override
 	public EvaluationResult runDarwinIteration(TaskContext context, IterationManager manager) throws Exception {
 		File targetRoot = resolveDevelopmentTarget();
@@ -147,10 +225,16 @@ public class DeveloperEngine extends CodingEngine {
 		context.getOrchestrationState().getMetadata().put("preExistingGitChanges", preExistingChanges);
 
 		// -----------------------------------------------------------------
-		// PHASE 2 & 3: UNDERSTAND & IMPLEMENT (Delegate to Darwin Loop)
+		// PHASE 2 & 3: UNDERSTAND & IMPLEMENT — delegate to the selected external
+		// coding harness (Developer Mode does not implement its own coding agent).
+		// EVO supervises: harness resolution, availability, task submission, event
+		// reception, cancellation and result collection.
 		// -----------------------------------------------------------------
-		context.log("[DEVELOPER][PHASE-2 & 3] Planning and implementing changes autonomously...");
-		EvaluationResult evalResult = super.runDarwinIteration(context, manager);
+		context.log("[DEVELOPER][PHASE-2 & 3] Delegating implementation to the external coding harness...");
+		String request = context.getOrchestrationState().getMetadata().get("developerRequest") != null
+				? String.valueOf(context.getOrchestrationState().getMetadata().get("developerRequest"))
+				: "Implement the requested change in the target";
+		EvaluationResult evalResult = delegateToHarness(context, manager, targetRoot, request);
 
 		// -----------------------------------------------------------------
 		// PHASE 4: VERIFY - Retrieve fresh diagnostics and run relevant checks

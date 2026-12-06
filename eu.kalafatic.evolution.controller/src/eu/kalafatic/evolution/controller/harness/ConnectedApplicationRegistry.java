@@ -35,17 +35,31 @@ public class ConnectedApplicationRegistry {
     private final Map<String, CodingHarnessAdapter> adapters = new ConcurrentHashMap<>();
     private final Map<String, ConnectedApplicationDescriptor> descriptors = new ConcurrentHashMap<>();
     private volatile String selectedApplicationId;
+    private final boolean persistent;
 
     /**
      * Protected for hermetic test doubles (in-memory registries that never touch the
      * persisted connected-applications file). Production uses the singleton only.
      */
     protected ConnectedApplicationRegistry() {
-        loadFromPersistence();
+        this(true);
+    }
+
+    /** @param persistent whether to load/persist the registry to the EVO data directory */
+    protected ConnectedApplicationRegistry(boolean persistent) {
+        this.persistent = persistent;
+        if (persistent) {
+            loadFromPersistence();
+        }
     }
 
     public static ConnectedApplicationRegistry getInstance() {
         return INSTANCE;
+    }
+
+    /** Truly in-memory registry for tests: never reads or writes the persisted file. */
+    public static ConnectedApplicationRegistry hermetic() {
+        return new ConnectedApplicationRegistry(false);
     }
 
     public void registerAdapter(CodingHarnessAdapter adapter) {
@@ -190,6 +204,9 @@ public class ConnectedApplicationRegistry {
     // ---------------------------------------------------------------------
 
     private Path persistenceFile() {
+        if (!persistent) {
+            return null;
+        }
         try {
             Path root = ResourceManager.getInstance().getPath(EvoPath.EVO_ROOT);
             return root.resolve("data").resolve("connected-applications.json");

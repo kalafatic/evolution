@@ -12,6 +12,8 @@ import java.util.Arrays;
 import java.util.Date;
 import java.util.List;
 
+import org.eclipse.core.runtime.preferences.IEclipsePreferences;
+import org.eclipse.core.runtime.preferences.InstanceScope;
 import org.eclipse.jface.dialogs.Dialog;
 import org.eclipse.jface.dialogs.MessageDialog;
 import org.eclipse.swt.SWT;
@@ -55,6 +57,7 @@ import eu.kalafatic.evolution.forge.controller.service.impl.agents.ForgeTraining
 import eu.kalafatic.evolution.forge.data.api.service.DatasetPreparationResult;
 import eu.kalafatic.evolution.forge.data.api.source.DatasetPreparationContext;
 import eu.kalafatic.evolution.forge.data.impl.service.DatasetPreparationService;
+import eu.kalafatic.evolution.view.application.Activator;
 import eu.kalafatic.utils.factories.GUIFactory;
 
 /**
@@ -304,6 +307,12 @@ public class ForgeSettingsDialog extends Dialog {
     private Button reportBtn;
 
     private String selectedModelSize = "AUTO";
+    // Quick preset selection. Resolved in the constructor (Model-Auto default)
+    // and restored from the persisted "last used" value when the controls are built.
+    private String selectedQuickPreset;
+    // Guards programmatic control updates so applying a preset is not mistaken
+    // for a manual edit (which would immediately mark the selection as Custom).
+    private boolean applyingPreset = false;
     private int selectedEpochs = 4;
     private int selectedBatchSize = 16;
     private double selectedLearningRate = 0.01;
@@ -359,6 +368,27 @@ public class ForgeSettingsDialog extends Dialog {
         "0.5 hrs (30m)", "1.0 hr", "2.0 hrs", "6.0 hrs", "12.0 hrs", "24.0 hrs", "48.0 hrs"
     };
 
+    /**
+     * Quick presets. "Model-Auto" is the default: Forge derives the architecture
+     * from the dataset and available hardware. The last used preset is persisted
+     * in the existing AI Commander "last used" settings section so reopening the
+     * dialog restores the previous selection.
+     */
+    public static final String PRESET_MODEL_AUTO = "Model-Auto (Forge decides model size)";
+    public static final String PRESET_CUSTOM = "Custom (User Controlled)";
+    public static final String PRESET_QUICK_TEST = "Quick Test (1 Epoch, Nano Model, Fast Check)";
+    public static final String PRESET_SMALL_CHAT = "Small Chat Experiment (Small Model, 16 Epochs)";
+
+    private static final String[] QUICK_PRESET_OPTIONS = new String[] {
+        PRESET_MODEL_AUTO,
+        PRESET_CUSTOM,
+        PRESET_QUICK_TEST,
+        PRESET_SMALL_CHAT
+    };
+
+    /** Last-used store (Eclipse instance preferences for this bundle). */
+    private static final String LAST_USED_PRESET_KEY = "forge.quickPreset";
+
     public ForgeSettingsDialog(Shell parentShell, String modelSize, int epochs, String lossThreshold) {
         this(parentShell, modelSize, epochs, lossThreshold, 1.0, null, null);
     }
@@ -394,6 +424,7 @@ public class ForgeSettingsDialog extends Dialog {
         if (datasets != null) {
             this.datasetItems = new ArrayList<>(datasets);
         }
+        this.selectedQuickPreset = inferQuickPreset();
     }
 
     public void setDatasetsFromJson(String jsonStr) {
@@ -837,36 +868,175 @@ public class ForgeSettingsDialog extends Dialog {
         presetGroup.setLayout(new GridLayout(2, false));
 
         GUIFactory.INSTANCE.createLabel(presetGroup, "Quick Preset:");
-        quickPresetCombo = GUIFactory.INSTANCE.createCombo(presetGroup, new String[] {
-            "Custom (User Controlled)",
-            "Quick Test (1 Epoch, Nano Model, Fast Check)",
-            "Small Chat Experiment (Small Model, 16 Epochs)"
-        });
+        quickPresetCombo = GUIFactory.INSTANCE.createCombo(presetGroup, QUICK_PRESET_OPTIONS);
         quickPresetCombo.setLayoutData(new GridData(SWT.FILL, SWT.CENTER, true, false));
-        quickPresetCombo.select(0);
+        quickPresetCombo.setToolTipText("Model-Auto (default) lets Forge derive the architecture from the dataset and hardware. The last used preset is restored automatically.");
+
+        // Restore the last used selection; Model-Auto remains the default when no
+        // previous selection has been persisted yet.
+        String lastUsedPreset = readLastUsedQuickPreset();
+        boolean restored = isKnownQuickPreset(lastUsedPreset);
+        if (restored) {
+            selectedQuickPreset = lastUsedPreset;
+        } else if (!isKnownQuickPreset(selectedQuickPreset)) {
+            selectedQuickPreset = inferQuickPreset();
+        }
+
+        // Keep the active preset truthful. Model-Auto is the default; a legacy
+        // fixed "SMALL" value is already treated as AUTO by the Forge engine, so
+        // normalize it. A persisted explicit fixed override is never relabelled.
+        if (PRESET_MODEL_AUTO.equals(selectedQuickPreset)) {
+            if (isLegacyAutoModelSize(selectedModelSize)) {
+                selectedModelSize = "AUTO";
+            } else {
+                selectedQuickPreset = PRESET_CUSTOM;
+            }
+        }
+
+        quickPresetCombo.select(indexOfQuickPreset(selectedQuickPreset));
         quickPresetCombo.addSelectionListener(new SelectionAdapter() {
             @Override
             public void widgetSelected(SelectionEvent e) {
+                // Ignore selection events produced by programmatic updates.
+                if (applyingPreset) return;
                 int idx = quickPresetCombo.getSelectionIndex();
-                if (idx == 1) { // Quick Test
-                    selectedModelSize = "NANO";
-                    selectedEpochs = 1;
-                    selectedBatchSize = 16;
-                    selectedLearningRate = 0.01;
-                    selectedGenerations = 1;
-                    selectedCandidates = 1;
-                } else if (idx == 2) { // Small Chat Experiment
-                    selectedModelSize = "SMALL";
-                    selectedEpochs = 16;
-                    selectedBatchSize = 16;
-                    selectedLearningRate = 0.001;
-                    selectedGenerations = 1;
-                    selectedCandidates = 1;
+                selectedQuickPreset = idx >= 0 ? QUICK_PRESET_OPTIONS[idx] : PRESET_CUSTOM;
+                applyingPreset = true;
+                try {
+                    applyQuickPresetValues(selectedQuickPreset);
+                    updateControlsFromFields();
+                } finally {
+                    applyingPreset = false;
                 }
-                updateControlsFromFields();
                 scheduleGraphUpdate();
             }
         });
+    }
+
+    /** Applies the hyperparameters owned by a quick preset. */
+    private void applyQuickPresetValues(String preset) {
+        if (PRESET_QUICK_TEST.equals(preset)) {
+            selectedModelSize = "NANO";
+            selectedEpochs = 1;
+            selectedBatchSize = 16;
+            selectedLearningRate = 0.01;
+            selectedGenerations = 1;
+            selectedCandidates = 1;
+        } else if (PRESET_SMALL_CHAT.equals(preset)) {
+            selectedModelSize = "SMALL";
+            selectedEpochs = 16;
+            selectedBatchSize = 16;
+            selectedLearningRate = 0.001;
+            selectedGenerations = 1;
+            selectedCandidates = 1;
+        } else if (PRESET_MODEL_AUTO.equals(preset)) {
+            // Model-Auto controls the architecture only; the remaining training
+            // hyperparameters stay user-controlled.
+            selectedModelSize = "AUTO";
+        }
+    }
+
+    /**
+     * Preset shown when no persisted last-used selection exists. Model-Auto is the
+     * default, including the legacy fixed "SMALL" default (which the Forge engine
+     * already treats as AUTO). Explicit non-legacy overrides map to Custom so a
+     * persisted fixed architecture is never silently relabelled.
+     */
+    private String inferQuickPreset() {
+        String size = selectedModelSize == null ? "" : selectedModelSize.trim().toUpperCase();
+        if (size.startsWith("NANO") && selectedEpochs == 1) {
+            return PRESET_QUICK_TEST;
+        }
+        if (size.startsWith("SMALL") && selectedEpochs == 16) {
+            return PRESET_SMALL_CHAT;
+        }
+        if (size.isEmpty() || "AUTO".equals(size) || size.startsWith("SMALL")) {
+            return PRESET_MODEL_AUTO;
+        }
+        return PRESET_CUSTOM;
+    }
+
+    private static boolean isLegacyAutoModelSize(String modelSize) {
+        String size = modelSize == null ? "" : modelSize.trim().toUpperCase();
+        return size.isEmpty() || "AUTO".equals(size) || size.startsWith("SMALL");
+    }
+
+    private static boolean isKnownQuickPreset(String preset) {
+        if (preset == null) return false;
+        for (String option : QUICK_PRESET_OPTIONS) {
+            if (option.equals(preset)) return true;
+        }
+        return false;
+    }
+
+    private static int indexOfQuickPreset(String preset) {
+        if (preset != null) {
+            for (int i = 0; i < QUICK_PRESET_OPTIONS.length; i++) {
+                if (QUICK_PRESET_OPTIONS[i].equals(preset)) return i;
+            }
+        }
+        return 0; // Model-Auto
+    }
+
+    /** Restores the last used quick preset from the persisted instance preferences. */
+    private String readLastUsedQuickPreset() {
+        try {
+            IEclipsePreferences prefs = InstanceScope.INSTANCE.getNode(Activator.PLUGIN_ID);
+            return prefs.get(LAST_USED_PRESET_KEY, null);
+        } catch (Throwable t) {
+            // Preferences are optional; never fail dialog construction because of them.
+            return null;
+        }
+    }
+
+    /** Persists the applied quick preset as the last used selection. */
+    private void persistLastUsedQuickPreset() {
+        try {
+            IEclipsePreferences prefs = InstanceScope.INSTANCE.getNode(Activator.PLUGIN_ID);
+            prefs.put(LAST_USED_PRESET_KEY, selectedQuickPreset != null ? selectedQuickPreset : PRESET_MODEL_AUTO);
+            prefs.flush();
+        } catch (Throwable t) {
+            // Persisting the last used preset must never break the dialog.
+        }
+    }
+
+    /**
+     * Marks the quick preset as Custom when a preset-governed hyperparameter is
+     * edited manually. Programmatic updates performed while applying a preset are
+     * ignored so the just-selected preset is not immediately reset.
+     */
+    private void markQuickPresetOnManualEdit() {
+        if (applyingPreset) return;
+        markQuickPresetCustom();
+    }
+
+    private void markQuickPresetCustom() {
+        if (PRESET_CUSTOM.equals(selectedQuickPreset)) return;
+        selectedQuickPreset = PRESET_CUSTOM;
+        if (quickPresetCombo != null && !quickPresetCombo.isDisposed()) {
+            boolean wasApplying = applyingPreset;
+            applyingPreset = true;
+            try {
+                quickPresetCombo.select(indexOfQuickPreset(PRESET_CUSTOM));
+            } finally {
+                applyingPreset = wasApplying;
+            }
+        }
+    }
+
+    /** Selects a preset in the combo without triggering its selection listener. */
+    private void setQuickPresetSelection(String preset) {
+        if (!isKnownQuickPreset(preset)) return;
+        selectedQuickPreset = preset;
+        if (quickPresetCombo != null && !quickPresetCombo.isDisposed()) {
+            boolean wasApplying = applyingPreset;
+            applyingPreset = true;
+            try {
+                quickPresetCombo.select(indexOfQuickPreset(preset));
+            } finally {
+                applyingPreset = wasApplying;
+            }
+        }
     }
 
     private void buildModelTrainingGroup(Composite settingsPanel) {
@@ -899,10 +1069,13 @@ public class ForgeSettingsDialog extends Dialog {
                 int idx = modelSizeCombo.getSelectionIndex();
                 if (idx <= 0) {
                     selectedModelSize = "AUTO";
+                    setQuickPresetSelection(PRESET_MODEL_AUTO);
                 } else if (idx - 1 < ModelSizePreset.Size.values().length) {
                     selectedModelSize = ModelSizePreset.Size.values()[idx - 1].name();
+                    markQuickPresetCustom();
                 } else {
                     selectedModelSize = modelSizeCombo.getText();
+                    markQuickPresetCustom();
                 }
                 scheduleGraphUpdate();
             }
@@ -919,6 +1092,7 @@ public class ForgeSettingsDialog extends Dialog {
         epochCombo.setText(String.valueOf(selectedEpochs));
         epochCombo.addSelectionListener(autoRefreshSelectionAdapter);
         epochCombo.addModifyListener(autoRefreshModifyAdapter);
+        epochCombo.addModifyListener(e -> markQuickPresetOnManualEdit());
 
         GUIFactory.INSTANCE.createLabel(settingsGroup, "Batch Size:");
         batchSizeCombo = new Combo(settingsGroup, SWT.DROP_DOWN);
@@ -927,6 +1101,7 @@ public class ForgeSettingsDialog extends Dialog {
         batchSizeCombo.setText(String.valueOf(selectedBatchSize));
         batchSizeCombo.addSelectionListener(autoRefreshSelectionAdapter);
         batchSizeCombo.addModifyListener(autoRefreshModifyAdapter);
+        batchSizeCombo.addModifyListener(e -> markQuickPresetOnManualEdit());
 
         GUIFactory.INSTANCE.createLabel(settingsGroup, "Learning Rate:");
         learningRateCombo = new Combo(settingsGroup, SWT.DROP_DOWN);
@@ -935,6 +1110,7 @@ public class ForgeSettingsDialog extends Dialog {
         learningRateCombo.setText(String.valueOf(selectedLearningRate));
         learningRateCombo.addSelectionListener(autoRefreshSelectionAdapter);
         learningRateCombo.addModifyListener(autoRefreshModifyAdapter);
+        learningRateCombo.addModifyListener(e -> markQuickPresetOnManualEdit());
 
         // Optimizer: the trainer uses the embedded AdamW (fixed architecture).
         GUIFactory.INSTANCE.createLabel(settingsGroup, "Optimizer:");
@@ -959,6 +1135,7 @@ public class ForgeSettingsDialog extends Dialog {
         generationsCombo.setText(String.valueOf(selectedGenerations));
         generationsCombo.addSelectionListener(autoRefreshSelectionAdapter);
         generationsCombo.addModifyListener(autoRefreshModifyAdapter);
+        generationsCombo.addModifyListener(e -> markQuickPresetOnManualEdit());
 
         Label candLabel = GUIFactory.INSTANCE.createLabel(settingsGroup, "Candidates / Gen:");
         candLabel.setToolTipText("Candidates: How many model candidates are trained or evaluated in each evolutionary generation.");
@@ -969,6 +1146,7 @@ public class ForgeSettingsDialog extends Dialog {
         candidatesCombo.setText(String.valueOf(selectedCandidates));
         candidatesCombo.addSelectionListener(autoRefreshSelectionAdapter);
         candidatesCombo.addModifyListener(autoRefreshModifyAdapter);
+        candidatesCombo.addModifyListener(e -> markQuickPresetOnManualEdit());
 
         GUIFactory.INSTANCE.createLabel(settingsGroup, "Output Model Name:");
         outputModelNameText = GUIFactory.INSTANCE.createText(settingsGroup);
@@ -1670,6 +1848,13 @@ public class ForgeSettingsDialog extends Dialog {
     // =====================================================================
 
     private void readEffectiveSettingsFromUi() {
+        if (quickPresetCombo != null && !quickPresetCombo.isDisposed()) {
+            int presetIdx = quickPresetCombo.getSelectionIndex();
+            if (presetIdx >= 0 && presetIdx < QUICK_PRESET_OPTIONS.length) {
+                selectedQuickPreset = QUICK_PRESET_OPTIONS[presetIdx];
+            }
+        }
+
         if (modelSizeCombo != null && !modelSizeCombo.isDisposed()) {
             int idx = modelSizeCombo.getSelectionIndex();
             if (idx <= 0) {
@@ -1810,6 +1995,15 @@ public class ForgeSettingsDialog extends Dialog {
     }
 
     private void updateControlsFromFields() {
+        if (quickPresetCombo != null && !quickPresetCombo.isDisposed()) {
+            boolean wasApplying = applyingPreset;
+            applyingPreset = true;
+            try {
+                quickPresetCombo.select(indexOfQuickPreset(selectedQuickPreset));
+            } finally {
+                applyingPreset = wasApplying;
+            }
+        }
         if (modelSizeCombo != null && !modelSizeCombo.isDisposed()) {
             if ("AUTO".equalsIgnoreCase(selectedModelSize)) {
                 modelSizeCombo.select(0);
@@ -3297,6 +3491,7 @@ public class ForgeSettingsDialog extends Dialog {
     @Override
     protected void okPressed() {
         readEffectiveSettingsFromUiSafe();
+        persistLastUsedQuickPreset();
         stopAutoRefresh();
         super.okPressed();
     }
@@ -3385,6 +3580,11 @@ public class ForgeSettingsDialog extends Dialog {
         return selectedModelSize;
     }
 
+    /** The active quick preset (restored "last used" selection or inferred default). */
+    public String getQuickPreset() {
+        return selectedQuickPreset != null ? selectedQuickPreset : PRESET_MODEL_AUTO;
+    }
+
     public int getEpochs() {
         return selectedEpochs;
     }
@@ -3460,6 +3660,7 @@ public class ForgeSettingsDialog extends Dialog {
     public JSONObject getUiStateJson() {
         JSONObject json = new JSONObject();
         json.put("modelSize", selectedModelSize);
+        json.put("quickPreset", selectedQuickPreset != null ? selectedQuickPreset : PRESET_MODEL_AUTO);
         json.put("epochs", selectedEpochs);
         json.put("batchSize", selectedBatchSize);
         json.put("learningRate", selectedLearningRate);

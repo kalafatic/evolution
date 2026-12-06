@@ -6,12 +6,20 @@ import static org.junit.Assert.assertTrue;
 
 import java.io.File;
 import java.nio.file.Files;
+import java.time.Duration;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
+import eu.kalafatic.evolution.controller.harness.CodingHarnessAdapter;
+import eu.kalafatic.evolution.controller.harness.ConnectedApplicationRegistry;
+import eu.kalafatic.evolution.controller.harness.HarnessEvent;
 import eu.kalafatic.evolution.controller.orchestration.develop.DevelopPermissions;
 import eu.kalafatic.evolution.controller.orchestration.develop.DevelopResult;
 import eu.kalafatic.evolution.controller.orchestration.develop.DevelopSession;
@@ -53,6 +61,7 @@ public class DevelopIntegrationTest {
     @After
     public void tearDown() throws Exception {
         sessionManager.clearAllSessions();
+        ConnectedApplicationRegistry.getInstance().clearAll();
         if (tempRepo != null && tempRepo.exists()) {
             deleteDirectory(tempRepo);
         }
@@ -136,6 +145,8 @@ public class DevelopIntegrationTest {
 
     @Test
     public void testDevelopAgentExecution() throws Exception {
+        registerStubHarness();
+
         DevelopPermissions perms = new DevelopPermissions(true, true, true, false);
         DevelopTask task = taskManager.createTask("Implement Test", "Add unit test for Calculator", tempRepo.getAbsolutePath(), "main", perms);
 
@@ -148,6 +159,77 @@ public class DevelopIntegrationTest {
         assertEquals(DevelopTaskStatus.COMPLETED, task.getStatus());
         assertNotNull(session.getLogs());
         assertTrue(session.getLogs().size() > 0);
+    }
+
+    @Test
+    public void testDevelopAgentRequiresHarness() throws Exception {
+        // With no harness selected/available, the develop agent must report a clear
+        // failure instead of silently falling back to an internal coding loop.
+        ConnectedApplicationRegistry.getInstance().clearAll();
+
+        DevelopPermissions perms = new DevelopPermissions(true, true, true, false);
+        DevelopTask task = taskManager.createTask("No Harness", "Should fail clearly", tempRepo.getAbsolutePath(), "main", perms);
+        DevelopSession session = sessionManager.createSession(task);
+        DevelopAgent agent = new DevelopAgent(2);
+
+        DevelopResult result = agent.executeTask(session);
+        assertEquals(DevelopTaskStatus.FAILED, task.getStatus());
+        assertNotNull(result.getError());
+        assertTrue(result.getError().contains("No harness is selected"));
+    }
+
+    private void registerStubHarness() {
+        ConnectedApplicationRegistry registry = ConnectedApplicationRegistry.getInstance();
+        registry.registerAdapter(new StubCodingHarness());
+        registry.selectApplication(StubCodingHarness.ID);
+    }
+
+    /** Real in-process harness: writes a file into the target and reports completion. */
+    private static final class StubCodingHarness implements CodingHarnessAdapter {
+        static final String ID = "stub-dev-harness";
+
+        @Override public String getApplicationId() { return ID; }
+        @Override public String getApplicationName() { return "Stub Dev Harness"; }
+        @Override public String getApplicationType() { return "STUB"; }
+        @Override public List<String> getCapabilities() { return List.of("CODE_IMPLEMENTATION"); }
+        @Override public boolean isAvailable() { return true; }
+        @Override public ConnectionTestResult testConnection() { return ConnectionTestResult.ok("stub up"); }
+
+        @Override
+        public HarnessExecutionResult executeTask(File targetDir, String instructions, String prompt,
+                Consumer<String> logConsumer, BooleanSupplier cancellationSupplier, Duration timeout) {
+            return executeTask(targetDir, instructions, prompt, logConsumer, null, cancellationSupplier, timeout);
+        }
+
+        @Override
+        public HarnessExecutionResult executeTask(File targetDir, String instructions, String prompt,
+                Consumer<String> logConsumer, Consumer<HarnessEvent> eventConsumer,
+                BooleanSupplier cancellationSupplier, Duration timeout) {
+            try {
+                if (eventConsumer != null) {
+                    eventConsumer.accept(HarnessEvent.of(HarnessEvent.Type.EXECUTION_STARTED, "stub executing"));
+                }
+                File out = new File(targetDir, "HarnessOutput.java");
+                Files.writeString(out.toPath(), "public class HarnessOutput { public int sum(int a, int b) { return a + b; } }\n");
+                if (eventConsumer != null) {
+                    eventConsumer.accept(HarnessEvent.of(HarnessEvent.Type.FILE_MODIFIED, "HarnessOutput.java"));
+                    eventConsumer.accept(HarnessEvent.of(HarnessEvent.Type.BUILD_COMPLETED, "BUILD SUCCESS"));
+                    eventConsumer.accept(HarnessEvent.of(HarnessEvent.Type.TESTS_COMPLETED, "0 tests"));
+                    eventConsumer.accept(HarnessEvent.of(HarnessEvent.Type.TASK_COMPLETED, "done",
+                            Map.of("modifiedFiles", "HarnessOutput.java")));
+                }
+                return HarnessExecutionResult.ok("stub implemented", List.of("HarnessOutput.java"));
+            } catch (Exception e) {
+                return HarnessExecutionResult.error("stub failed: " + e.getMessage());
+            }
+        }
+
+        @Override
+        public Set<HarnessEvent.Type> getSupportedEventTypes() {
+            return Set.of(HarnessEvent.Type.EXECUTION_STARTED, HarnessEvent.Type.FILE_MODIFIED,
+                    HarnessEvent.Type.BUILD_COMPLETED, HarnessEvent.Type.TESTS_COMPLETED,
+                    HarnessEvent.Type.TASK_COMPLETED);
+        }
     }
 
     @Test
@@ -164,6 +246,8 @@ public class DevelopIntegrationTest {
 
     @Test
     public void testGitDeliveryStages() throws Exception {
+        registerStubHarness();
+
         DevelopPermissions perms = new DevelopPermissions(true, true, true, false);
         DevelopTask task = taskManager.createTask("Delivery Task", "Testing delivery stages", tempRepo.getAbsolutePath(), "main", perms);
         DevelopSession session = sessionManager.createSession(task);

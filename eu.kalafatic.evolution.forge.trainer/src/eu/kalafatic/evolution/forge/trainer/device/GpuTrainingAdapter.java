@@ -15,6 +15,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -460,7 +461,201 @@ public class GpuTrainingAdapter {
     // ------------------------------------------------------------------
     // Training (mirrors EvoLlmTrainer.train)
     // ------------------------------------------------------------------
-    public void train(List<TrainingSample> samples, int epochs) {
+
+    /**
+     * Streaming training: consumes an {@link Iterable} of {@link TrainingSample} without
+     * materializing the complete dataset. Each epoch opens a fresh iterator, forms effective
+     * batches incrementally, and releases temporary buffers per chunk. Epoch completion is
+     * defined by iterator exhaustion; the final partial batch is processed, never dropped.
+     * CPU and CUDA consume the same logical stream; only physical batch size may differ.
+     */
+    public void train(Iterable<TrainingSample> source, List<TrainingSample> valSamples, int epochs) {
+        resetRunState();
+        if (source == null) {
+            return;
+        }
+
+        int effectiveBatch = microBatchSize * accumulationSteps;
+        int warmupSteps = Math.max(1, 1); // streaming: step count is measured, not precomputed
+
+        try (GpuTrainingEngine.Session session = new GpuTrainingEngine(gpuCfg).openSession(gpuCfg)) {
+            long tTransfer = System.nanoTime();
+            float[] flat = flattenWeights();
+
+            int startEpoch = 0;
+            if (resumeCheckpoint != null) {
+                resumeCheckpoint.validateCompatibility(model);
+                Map<String, float[]> restoredM = new HashMap<>();
+                Map<String, float[]> restoredV = new HashMap<>();
+                resumeCheckpoint.restoreInto(model, restoredM, restoredV);
+                flat = flattenWeights();
+                float[] flatM = new float[flat.length];
+                float[] flatV = new float[flat.length];
+                int off = 0;
+                List<Tensor> params = model.parameters();
+                for (int i = 0; i < params.size(); i++) {
+                    int len = params.get(i).getData().length;
+                    float[] m = restoredM.get("p_" + i);
+                    float[] v = restoredV.get("p_" + i);
+                    if (m != null) System.arraycopy(m, 0, flatM, off, len);
+                    if (v != null) System.arraycopy(v, 0, flatV, off, len);
+                    off += len;
+                }
+                session.loadWeights(flat);
+                session.loadMoments(flatM, flatV);
+                session.setStepCount((int) resumeCheckpoint.getTotalOptimizerSteps());
+                startEpoch = resumeCheckpoint.getCompletedEpochs();
+                lossHistory.add((double) resumeCheckpoint.getLastTrainLoss());
+                lastProcessedTokens = resumeCheckpoint.getProcessedTokens();
+            } else {
+                session.loadWeights(flat);
+            }
+            transferNanos += (System.nanoTime() - tTransfer);
+
+            GpuTrainingEngine.Session.Timings timings = new GpuTrainingEngine.Session.Timings();
+            int optStep = resumeCheckpoint != null ? (int) resumeCheckpoint.getTotalOptimizerSteps() : 0;
+            TrainingController controller = new TrainingController(
+                    earlyStoppingMinDelta, divergenceFactor, overfitRatio,
+                    earlyStoppingPatience, overfitPatience, 0.0625f,
+                    adaptiveLrEnabled, earlyStoppingEnabled);
+            this.trainingController = controller;
+            if (resumeCheckpoint != null) {
+                resumeCheckpoint.restoreControllerState(controller);
+            }
+            this.lrMultiplier = controller.getLrMultiplier();
+
+            for (int epoch = startEpoch; epoch < epochs && !stopRequested; epoch++) {
+                Iterator<TrainingSample> it = source.iterator();
+                double[] epochAcc = new double[]{0.0, 0.0}; // [0]=valid tokens, [1]=total loss
+                List<TrainingSample> chunk = new ArrayList<>(effectiveBatch);
+                long epochStart = System.nanoTime();
+
+                while (it.hasNext() && !stopRequested) {
+                    TrainingSample s = it.next();
+                    if (s == null || s.inputIds == null || s.inputIds.length == 0) {
+                        continue;
+                    }
+                    chunk.add(s);
+                    if (chunk.size() == effectiveBatch) {
+                        optStep = processGpuChunk(chunk, session, timings, optStep, warmupSteps,
+                                controller, epoch, epochs, epochAcc);
+                        chunk.clear();
+                    }
+                }
+                // Final partial batch (must never be dropped).
+                if (!chunk.isEmpty()) {
+                    optStep = processGpuChunk(chunk, session, timings, optStep, warmupSteps,
+                            controller, epoch, epochs, epochAcc);
+                    chunk.clear();
+                }
+
+                double avgTrainLoss = epochAcc[0] > 0 ? epochAcc[1] / epochAcc[0] : 0.0;
+                lossHistory.add(avgTrainLoss);
+                model.getTrainingState().setEpoch(epoch + 1);
+                model.getTrainingState().setStep(optStep);
+                model.getTrainingState().setLastLoss((float) avgTrainLoss);
+                epochsTrained = epoch + 1;
+
+                double valLoss = Double.NaN;
+                if (valSamples != null && !valSamples.isEmpty()) {
+                    valLoss = evaluateValidationOnDevice(session, valSamples);
+                }
+
+                TrainingController.Action action = controller.observe(epoch + 1, avgTrainLoss, valLoss);
+                if (Double.isFinite(valLoss)) {
+                    lastTrainValGap = valLoss - avgTrainLoss;
+                }
+                switch (action) {
+                    case IMPROVED:
+                        if (bestWeights == null) bestWeights = new float[flat.length];
+                        session.downloadWeights(bestWeights);
+                        break;
+                    case RECOVER_DIVERGED:
+                        if (bestWeights != null) session.loadWeights(bestWeights);
+                        break;
+                    case STOP_OVERFIT:
+                        overfitDetected = true;
+                        earlyStopReason = "overfitting: validation loss rose above its best while training loss still falls";
+                        break;
+                    case STOP_STAGNATED:
+                        earlyStopReason = "no validation/train loss improvement (LR at floor)";
+                        break;
+                    default:
+                        break;
+                }
+                lrMultiplier = controller.getLrMultiplier();
+                reducedLrCount = controller.getReducedLrCount();
+                recoveryCount = controller.getRecoveryCount();
+                bestEpoch = controller.getBestEpoch();
+                bestEpochLoss = controller.getBestLoss();
+                bestValLoss = controller.getBestValLoss();
+                bestTrainLoss = controller.getBestTrainLoss();
+
+                for (EvoLlmTrainer.ProgressListener listener : progressListeners) {
+                    listener.onEpochCompleted(epoch + 1, epochs, avgTrainLoss, valLoss,
+                            (System.nanoTime() - epochStart) / 1_000_000L);
+                }
+                if (action == TrainingController.Action.STOP_OVERFIT
+                        || action == TrainingController.Action.STOP_STAGNATED) {
+                    break;
+                }
+            }
+
+            if (bestWeights != null) {
+                session.loadWeights(bestWeights);
+            }
+        } catch (RuntimeException e) {
+            lastFailureReason = e.getMessage();
+            lastFailureWasOom = e.getMessage() != null && e.getMessage().toLowerCase().contains("memory");
+            // The CUDA path must surface failure to the caller for CPU fallback; do not
+            // silently swallow. The session is closed by try-with-resources.
+            throw e;
+        }
+    }
+
+    /** Processes one effective-batch chunk (streaming): forward/backward + optimizer step. */
+    private int processGpuChunk(List<TrainingSample> chunk, GpuTrainingEngine.Session session,
+                                GpuTrainingEngine.Session.Timings timings, int optStep, int warmupSteps,
+                                TrainingController controller, int epoch, int epochs, double[] epochAcc) {
+        long windowTokens = 0;
+        for (TrainingSample s : chunk) {
+            for (boolean m : s.lossMask) {
+                if (m) windowTokens++;
+            }
+        }
+        if (windowTokens == 0) {
+            skippedWindows++;
+            return optStep;
+        }
+        optStep++;
+        float lr = computeScheduledLr(optStep, Math.max(1, optStep), warmupSteps) * lrMultiplier;
+        session.setLearningRate(lr);
+        currentLr = lr;
+
+        double windowLoss = 0.0;
+        for (TrainingSample s : chunk) {
+            float[] mask = lossMaskToFloat(s.lossMask);
+            int t = s.inputIds.length;
+            timings.forwardNanos = 0;
+            timings.backwardNanos = 0;
+            float raw = session.accumulate(s.inputIds, s.labels, mask, t, (float) windowTokens, timings);
+            forwardNanos += timings.forwardNanos;
+            backwardNanos += timings.backwardNanos;
+            windowLoss += raw;
+        }
+        long o0 = System.nanoTime();
+        session.optimizerStep();
+        optimizerNanos += (System.nanoTime() - o0);
+        optimizerStepsExecuted++;
+
+        processedTokensTotal += windowTokens;
+        lastProcessedTokens = processedTokensTotal;
+        epochAcc[0] += windowTokens;
+        epochAcc[1] += windowLoss;
+        return optStep;
+    }
+
+    private void resetRunState() {
         lossHistory.clear();
         lastFailureReason = null;
         lastFailureWasOom = false;
@@ -481,6 +676,10 @@ public class GpuTrainingAdapter {
         bestTrainLoss = Double.POSITIVE_INFINITY;
         lastTrainValGap = Double.NaN;
         overfitDetected = false;
+    }
+
+    public void train(List<TrainingSample> samples, int epochs) {
+        resetRunState();
 
         if (samples == null || samples.isEmpty()) {
             return;

@@ -411,6 +411,14 @@ public class EvolutionServer extends NanoHTTPD {
                 return handleContextualActions(session);
             } else if (Method.POST.equals(method) && "/api/contextual/execute".equals(uri)) {
                 return handleContextualExecute(session);
+            } else if (Method.GET.equals(method) && "/api/harnesses".equals(uri)) {
+                return handleGetHarnesses();
+            } else if (Method.POST.equals(method) && "/api/harnesses/select".equals(uri)) {
+                return handleHarnessSelect(session);
+            } else if (Method.POST.equals(method) && "/api/harnesses/test".equals(uri)) {
+                return handleHarnessTest(session);
+            } else if (Method.POST.equals(method) && "/api/harnesses/enable".equals(uri)) {
+                return handleHarnessEnable(session);
             } else if (Method.POST.equals(method) && "/forge/llm/test".equals(uri)) {
                 return handleTestLlmModel(session);
             } else if (Method.POST.equals(method) && uri.startsWith("/forge/session/") && uri.endsWith("/generate-architecture")) {
@@ -2597,6 +2605,107 @@ public class EvolutionServer extends NanoHTTPD {
             return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "application/json",
                     "{\"ok\": false, \"error\": \"INTERNAL\", \"message\": \"" + e.getMessage()
                             + "\"}");
+        }
+    }
+
+    private Response handleGetHarnesses() {
+        try {
+            eu.kalafatic.evolution.controller.harness.ConnectedApplicationRegistry registry =
+                    eu.kalafatic.evolution.controller.harness.ConnectedApplicationRegistry.getInstance();
+            java.util.Optional<String> selected = registry.getSelectedApplicationId();
+            JSONArray arr = new JSONArray();
+            for (eu.kalafatic.evolution.controller.harness.ConnectedApplicationDescriptor d
+                    : registry.listApplications()) {
+                JSONObject obj = new JSONObject();
+                obj.put("id", d.getId());
+                obj.put("name", d.getName());
+                obj.put("applicationType", d.getApplicationType());
+                obj.put("capabilities", new JSONArray(d.getCapabilities()));
+                obj.put("enabled", d.isEnabled());
+                obj.put("status", d.getStatus().name());
+                obj.put("statusMessage", d.getStatusMessage());
+                obj.put("isDefault", selected.map(d.getId()::equals).orElse(false));
+                obj.put("isAvailable", registry.findAdapter(d.getId())
+                        .map(eu.kalafatic.evolution.controller.harness.CodingHarnessAdapter::isAvailable)
+                        .orElse(false));
+                obj.put("configuration", new JSONObject(d.getConnectionConfiguration()));
+                arr.put(obj);
+            }
+            JSONObject body = new JSONObject();
+            body.put("harnesses", arr);
+            body.put("selectedApplicationId", selected.isPresent() ? selected.get() : JSONObject.NULL);
+            return newFixedLengthResponse(Response.Status.OK, "application/json", body.toString());
+        } catch (Exception e) {
+            return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "application/json",
+                    new JSONObject().put("error", e.getMessage()).toString());
+        }
+    }
+
+    private String readPostBody(IHTTPSession session) {
+        try {
+            Map<String, String> files = new HashMap<>();
+            session.parseBody(files);
+            return files.get("postData");
+        } catch (Exception e) {
+            return "{}";
+        }
+    }
+
+    private Response handleHarnessSelect(IHTTPSession session) {
+        try {
+            JSONObject request = new JSONObject(readPostBody(session));
+            String id = request.optString("id", "");
+            if (id.isBlank()) {
+                return newFixedLengthResponse(Response.Status.BAD_REQUEST, "application/json",
+                        new JSONObject().put("error", "id required").toString());
+            }
+            eu.kalafatic.evolution.controller.harness.ConnectedApplicationRegistry.getInstance()
+                    .selectApplication(id);
+            return newFixedLengthResponse(Response.Status.OK, "application/json",
+                    new JSONObject().put("ok", true).put("selectedApplicationId", id).toString());
+        } catch (Exception e) {
+            return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "application/json",
+                    new JSONObject().put("error", e.getMessage()).toString());
+        }
+    }
+
+    private Response handleHarnessTest(IHTTPSession session) {
+        try {
+            JSONObject request = new JSONObject(readPostBody(session));
+            String id = request.optString("id", "");
+            if (id.isBlank()) {
+                return newFixedLengthResponse(Response.Status.BAD_REQUEST, "application/json",
+                        new JSONObject().put("error", "id required").toString());
+            }
+            eu.kalafatic.evolution.controller.harness.CodingHarnessAdapter.ConnectionTestResult result =
+                    eu.kalafatic.evolution.controller.harness.ConnectedApplicationRegistry.getInstance()
+                            .testConnection(id);
+            JSONObject body = new JSONObject();
+            body.put("success", result.success());
+            body.put("message", result.message());
+            return newFixedLengthResponse(Response.Status.OK, "application/json", body.toString());
+        } catch (Exception e) {
+            return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "application/json",
+                    new JSONObject().put("error", e.getMessage()).toString());
+        }
+    }
+
+    private Response handleHarnessEnable(IHTTPSession session) {
+        try {
+            JSONObject request = new JSONObject(readPostBody(session));
+            String id = request.optString("id", "");
+            boolean enabled = request.optBoolean("enabled", true);
+            if (id.isBlank()) {
+                return newFixedLengthResponse(Response.Status.BAD_REQUEST, "application/json",
+                        new JSONObject().put("error", "id required").toString());
+            }
+            eu.kalafatic.evolution.controller.harness.ConnectedApplicationRegistry.getInstance()
+                    .setApplicationEnabled(id, enabled);
+            return newFixedLengthResponse(Response.Status.OK, "application/json",
+                    new JSONObject().put("ok", true).put("id", id).put("enabled", enabled).toString());
+        } catch (Exception e) {
+            return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "application/json",
+                    new JSONObject().put("error", e.getMessage()).toString());
         }
     }
 

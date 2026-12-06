@@ -2,45 +2,40 @@ package eu.kalafatic.evolution.controller.orchestration.develop.agent;
 
 import java.io.File;
 import java.nio.file.Files;
+import java.time.Duration;
 import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-import eu.kalafatic.evolution.controller.orchestration.OrchestratorServiceImpl;
-import eu.kalafatic.evolution.controller.orchestration.SessionContainer;
-import eu.kalafatic.evolution.controller.orchestration.SessionContext;
-import eu.kalafatic.evolution.controller.orchestration.SessionManager;
-import eu.kalafatic.evolution.controller.orchestration.TaskContext;
+import eu.kalafatic.evolution.controller.harness.HarnessEvent;
+import eu.kalafatic.evolution.controller.harness.HarnessSupervisor;
 import eu.kalafatic.evolution.controller.orchestration.develop.DevelopPermissions;
 import eu.kalafatic.evolution.controller.orchestration.develop.DevelopResult;
 import eu.kalafatic.evolution.controller.orchestration.develop.DevelopSession;
 import eu.kalafatic.evolution.controller.orchestration.develop.DevelopTask;
 import eu.kalafatic.evolution.controller.orchestration.develop.DevelopTaskStatus;
-import eu.kalafatic.evolution.controller.orchestration.develop.analyzer.RepositoryAnalyzer;
-import eu.kalafatic.evolution.controller.orchestration.develop.analyzer.RepositoryAnalyzerImpl;
 import eu.kalafatic.evolution.controller.orchestration.develop.tools.DevelopTool;
 import eu.kalafatic.evolution.controller.orchestration.develop.tools.RunBuildTool;
 import eu.kalafatic.evolution.controller.orchestration.develop.tools.RunTestsTool;
-import eu.kalafatic.evolution.controller.orchestration.llm.LlmRouter;
-import eu.kalafatic.evolution.model.orchestration.Orchestrator;
 
 /**
- * Autonomous Jules-like Develop Agent orchestrating the task lifecycle with LLM inference,
- * bounded correction feedback loops, and verification.
+ * Autonomous Develop Agent orchestrating the task lifecycle. The implementation (coding)
+ * step is delegated to the selected external coding harness via {@link HarnessSupervisor};
+ * EVO owns the git lifecycle, workspace association, independent build/test verification,
+ * and result assembly — it never implements its own coding agent.
  */
 public class DevelopAgent {
 
-    private final RepositoryAnalyzer analyzer = new RepositoryAnalyzerImpl();
     private final RunBuildTool buildTool = new RunBuildTool();
     private final RunTestsTool testsTool = new RunTestsTool();
-    private final int maxDevelopmentIterations;
 
     public DevelopAgent() {
         this(5);
     }
 
     public DevelopAgent(int maxDevelopmentIterations) {
-        this.maxDevelopmentIterations = maxDevelopmentIterations;
+        // The external harness owns its own iteration/rework loop; the local iteration
+        // budget is retained only for API compatibility with earlier callers.
     }
 
     public DevelopResult executeTask(DevelopSession session) {
@@ -69,73 +64,65 @@ public class DevelopAgent {
 
             if (session.isCancelled()) return handleCancellation(session);
 
-            // 2. ANALYZING: Inspect codebase structure & build system
-            task.setStatus(DevelopTaskStatus.ANALYZING);
-            session.addLog("Analyzing repository structure...");
-            RepositoryAnalyzer.ProjectAnalysis analysis = analyzer.analyze(repoDir);
-            session.addLog(analysis.getSummary());
-
-            if (session.isCancelled()) return handleCancellation(session);
-
-            // 3. PLANNING: Formulate development plan
-            task.setStatus(DevelopTaskStatus.PLANNING);
-            session.addLog("Formulating development plan for task: " + task.getTitle());
-            session.addLog("Plan: 1. Identify target modules. 2. Implement source changes. 3. Validate build & tests.");
-
-            if (session.isCancelled()) return handleCancellation(session);
-
-            // 4. Iterative Development Loop: CODING -> BUILDING -> TESTING -> FIXING
+            // 2. CODING: delegate implementation to the selected external coding harness.
+            //    EVO does not implement its own coding agent here; the harness owns its
+            //    agent loop, tools and internal context. EVO supervises the execution.
+            task.setStatus(DevelopTaskStatus.CODING);
+            session.addLog("Delegating implementation to the external coding harness...");
             boolean buildPassed = false;
             boolean testsPassed = false;
-            int iteration = 0;
-            String lastFailureContext = "";
 
-            while (iteration < maxDevelopmentIterations) {
-                if (session.isCancelled()) return handleCancellation(session);
-                iteration++;
-                session.addLog(String.format("Starting development iteration %d/%d", iteration, maxDevelopmentIterations));
+            HarnessSupervisor.Supervision supervision;
+            try {
+                supervision = HarnessSupervisor.supervise(
+                        repoDir,
+                        task.getTitle(),
+                        task.getDescription() != null && !task.getDescription().trim().isEmpty()
+                                ? task.getDescription() : task.getTitle(),
+                        session::addLog,
+                        event -> session.addLog("[HARNESS][" + event.type() + "] " + event.message()),
+                        session::isCancelled,
+                        java.time.Duration.ofMinutes(30));
+            } catch (RuntimeException ex) {
+                task.setStatus(DevelopTaskStatus.FAILED);
+                result.setStatus(DevelopTaskStatus.FAILED);
+                result.setError(ex.getMessage());
+                session.addLog("Harness delegation failed: " + ex.getMessage());
+                return result;
+            }
+            session.addLog("Harness execution finished (" + supervision.harnessName() + ").");
 
-                // CODING
-                task.setStatus(DevelopTaskStatus.CODING);
-                session.addLog("Applying code modifications...");
-                applyAiCodeModifications(session, analysis, lastFailureContext);
+            if (supervision.result().cancelled()) {
+                return handleCancellation(session);
+            }
+            if (!supervision.result().success()) {
+                task.setStatus(DevelopTaskStatus.FAILED);
+                result.setStatus(DevelopTaskStatus.FAILED);
+                result.setError(supervision.result().errorMessage());
+                session.addLog("Harness execution failed: " + supervision.result().errorMessage());
+                return result;
+            }
 
-                if (session.isCancelled()) return handleCancellation(session);
+            // Harness self-reported build/test completion (informational; EVO re-verifies below).
+            buildPassed = supervision.events().stream()
+                    .anyMatch(e -> e.type() == HarnessEvent.Type.BUILD_COMPLETED);
+            testsPassed = supervision.events().stream()
+                    .anyMatch(e -> e.type() == HarnessEvent.Type.TESTS_COMPLETED);
 
-                // BUILDING
+            // 3. EVO independent verification of the harness's changes.
+            if (perms.canExecute()) {
                 task.setStatus(DevelopTaskStatus.BUILDING);
-                session.addLog("Executing project build...");
+                session.addLog("EVO verifying harness changes with a build...");
                 DevelopTool.ToolResult buildRes = buildTool.execute(session, new DevelopTool.ToolInput(""));
                 result.setBuildResult(buildRes.getOutput() + "\n" + buildRes.getError());
-
-                if (!buildRes.isSuccess() && perms.canExecute()) {
-                    task.setStatus(DevelopTaskStatus.FIXING);
-                    lastFailureContext = "BUILD FAILURE:\n" + buildRes.getError() + "\n" + buildRes.getOutput();
-                    session.addLog("Build failed. Analyzing failure logs for automated corrections...");
-                    session.addLog("Fix attempt " + iteration + ": Fed failure diagnostics to AI model.");
-                    continue;
+                buildPassed = buildRes.isSuccess();
+                if (buildPassed) {
+                    task.setStatus(DevelopTaskStatus.TESTING);
+                    session.addLog("EVO verifying harness changes with tests...");
+                    DevelopTool.ToolResult testRes = testsTool.execute(session, new DevelopTool.ToolInput(""));
+                    result.setTestResult(testRes.getOutput() + "\n" + testRes.getError());
+                    testsPassed = testRes.isSuccess();
                 }
-                buildPassed = true;
-                session.addLog("Build passed successfully.");
-
-                if (session.isCancelled()) return handleCancellation(session);
-
-                // TESTING
-                task.setStatus(DevelopTaskStatus.TESTING);
-                session.addLog("Executing test suite...");
-                DevelopTool.ToolResult testRes = testsTool.execute(session, new DevelopTool.ToolInput(""));
-                result.setTestResult(testRes.getOutput() + "\n" + testRes.getError());
-
-                if (!testRes.isSuccess() && perms.canExecute()) {
-                    task.setStatus(DevelopTaskStatus.FIXING);
-                    lastFailureContext = "TEST FAILURE:\n" + testRes.getError() + "\n" + testRes.getOutput();
-                    session.addLog("Tests failed. Analyzing test failures for automated corrections...");
-                    session.addLog("Fix attempt " + iteration + ": Fed test failure diagnostics to AI model.");
-                    continue;
-                }
-                testsPassed = true;
-                session.addLog("Tests passed successfully.");
-                break;
             }
 
             if (session.isCancelled()) return handleCancellation(session);
@@ -188,7 +175,7 @@ public class DevelopAgent {
 
             task.setStatus(DevelopTaskStatus.COMPLETED);
             result.setStatus(DevelopTaskStatus.COMPLETED);
-            result.setSummary("Task completed successfully in " + iteration + " iterations.");
+            result.setSummary("Task completed successfully (delegated to external coding harness).");
             session.addLog("Task completed successfully.");
 
         } catch (Exception ex) {
@@ -209,53 +196,6 @@ public class DevelopAgent {
         res.setSummary("Task execution cancelled.");
         session.addLog("Task execution cancelled.");
         return res;
-    }
-
-    private void applyAiCodeModifications(DevelopSession session, RepositoryAnalyzer.ProjectAnalysis analysis, String failureContext) {
-        if (!session.getTask().getPermissions().canWrite()) {
-            return;
-        }
-
-        try {
-            SessionContainer container = SessionManager.getInstance().getSession(session.getSessionId());
-            TaskContext tc = null;
-            Orchestrator orch = OrchestratorServiceImpl.getInstance().getOrchestrator();
-            if (container instanceof SessionContext) {
-                tc = ((SessionContext) container).getTaskContext();
-            }
-            if (tc == null) {
-                tc = new TaskContext(orch, session.getRepositoryDir());
-                tc.setSessionId(session.getSessionId());
-            }
-
-            StringBuilder promptBuilder = new StringBuilder();
-            promptBuilder.append("You are an autonomous development agent. Implement the required modifications in the repository.\n");
-            promptBuilder.append("TASK TITLE: ").append(session.getTask().getTitle()).append("\n");
-            promptBuilder.append("TASK DESCRIPTION: ").append(session.getTask().getDescription()).append("\n");
-            promptBuilder.append("PROJECT TYPE: ").append(analysis.getProjectType()).append(" (Build System: ").append(analysis.getBuildSystem()).append(")\n");
-
-            if (failureContext != null && !failureContext.trim().isEmpty()) {
-                promptBuilder.append("\nPREVIOUS FAILURE TO FIX:\n").append(failureContext).append("\n");
-            }
-
-            promptBuilder.append("\nOutput the file changes using the following markdown format for each file to create or update:\n");
-            promptBuilder.append("```file:relative/path/to/File.ext\n<file content here>\n```\n");
-
-            String aiResponse = null;
-            try {
-                if (orch != null) {
-                    aiResponse = LlmRouter.getInstance().sendRequest(orch, promptBuilder.toString(), 0.2f, null, tc);
-                }
-            } catch (Exception ex) {
-                session.addLog("AI inference skipped/unavailable: " + ex.getMessage());
-            }
-
-            if (aiResponse != null && !aiResponse.trim().isEmpty()) {
-                parseAndApplyFiles(session.getRepositoryDir(), aiResponse, session);
-            }
-        } catch (Exception ex) {
-            session.addLog("Code modification pass noted: " + ex.getMessage());
-        }
     }
 
     public void parseAndApplyFiles(File baseDir, String response, DevelopSession session) {

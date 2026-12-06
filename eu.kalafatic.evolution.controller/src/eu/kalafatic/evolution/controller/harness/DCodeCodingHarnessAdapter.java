@@ -6,6 +6,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import org.json.JSONArray;
@@ -131,6 +132,14 @@ public class DCodeCodingHarnessAdapter implements CodingHarnessAdapter {
     public HarnessExecutionResult executeTask(File targetDir, String instructions,
             String prompt, Consumer<String> logConsumer, BooleanSupplier cancellationSupplier,
             Duration timeout) {
+        return executeTask(targetDir, instructions, prompt, logConsumer, null,
+                cancellationSupplier, timeout);
+    }
+
+    @Override
+    public HarnessExecutionResult executeTask(File targetDir, String instructions,
+            String prompt, Consumer<String> logConsumer, Consumer<HarnessEvent> eventConsumer,
+            BooleanSupplier cancellationSupplier, Duration timeout) {
         if (targetDir == null || !targetDir.isDirectory()) {
             return HarnessExecutionResult.error(
                     "DCode target directory does not exist: " + targetDir);
@@ -140,6 +149,7 @@ public class DCodeCodingHarnessAdapter implements CodingHarnessAdapter {
         DCodeClient client = new DCodeClient(endpoint, authToken, effectiveTimeout);
         String sessionId = null;
         try {
+            emit(eventConsumer, HarnessEvent.Type.TASK_ACCEPTED, "DCode accepted the task");
             String workspaceId = client.createWorkspace(
                     "evo-developer-" + Integer.toHexString(
                             targetDir.getAbsolutePath().hashCode()),
@@ -151,6 +161,10 @@ public class DCodeCodingHarnessAdapter implements CodingHarnessAdapter {
             sessionId = session.getString("id");
             client.startSession(sessionId, prompt != null && !prompt.isBlank()
                     ? prompt : instructions);
+            emit(eventConsumer, HarnessEvent.Type.SESSION_STARTED, "DCode session started",
+                    Map.of("sessionId", sessionId));
+            emit(eventConsumer, HarnessEvent.Type.EXECUTION_STARTED,
+                    "DCode execution started (harness " + endpoint + ")");
             logConsumer.accept("[DCode] Execution submitted: session " + sessionId
                     + " (harness " + endpoint + ")");
 
@@ -159,11 +173,16 @@ public class DCodeCodingHarnessAdapter implements CodingHarnessAdapter {
             while (true) {
                 if (cancellationSupplier != null && cancellationSupplier.getAsBoolean()) {
                     client.cancel(sessionId);
+                    emit(eventConsumer, HarnessEvent.Type.TASK_CANCELLED,
+                            "DCode execution cancelled by EVO");
                     return HarnessExecutionResult.cancelled(
                             "DCode execution cancelled by EVO");
                 }
                 if (System.currentTimeMillis() > deadline) {
                     client.cancel(sessionId);
+                    emit(eventConsumer, HarnessEvent.Type.TASK_CANCELLED,
+                            "DCode execution timed out after "
+                                    + effectiveTimeout.toSeconds() + " s");
                     return HarnessExecutionResult.timedOut(
                             "DCode execution timed out after "
                                     + effectiveTimeout.toSeconds() + " s");
@@ -175,6 +194,8 @@ public class DCodeCodingHarnessAdapter implements CodingHarnessAdapter {
                     String content = message.optString("content", "");
                     if (!content.isBlank()) {
                         logConsumer.accept("[DCode:" + role + "] " + content);
+                        emit(eventConsumer, HarnessEvent.Type.PROGRESS_UPDATED, content,
+                                Map.of("role", role));
                     }
                 }
                 loggedMessages = messages.size();
@@ -189,18 +210,32 @@ public class DCodeCodingHarnessAdapter implements CodingHarnessAdapter {
                             summary = summary.isBlank()
                                     ? "Execution completed with changes pending review"
                                     : summary + " (changes pending review)";
+                            emit(eventConsumer, HarnessEvent.Type.APPROVAL_REQUIRED,
+                                    "DCode changes pending review", Map.of("sessionId",
+                                            sessionId));
+                        }
+                        for (String modifiedFile : modifiedFiles) {
+                            emit(eventConsumer, HarnessEvent.Type.FILE_MODIFIED,
+                                    modifiedFile, Map.of("sessionId", sessionId));
                         }
                         logConsumer.accept("[DCode] Execution completed: " + summary
                                 + " (modified files: " + modifiedFiles.size() + ")");
+                        emit(eventConsumer, HarnessEvent.Type.TASK_COMPLETED, summary,
+                                Map.of("sessionId", sessionId, "modifiedFiles",
+                                        String.join(",", modifiedFiles)));
                         return HarnessExecutionResult.ok("DCode execution completed in "
                                 + targetDir.getName() + ": " + summary, modifiedFiles);
                     }
                     case "FAILED" -> {
                         String summary = lastAssistantContent(client, sessionId);
+                        emit(eventConsumer, HarnessEvent.Type.ERROR_OCCURRED,
+                                "DCode execution failed: " + summary);
                         return HarnessExecutionResult.error(
                                 "DCode execution failed: " + summary);
                     }
                     case "CANCELLED" -> {
+                        emit(eventConsumer, HarnessEvent.Type.TASK_CANCELLED,
+                                "DCode execution was cancelled");
                         return HarnessExecutionResult.cancelled(
                                 "DCode execution was cancelled");
                     }
@@ -211,8 +246,33 @@ public class DCodeCodingHarnessAdapter implements CodingHarnessAdapter {
             Thread.currentThread().interrupt();
             return HarnessExecutionResult.cancelled("DCode execution interrupted");
         } catch (Exception e) {
+            emit(eventConsumer, HarnessEvent.Type.ERROR_OCCURRED,
+                    "DCode execution failed: " + e.getMessage());
             return HarnessExecutionResult.error("DCode execution failed: "
                     + e.getMessage());
+        }
+    }
+
+    @Override
+    public Set<HarnessEvent.Type> getSupportedEventTypes() {
+        return Set.of(HarnessEvent.Type.TASK_ACCEPTED, HarnessEvent.Type.SESSION_STARTED,
+                HarnessEvent.Type.EXECUTION_STARTED, HarnessEvent.Type.PROGRESS_UPDATED,
+                HarnessEvent.Type.FILE_MODIFIED, HarnessEvent.Type.APPROVAL_REQUIRED,
+                HarnessEvent.Type.TASK_COMPLETED, HarnessEvent.Type.TASK_CANCELLED,
+                HarnessEvent.Type.ERROR_OCCURRED);
+    }
+
+    private static void emit(Consumer<HarnessEvent> eventConsumer, HarnessEvent.Type type,
+            String message) {
+        if (eventConsumer != null) {
+            eventConsumer.accept(HarnessEvent.of(type, message));
+        }
+    }
+
+    private static void emit(Consumer<HarnessEvent> eventConsumer, HarnessEvent.Type type,
+            String message, Map<String, String> metadata) {
+        if (eventConsumer != null) {
+            eventConsumer.accept(HarnessEvent.of(type, message, metadata));
         }
     }
 
