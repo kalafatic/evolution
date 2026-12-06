@@ -5,6 +5,7 @@ import eu.kalafatic.evolution.forge.math.api.Tensor;
 import eu.kalafatic.evolution.forge.model.llm.EvoLlmModel;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingCalibrationResult;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingCheckpoint;
+import eu.kalafatic.evolution.forge.trainer.api.TrainingController;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingWorkloadPlan;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingWorkloadPlanner;
 import eu.kalafatic.evolution.forge.trainer.impl.llm.EvoLlmTrainer;
@@ -41,7 +42,7 @@ public class GpuTrainingAdapter {
     private final GpuTrainingEngine.Config gpuCfg;
     private final List<Double> lossHistory = new ArrayList<>();
     private final long parameterCount;
-    private final float initialLr = 1e-3f;
+    private float initialLr = 1e-3f;
     private final float minLr = 5e-5f;
     private final float weightDecay = 0.01f;
 
@@ -61,6 +62,42 @@ public class GpuTrainingAdapter {
     private final List<String> skippedWindowReasons = new ArrayList<>();
     private TrainingCheckpoint resumeCheckpoint;
     private float currentLr = initialLr;
+
+    // Dynamic-epoch (patience-based early stopping) state. Training continues while the
+    // validation (or train, when no validation split is present) loss improves, and stops
+    // when it stagnates for `earlyStoppingPatience` consecutive epochs, restoring the best
+    // checkpoint seen so far. This replaces a fixed epoch count with a measured stopping
+    // criterion.
+    private int earlyStoppingPatience = 3;
+    private double earlyStoppingMinDelta = 0.0005;
+    private boolean earlyStoppingEnabled = true;
+    private int bestEpoch = -1;
+    private double bestEpochLoss = Double.POSITIVE_INFINITY;
+    private float[] bestWeights;
+    private String earlyStopReason;
+    private int epochsTrained;
+
+    // Shared TrainingController used by the most recent train() run (created fresh per
+    // run from the adapter's policy settings). Stored as a field so captureCheckpoint()
+    // can persist its accumulated decision state and a resume can restore it.
+    private TrainingController trainingController;
+
+    // Dynamic training controller: adaptive learning rate (halve on stagnation) and
+    // divergence recovery (restore best checkpoint + halve LR on a loss spike).
+    private float lrMultiplier = 1.0f;
+    private double divergenceFactor = 2.0;
+    private boolean adaptiveLrEnabled = true;
+    private int reducedLrCount;
+    private int recoveryCount;
+
+    // Generalization-gap / overfitting tracking: a rising validation loss while training
+    // loss still falls is the overfitting signature (distinct from stagnation/divergence).
+    private double bestValLoss = Double.POSITIVE_INFINITY;
+    private double bestTrainLoss = Double.POSITIVE_INFINITY;
+    private double overfitRatio = 0.10;
+    private int overfitPatience = 2;
+    private double lastTrainValGap = Double.NaN;
+    private boolean overfitDetected;
 
     public GpuTrainingAdapter(EvoLlmModel model) {
         if (model == null) {
@@ -98,6 +135,15 @@ public class GpuTrainingAdapter {
         this.baseSeed = seed;
     }
 
+    /** Sets the initial learning rate (the cosine/warmup schedule starts from this). */
+    public void setInitialLearningRate(float lr) {
+        this.initialLr = lr > 0.0f ? lr : 1e-3f;
+    }
+
+    public float getInitialLearningRate() {
+        return initialLr;
+    }
+
     /**
      * Controls the internal train/validation split performed by this adapter. When the
      * caller has already split the dataset (e.g. candidate screening pre-splits 80/20 and
@@ -111,6 +157,85 @@ public class GpuTrainingAdapter {
 
     public float getValidationSplitRatio() {
         return validationSplitRatio;
+    }
+
+    /** Number of consecutive epochs with no improvement before training stops early. */
+    public void setEarlyStoppingPatience(int patience) {
+        this.earlyStoppingPatience = Math.max(1, patience);
+    }
+
+    /** Minimum validation-loss improvement (nats) that counts as "progress". */
+    public void setEarlyStoppingMinDelta(double minDelta) {
+        this.earlyStoppingMinDelta = Math.max(0.0, minDelta);
+    }
+
+    /** Enables/disables patience-based early stopping (default enabled). */
+    public void setEarlyStoppingEnabled(boolean enabled) {
+        this.earlyStoppingEnabled = enabled;
+    }
+
+    public boolean isEarlyStoppingEnabled() {
+        return earlyStoppingEnabled;
+    }
+
+    /** Epoch (1-based) with the best validation/train loss, or {@code -1}. */
+    public int getBestEpoch() {
+        return bestEpoch;
+    }
+
+    /** Best validation/train loss observed during the last {@link #train} run. */
+    public double getBestEpochLoss() {
+        return bestEpochLoss;
+    }
+
+    /** Human-readable reason for early stopping, or {@code null} when not triggered. */
+    public String getEarlyStopReason() {
+        return earlyStopReason;
+    }
+
+    /** Number of epochs actually executed in the last {@link #train} run. */
+    public int getEpochsTrained() {
+        return epochsTrained;
+    }
+
+    /** Enables adaptive learning-rate reduction on stagnation (default enabled). */
+    public void setAdaptiveLrEnabled(boolean enabled) {
+        this.adaptiveLrEnabled = enabled;
+    }
+
+    /** Loss ratio over the best-seen loss that counts as divergence (default 2.0). */
+    public void setDivergenceFactor(double factor) {
+        this.divergenceFactor = Math.max(1.0, factor);
+    }
+
+    /** Number of times the learning rate was halved in the last {@link #train} run. */
+    public int getReducedLrCount() {
+        return reducedLrCount;
+    }
+
+    /** Number of divergence recoveries performed in the last {@link #train} run. */
+    public int getRecoveryCount() {
+        return recoveryCount;
+    }
+
+    /** Validation-loss ratio above the best that counts as overfitting (default 0.10). */
+    public void setOverfitRatio(double ratio) {
+        this.overfitRatio = Math.max(0.0, ratio);
+    }
+
+    /** Consecutive overfitting epochs before stopping (default 2). */
+    public void setOverfitPatience(int patience) {
+        this.overfitPatience = Math.max(1, patience);
+    }
+
+    /** Whether the last {@link #train} run was stopped for overfitting. */
+    public boolean isOverfitDetected() {
+        return overfitDetected;
+    }
+
+    /** Last recorded train/validation generalization gap (val - train), or NaN. */
+    public double getLastTrainValGap() {
+        return lastTrainValGap;
     }
 
     /**
@@ -196,9 +321,13 @@ public class GpuTrainingAdapter {
             }
             off += len;
         }
-        return TrainingCheckpoint.capture(runId, modelName, model, completedEpochs,
+        TrainingCheckpoint chk = TrainingCheckpoint.capture(runId, modelName, model, completedEpochs,
                 stepCountSnapshot, lastTrainLoss, lastValLoss, currentLr, baseSeed,
                 datasetFingerprint, mMap, vMap, vocab, lastProcessedTokens);
+        // Persist the shared controller's accumulated decision state for deterministic
+        // continuation (mirrors the CPU trainer's captureCheckpoint).
+        chk.setControllerState(trainingController);
+        return chk;
     }
 
     private long lastProcessedTokens = 0;
@@ -340,6 +469,18 @@ public class GpuTrainingAdapter {
         skippedWindows = 0;
         skippedWindowReasons.clear();
         processedTokensTotal = 0;
+        bestEpoch = -1;
+        bestEpochLoss = Double.POSITIVE_INFINITY;
+        bestWeights = null;
+        earlyStopReason = null;
+        epochsTrained = 0;
+        lrMultiplier = 1.0f;
+        reducedLrCount = 0;
+        recoveryCount = 0;
+        bestValLoss = Double.POSITIVE_INFINITY;
+        bestTrainLoss = Double.POSITIVE_INFINITY;
+        lastTrainValGap = Double.NaN;
+        overfitDetected = false;
 
         if (samples == null || samples.isEmpty()) {
             return;
@@ -400,6 +541,20 @@ public class GpuTrainingAdapter {
             GpuTrainingEngine.Session.Timings timings = new GpuTrainingEngine.Session.Timings();
 
             int optStep = resumeCheckpoint != null ? (int) resumeCheckpoint.getTotalOptimizerSteps() : 0;
+            // Shared training controller (same decision logic as the CPU EvoLlmTrainer).
+            TrainingController controller = new TrainingController(
+                    earlyStoppingMinDelta, divergenceFactor, overfitRatio,
+                    earlyStoppingPatience, overfitPatience, 0.0625f,
+                    adaptiveLrEnabled, earlyStoppingEnabled);
+            this.trainingController = controller;
+            // Restore the controller's accumulated decision state from the resume
+            // checkpoint so refinement continues the candidate's control trajectory.
+            if (resumeCheckpoint != null) {
+                resumeCheckpoint.restoreControllerState(controller);
+            }
+            // Synchronize the adapter's LR multiplier (used on the first refinement epoch
+            // before the controller's first observe()) with the restored controller state.
+            this.lrMultiplier = controller.getLrMultiplier();
             for (int epoch = startEpoch; epoch < epochs && !stopRequested; epoch++) {
                 List<TrainingSample> epochSamples = new ArrayList<>(canonicalOrder);
                 Collections.shuffle(epochSamples, new Random(baseSeed + epoch + 1));
@@ -432,7 +587,7 @@ public class GpuTrainingAdapter {
                     }
 
                     optStep++;
-                    float lr = computeScheduledLr(optStep, totalSteps, warmupSteps);
+                    float lr = computeScheduledLr(optStep, totalSteps, warmupSteps) * lrMultiplier;
                     session.setLearningRate(lr);
                     currentLr = lr;
 
@@ -470,6 +625,7 @@ public class GpuTrainingAdapter {
                 model.getTrainingState().setEpoch(epoch + 1);
                 model.getTrainingState().setStep(optStep);
                 model.getTrainingState().setLastLoss((float) avgTrainLoss);
+                epochsTrained = epoch + 1;
 
                 // Validation runs on the device (forward-only) using the current device
                 // weights, so the validation loss reflects the trained state without
@@ -479,14 +635,82 @@ public class GpuTrainingAdapter {
                 if (!valSamples.isEmpty()) {
                     valLoss = evaluateValidationOnDevice(session, valSamples);
                 }
+
+                // Shared training-controller decision (identical to the CPU trainer).
+                TrainingController.Action action = controller.observe(epoch + 1, avgTrainLoss, valLoss);
+                if (Double.isFinite(valLoss)) {
+                    lastTrainValGap = valLoss - avgTrainLoss;
+                }
+
+                String notifyReason = null;
+                switch (action) {
+                    case IMPROVED:
+                        // Record the new best and capture its checkpoint.
+                        if (bestWeights == null) {
+                            bestWeights = new float[flat.length];
+                        }
+                        session.downloadWeights(bestWeights);
+                        break;
+                    case RECOVER_DIVERGED:
+                        // Restore the best checkpoint (LR halving handled by the controller).
+                        if (bestWeights != null) {
+                            session.loadWeights(bestWeights);
+                        }
+                        notifyReason = "divergence recovery (restored best checkpoint, LR x"
+                                + String.format("%.4f", controller.getLrMultiplier()) + ")";
+                        break;
+                    case REDUCE_LR:
+                        notifyReason = "loss stagnated, reducing LR x"
+                                + String.format("%.4f", controller.getLrMultiplier());
+                        break;
+                    case STOP_OVERFIT:
+                        overfitDetected = true;
+                        earlyStopReason = "overfitting: validation loss rose above its best while training loss still falls";
+                        break;
+                    case STOP_STAGNATED:
+                        earlyStopReason = "no validation/train loss improvement (LR at floor)";
+                        break;
+                    default:
+                        break;
+                }
+
+                // Reflect the controller's state into the adapter's reporting fields.
+                lrMultiplier = controller.getLrMultiplier();
+                reducedLrCount = controller.getReducedLrCount();
+                recoveryCount = controller.getRecoveryCount();
+                bestEpoch = controller.getBestEpoch();
+                bestEpochLoss = controller.getBestLoss();
+                bestValLoss = controller.getBestValLoss();
+                bestTrainLoss = controller.getBestTrainLoss();
+
                 for (EvoLlmTrainer.ProgressListener listener : progressListeners) {
                     listener.onEpochCompleted(epoch + 1, epochs, avgTrainLoss, valLoss,
                             (System.nanoTime() - epochStart) / 1_000_000L);
                 }
+
+                if (notifyReason != null) {
+                    for (EvoLlmTrainer.ProgressListener listener : progressListeners) {
+                        listener.onEarlyStopping(epoch + 1, bestEpoch, bestEpochLoss, notifyReason);
+                    }
+                }
+                if (action == TrainingController.Action.STOP_OVERFIT
+                        || action == TrainingController.Action.STOP_STAGNATED) {
+                    for (EvoLlmTrainer.ProgressListener listener : progressListeners) {
+                        listener.onEarlyStopping(epoch + 1, bestEpoch, bestEpochLoss, earlyStopReason);
+                    }
+                    break;
+                }
             }
 
             long tDownload = System.nanoTime();
-            session.downloadWeights(flat);
+            if (bestWeights != null) {
+                // Restore the best checkpoint captured during training (early stopping /
+                // best-checkpoint selection), rather than the last epoch's weights which may
+                // have regressed.
+                System.arraycopy(bestWeights, 0, flat, 0, flat.length);
+            } else {
+                session.downloadWeights(flat);
+            }
             restoreWeights(flat);
             // Persist the optimizer moments and step counter only when checkpoint capture
             // is actually requested. Downloading the 2x full-size moment vectors otherwise

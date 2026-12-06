@@ -25,6 +25,8 @@ public class TrainingCheckpoint implements Serializable {
 
     public static final String CHECKPOINT_MAGIC = "EVO_CHK_V2";
     private static final String CHECKPOINT_TRAILER_TAG = "EVO_CHK_TOK";
+    private static final String CONTROLLER_TRAILER_TAG = "EVO_CHK_CTRL";
+    private static final int CONTROLLER_FORMAT_VERSION = 1;
 
     private String runId;
     private String modelName;
@@ -59,6 +61,27 @@ public class TrainingCheckpoint implements Serializable {
 
     // Tokenizer vocabulary mapping
     private Map<String, Integer> tokenizerVocab = new LinkedHashMap<>();
+
+    // Durable experiment/candidate identity. Empty for legacy checkpoints captured
+    // without an experiment store; the durable store always populates these so a
+    // checkpoint can be proven to belong to a specific experiment + candidate.
+    private String experimentId = "";
+    private String candidateId = "";
+
+    // Shared TrainingController accumulated decision state (captured so that a resumed
+    // run continues the candidate's control trajectory: best criterion, stagnation /
+    // overfit counters, LR multiplier, recovery counters). Absent in legacy checkpoints.
+    private boolean hasControllerState = false;
+    private double controllerBestCriterion = Double.POSITIVE_INFINITY;
+    private double controllerBestValLoss = Double.POSITIVE_INFINITY;
+    private double controllerBestTrainLoss = Double.POSITIVE_INFINITY;
+    private int controllerStagnantEpochs = 0;
+    private int controllerOverfitEpochs = 0;
+    private float controllerLrMultiplier = 1.0f;
+    private int controllerReducedLrCount = 0;
+    private int controllerRecoveryCount = 0;
+    private int controllerBestEpoch = -1;
+    private double controllerBestLoss = Double.POSITIVE_INFINITY;
 
     public TrainingCheckpoint() {
         this.timestamp = System.currentTimeMillis();
@@ -283,6 +306,28 @@ public class TrainingCheckpoint implements Serializable {
             dos.writeUTF(CHECKPOINT_TRAILER_TAG);
             dos.writeLong(processedTokens);
 
+            // Second extension trailer: experiment/candidate identity + shared
+            // TrainingController state. Written after the token trailer so legacy
+            // readers (which stop after the token trailer) still load the file;
+            // load() treats a missing controller trailer as "no controller state".
+            dos.writeUTF(CONTROLLER_TRAILER_TAG);
+            dos.writeInt(CONTROLLER_FORMAT_VERSION);
+            dos.writeUTF(experimentId != null ? experimentId : "");
+            dos.writeUTF(candidateId != null ? candidateId : "");
+            dos.writeBoolean(hasControllerState);
+            if (hasControllerState) {
+                dos.writeDouble(controllerBestCriterion);
+                dos.writeDouble(controllerBestValLoss);
+                dos.writeDouble(controllerBestTrainLoss);
+                dos.writeInt(controllerStagnantEpochs);
+                dos.writeInt(controllerOverfitEpochs);
+                dos.writeFloat(controllerLrMultiplier);
+                dos.writeInt(controllerReducedLrCount);
+                dos.writeInt(controllerRecoveryCount);
+                dos.writeInt(controllerBestEpoch);
+                dos.writeDouble(controllerBestLoss);
+            }
+
             dos.flush();
         }
 
@@ -370,6 +415,33 @@ public class TrainingCheckpoint implements Serializable {
                 chk.processedTokens = 0L;
             }
 
+            // Optional second extension trailer: experiment/candidate identity + shared
+            // TrainingController state. Absent in legacy checkpoints (EOFException ->
+            // identity stays empty, controller state absent).
+            try {
+                String ctrlTag = dis.readUTF();
+                if (CONTROLLER_TRAILER_TAG.equals(ctrlTag)) {
+                    int fmtVersion = dis.readInt();
+                    chk.experimentId = dis.readUTF();
+                    chk.candidateId = dis.readUTF();
+                    chk.hasControllerState = dis.readBoolean();
+                    if (chk.hasControllerState) {
+                        chk.controllerBestCriterion = dis.readDouble();
+                        chk.controllerBestValLoss = dis.readDouble();
+                        chk.controllerBestTrainLoss = dis.readDouble();
+                        chk.controllerStagnantEpochs = dis.readInt();
+                        chk.controllerOverfitEpochs = dis.readInt();
+                        chk.controllerLrMultiplier = dis.readFloat();
+                        chk.controllerReducedLrCount = dis.readInt();
+                        chk.controllerRecoveryCount = dis.readInt();
+                        chk.controllerBestEpoch = dis.readInt();
+                        chk.controllerBestLoss = dis.readDouble();
+                    }
+                }
+            } catch (EOFException legacyFormat) {
+                // legacy checkpoint without controller trailer
+            }
+
             return chk;
         }
     }
@@ -399,4 +471,57 @@ public class TrainingCheckpoint implements Serializable {
     public List<float[]> getAdamWMoments() { return adamWMoments; }
     public List<float[]> getAdamWVariances() { return adamWVariances; }
     public Map<String, Integer> getTokenizerVocab() { return tokenizerVocab; }
+
+    // ------------------------------------------------------------------
+    // Experiment / candidate identity
+    // ------------------------------------------------------------------
+
+    /** Binds this checkpoint to a specific experiment and candidate for durable identity validation. */
+    public void setExperimentIdentity(String experimentId, String candidateId) {
+        this.experimentId = experimentId != null ? experimentId : "";
+        this.candidateId = candidateId != null ? candidateId : "";
+    }
+
+    public String getExperimentId() { return experimentId; }
+    public String getCandidateId() { return candidateId; }
+
+    // ------------------------------------------------------------------
+    // Shared TrainingController state
+    // ------------------------------------------------------------------
+
+    /**
+     * Snapshots the accumulated decision state of a {@link TrainingController}. The
+     * controller's static policy (min-delta, divergence/overfit ratios, patience, LR
+     * floor, adaptive/early-stop flags) is NOT stored here — it is re-applied from the
+     * trainer's configuration on resume; only the accumulated trajectory is persisted.
+     */
+    public void setControllerState(TrainingController controller) {
+        if (controller == null) {
+            this.hasControllerState = false;
+            return;
+        }
+        this.hasControllerState = true;
+        this.controllerBestCriterion = controller.getBestCriterion();
+        this.controllerBestValLoss = controller.getBestValLoss();
+        this.controllerBestTrainLoss = controller.getBestTrainLoss();
+        this.controllerStagnantEpochs = controller.getStagnantEpochs();
+        this.controllerOverfitEpochs = controller.getOverfitEpochs();
+        this.controllerLrMultiplier = controller.getLrMultiplier();
+        this.controllerReducedLrCount = controller.getReducedLrCount();
+        this.controllerRecoveryCount = controller.getRecoveryCount();
+        this.controllerBestEpoch = controller.getBestEpoch();
+        this.controllerBestLoss = controller.getBestLoss();
+    }
+
+    public boolean hasControllerState() { return hasControllerState; }
+
+    /** Applies the persisted controller trajectory to the given controller (no-op when absent). */
+    public void restoreControllerState(TrainingController controller) {
+        if (controller == null || !hasControllerState) {
+            return;
+        }
+        controller.restoreState(controllerBestCriterion, controllerBestValLoss, controllerBestTrainLoss,
+                controllerStagnantEpochs, controllerOverfitEpochs, controllerLrMultiplier,
+                controllerReducedLrCount, controllerRecoveryCount, controllerBestEpoch, controllerBestLoss);
+    }
 }

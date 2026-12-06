@@ -137,10 +137,48 @@ public final class ForgeAutoConfigurator {
 
     /** Epochs chosen so each token is observed enough times without needless memorization. */
     public static int suggestEpochs(long usableTokens, long paramCount) {
-        // Aim for ~30M total token exposures; more epochs on tiny corpora, fewer on large.
-        long exposures = 30_000_000L;
+        // Aim for ~120M total token exposures. The earlier 30M target gave only 4 epochs
+        // on the ~7M-token OASST1 corpus, and the refinement loss was still decreasing at
+        // epoch 4 (a clear under-training signal). More exposures on tiny corpora, fewer
+        // on large; a dynamic controller should eventually replace this fixed heuristic.
+        long exposures = 120_000_000L;
         int epochs = (int) Math.round((double) exposures / Math.max(1024L, usableTokens));
         return clamp(epochs, MIN_EPOCHS, MAX_EPOCHS);
+    }
+
+    /**
+     * Suggested initial learning rate. Small transformer models converge well at
+     * {@code 1e-3}; larger models require a lower rate for stability. This is the starting
+     * point of the cosine/warmup schedule and is further reduced adaptively by the dynamic
+     * training controller.
+     */
+    public static float suggestLearningRate(long paramCount) {
+        if (paramCount <= 10_000_000L) return 1e-3f;
+        if (paramCount <= 100_000_000L) return 5e-4f;
+        return 3e-4f;
+    }
+
+    /**
+     * Suggested effective batch size (micro-batch × accumulation). Shorter sequences leave
+     * more VRAM headroom, so the batch scales inversely with sequence length (attention
+     * memory is O(seqLen²)). Returns a power-of-two-ish value in [8, 64].
+     */
+    public static int suggestBatchSize(int seqLen, long vramBytes) {
+        int batch;
+        if (seqLen <= 256) {
+            batch = 64;
+        } else if (seqLen <= 512) {
+            batch = 32;
+        } else if (seqLen <= 1024) {
+            batch = 16;
+        } else {
+            batch = 8;
+        }
+        // Constrained VRAM (< 4 GiB) forces a smaller batch.
+        if (vramBytes > 0 && vramBytes < 4L << 30) {
+            batch = Math.min(batch, 8);
+        }
+        return batch;
     }
 
     /** Exact parameter count for the produced architecture (matches EvoLlmModel / GpuTrainingEngine). */

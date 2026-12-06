@@ -78,4 +78,30 @@ public class ForgeAutoConfiguratorTest {
         // ~28x more tokens must not produce ~28x more vocab — growth is sublinear.
         assertTrue("vocab growth must be sublinear", vLarge < vSmall * 10);
     }
+
+    @Test
+    public void testLearningRateDecreasesWithModelSize() {
+        float small = ForgeAutoConfigurator.suggestLearningRate(600_000L);
+        float medium = ForgeAutoConfigurator.suggestLearningRate(50_000_000L);
+        float large = ForgeAutoConfigurator.suggestLearningRate(500_000_000L);
+        assertTrue("small models should use a moderate LR", small >= 1e-3f);
+        assertTrue("larger models must use a lower LR", large < small);
+        assertTrue("LR must decrease monotonically with size", small >= medium && medium >= large);
+    }
+
+    @Test
+    public void testBatchSizeScalesInverselyWithSeqLen() {
+        int shortSeq = ForgeAutoConfigurator.suggestBatchSize(256, 16L * 1024 * 1024 * 1024);
+        int longSeq = ForgeAutoConfigurator.suggestBatchSize(2048, 16L * 1024 * 1024 * 1024);
+        assertTrue("shorter sequences must allow a larger batch", shortSeq >= longSeq);
+        assertTrue("batch must be positive", shortSeq > 0 && longSeq > 0);
+    }
+
+    @Test
+    public void testConstrainedVramReducesBatch() {
+        int ample = ForgeAutoConfigurator.suggestBatchSize(256, 16L * 1024 * 1024 * 1024);
+        int constrained = ForgeAutoConfigurator.suggestBatchSize(256, 2L * 1024 * 1024 * 1024);
+        assertTrue("constrained VRAM must reduce the batch", constrained <= ample);
+        assertTrue("constrained batch must be at least 8", constrained >= 8);
+    }
 }

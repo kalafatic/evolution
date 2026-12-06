@@ -70,6 +70,12 @@ import eu.kalafatic.evolution.forge.controller.service.gpu.CudaDeviceGpuVramInsp
 import eu.kalafatic.evolution.forge.controller.service.gpu.FallbackGpuVramInspector;
 import eu.kalafatic.evolution.forge.controller.service.gpu.TrainingMemoryRequest;
 import eu.kalafatic.evolution.forge.controller.service.impl.ForgeAutoConfigurator;
+import eu.kalafatic.evolution.forge.controller.service.impl.CandidateConfig;
+import eu.kalafatic.evolution.forge.controller.service.impl.SuccessiveHalvingSearch;
+import eu.kalafatic.evolution.forge.controller.service.impl.ForgeExperimentStore;
+import eu.kalafatic.evolution.forge.trainer.api.TrainingController;
+import eu.kalafatic.evolution.forge.trainer.api.TrainingCheckpoint;
+import eu.kalafatic.evolution.forge.trainer.api.TrainingResult;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingWorkloadPlan;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingWorkloadPlanner;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingCalibrationResult;
@@ -919,7 +925,24 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			candidates = (List<LlmConfig>) context.getMetadata().get("forge_candidates");
 		}
 
-		for (int gen = startGen; gen <= generations; gen++) {
+		// AUTO mode runs the autonomous multi-candidate search (screening → promotion →
+		// refinement → final selection) instead of the single-candidate evolution loop. The
+		// search executes real training through the production GPU/CPU runners.
+		boolean autoSearchDone = false;
+		if (autoConfig != null && !forceSolution) {
+			context.log("[FORGE-PIPELINE] AUTO mode: invoking autonomous multi-candidate search.");
+			CandidateResult searchWinner = runAutonomousCandidateSearch(cleanCorpus, normSamples, autoConfig, modelSource);
+			if (searchWinner != null) {
+				overallWinner = searchWinner;
+				autoSearchDone = true;
+				context.log("[FORGE][SEARCH] Autonomous search selected winner " + searchWinner.config
+						+ " (loss " + String.format("%.4f", searchWinner.loss) + ")");
+			} else {
+				context.log("[FORGE][SEARCH] Autonomous search produced no usable candidate; falling back to single-candidate flow.");
+			}
+		}
+
+		for (int gen = startGen; gen <= generations && !autoSearchDone; gen++) {
 			long genStartTime = System.currentTimeMillis();
 			context.log("[FORGE] --- GENERATION " + gen + " ---");
 			if (mainTelemetry != null) {
@@ -1437,9 +1460,23 @@ public class LLMDarwinEngine extends ADarwinEngine {
 
 		int finalEpochs = forceSolution ? 1 : (hasGpu ? overallWinner.config.epochs : Math.min(3, Math.max(1, overallWinner.config.epochs)));
 		long finalEstimatedTokens = (long) samples.size() * finalSeqLen * finalEpochs;
-		int microBatchSize = 4;
-		int accumulationSteps = 4;
-		int effectiveBatch = microBatchSize * accumulationSteps;
+		// In AUTO mode the effective batch size is derived from sequence length and VRAM
+		// (shorter sequences allow a larger batch); an explicit preset uses the fixed 16.
+		int effectiveBatch;
+		int microBatchSize;
+		int accumulationSteps;
+		if (autoConfig != null && hasGpu) {
+			effectiveBatch = ForgeAutoConfigurator.suggestBatchSize(finalSeqLen, Runtime.getRuntime().maxMemory());
+			// Split the effective batch into micro-batch × accumulation (accumulation ≤ 4
+			// keeps memory bounded while preserving the mean-per-token gradient).
+			accumulationSteps = Math.min(4, effectiveBatch);
+			microBatchSize = Math.max(1, effectiveBatch / accumulationSteps);
+			effectiveBatch = microBatchSize * accumulationSteps;
+		} else {
+			microBatchSize = 4;
+			accumulationSteps = 4;
+			effectiveBatch = microBatchSize * accumulationSteps;
+		}
 		// The trainers apply a validation split internally. Compute the authoritative plan
 		// on the SAME split (10%) so planned == executed optimizer steps; this was the
 		// source of the previous 300-planned vs 270-executed discrepancy.
@@ -1504,6 +1541,25 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				gpu.setMicroBatchSize(microBatchSize);
 				gpu.setAccumulationSteps(accumulationSteps);
 				gpu.setValidationSplitRatio(refineValRatio);
+				// In AUTO mode the initial learning rate is derived from the model size;
+				// an explicit preset keeps the default 1e-3 schedule.
+				if (autoConfig != null) {
+					gpu.setInitialLearningRate(ForgeAutoConfigurator.suggestLearningRate(refineParamCount));
+				}
+				// Dynamic training controller applies only in AUTO mode: patience-based early
+				// stopping, adaptive learning-rate reduction on stagnation, and divergence
+				// recovery. An explicit preset keeps its fixed epoch count and fixed LR
+				// schedule for backward compatibility.
+				if (autoConfig != null) {
+					gpu.setEarlyStoppingEnabled(true);
+					gpu.setEarlyStoppingPatience(3);
+					gpu.setEarlyStoppingMinDelta(0.0005);
+					gpu.setAdaptiveLrEnabled(true);
+					gpu.setDivergenceFactor(2.0);
+				} else {
+					gpu.setEarlyStoppingEnabled(false);
+					gpu.setAdaptiveLrEnabled(false);
+				}
 				// Register GPU telemetry so the Forge page / Training Monitor receives the
 				// same live metrics as a CPU run (the previous GPU path published nothing).
 				eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager fsm =
@@ -1524,10 +1580,24 @@ public class LLMDarwinEngine extends ADarwinEngine {
 							logMemory("refinement-epoch-" + epoch);
 							checkGpuMemoryPressure("refinement-epoch-" + epoch);
 						}
+
+						@Override
+						public void onEarlyStopping(int epoch, int bestEpoch, double bestLoss, String reason) {
+							context.log("[FORGE][EARLY-STOP] Refinement stopped at epoch " + epoch
+									+ " (best epoch " + bestEpoch + ", loss " + String.format("%.4f", bestLoss) + "): " + reason);
+						}
 					});
 					logMemory("refinement-start");
 					gpu.train(samples, finalEpochs);
 					logMemory("refinement-end");
+					if (gpu.getEarlyStopReason() != null) {
+						context.log("[FORGE][EARLY-STOP] Dynamic training stopped: " + gpu.getEarlyStopReason()
+								+ " (trained " + gpu.getEpochsTrained() + " epochs, best epoch " + gpu.getBestEpoch() + ")");
+					}
+					if (gpu.getReducedLrCount() > 0 || gpu.getRecoveryCount() > 0) {
+						context.log("[FORGE][DYNAMIC-CONTROLLER] LR reductions=" + gpu.getReducedLrCount()
+								+ " divergence recoveries=" + gpu.getRecoveryCount());
+					}
 				} finally {
 					fsm.unregisterActiveTrainer(context.getSessionId());
 				}
@@ -1852,7 +1922,19 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				}
 			} catch (Exception ex) {
 				context.log("[FORGE] Warning: Querying the registered custom EVO model failed: " + ex.getMessage());
-				if ("PASS".equals(validationVerdict)) {
+				String errMsg = ex.getMessage() != null ? ex.getMessage().toLowerCase() : "";
+				// "token repeat limit reached" / "prediction aborted" is the signature of a
+				// degenerate model stuck in a repetitive token loop — a real generation
+				// defect, not merely an inability to run validation.
+				if (errMsg.contains("repeat") || errMsg.contains("prediction aborted")) {
+					validationVerdict = "FAILED";
+					if (!validationFailureReasons.isEmpty()) {
+						validationFailureReasons += "; ";
+					}
+					validationFailureReasons += "repetitive output (generation aborted: token repeat limit reached)";
+					context.log("[FORGE][VALIDATION] FAILED — " + validationFailureReasons
+							+ ". The model is not a functional language model.");
+				} else if ("PASS".equals(validationVerdict)) {
 					validationVerdict = "NOT_VALIDATED";
 				}
 			}
@@ -2540,6 +2622,351 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			model = null;
 			trainer = null;
 			releaseGpuAdmissionLease();
+		}
+	}
+
+	/**
+	 * Production AUTO multi-candidate search: generates candidate configurations from the
+	 * AUTO-derived base, screens them, promotes the strongest, refines them, and selects the
+	 * best by validation quality. Each candidate executes real training via the existing GPU
+	 * adapter (CPU fallback), so screening is measured, not simulated.
+	 *
+	 * <p>Returns the winning candidate's trained weights and configuration, or {@code null}
+	 * when no candidate produced a usable result.</p>
+	 */
+	private CandidateResult runAutonomousCandidateSearch(String cleanCorpus,
+			List<eu.kalafatic.evolution.forge.data.api.NormalizedSample> normSamples,
+			ForgeAutoConfigurator.Config autoConfig, ForgeModelSource modelSource) {
+		List<CandidateConfig> configs = CandidateConfig.generate(autoConfig, 4);
+		context.log("[FORGE][SEARCH] Generated " + configs.size() + " candidate configurations for autonomous search.");
+
+		final Map<String, List<float[]>> weightSnapshots = new java.util.concurrent.ConcurrentHashMap<>();
+		// Per-candidate durable training state: screening captures a checkpoint; promotion
+		// resumes from it, so refinement continues the candidate's trajectory rather than
+		// restarting from a fresh random model. The map is a run-local cache over the
+		// durable ForgeExperimentStore (checkpoints survive application restart).
+		final Map<String, TrainingCheckpoint> candidateCheckpoints = new java.util.concurrent.ConcurrentHashMap<>();
+
+		// Durable per-experiment storage rooted under the workspace forge-output directory.
+		final String datasetFingerprint = Integer.toHexString(cleanCorpus.hashCode());
+		final ForgeExperimentStore store = new ForgeExperimentStore(resolveForgeExperimentsRoot());
+		final String experimentId;
+		try {
+			JSONObject baseConfigJson = new JSONObject();
+			baseConfigJson.put("vocabSize", autoConfig.vocabSize);
+			baseConfigJson.put("dModel", autoConfig.dModel);
+			baseConfigJson.put("numHeads", autoConfig.numHeads);
+			baseConfigJson.put("numBlocks", autoConfig.numBlocks);
+			baseConfigJson.put("dff", autoConfig.dff);
+			baseConfigJson.put("maxSeqLen", autoConfig.maxSeqLen);
+			baseConfigJson.put("epochs", autoConfig.epochs);
+			baseConfigJson.put("paramCount", autoConfig.paramCount);
+			experimentId = store.resumeOrCreateExperiment(datasetFingerprint, baseConfigJson);
+			context.log("[FORGE][SEARCH] Durable experiment " + experimentId
+					+ " (root=" + store.root() + ")");
+		} catch (Exception e) {
+			context.log("[FORGE][SEARCH] Durable experiment store unavailable (" + e.getMessage()
+					+ "); continuing with in-memory checkpoints only.");
+			SuccessiveHalvingSearch.CandidateRunner fallbackRunner = new SuccessiveHalvingSearch.CandidateRunner() {
+				@Override
+				public SuccessiveHalvingSearch.CandidateMetrics run(CandidateConfig config, int epochs) {
+					return trainCandidateForSearch(config, epochs, cleanCorpus, normSamples, modelSource,
+							weightSnapshots, candidateCheckpoints, null, null);
+				}
+			};
+			return finishAutonomousSearch(configs, fallbackRunner, weightSnapshots);
+		}
+
+		final String expId = experimentId;
+		SuccessiveHalvingSearch.CandidateRunner runner = new SuccessiveHalvingSearch.CandidateRunner() {
+			@Override
+			public SuccessiveHalvingSearch.CandidateMetrics run(CandidateConfig config, int epochs) {
+				return trainCandidateForSearch(config, epochs, cleanCorpus, normSamples, modelSource,
+						weightSnapshots, candidateCheckpoints, store, expId);
+			}
+		};
+
+		CandidateResult winner = finishAutonomousSearch(configs, runner, weightSnapshots);
+		try {
+			if (winner != null) {
+				store.markExperimentComplete(expId, winner.config != null ? winner.config.toString() : null, "APPROVED", "NOT_PUBLISHED");
+			} else {
+				store.markExperimentFailed(expId, "no usable candidate produced by autonomous search");
+			}
+		} catch (Exception e) {
+			context.log("[FORGE][SEARCH] Failed to finalize durable experiment metadata: " + e.getMessage());
+		}
+		return winner;
+	}
+
+	/**
+	 * Runs the search and builds the winning {@link CandidateResult} from the runner's
+	 * reported metrics and the captured weight snapshots.
+	 */
+	private CandidateResult finishAutonomousSearch(List<CandidateConfig> configs,
+			SuccessiveHalvingSearch.CandidateRunner runner,
+			Map<String, List<float[]>> weightSnapshots) {
+		SuccessiveHalvingSearch search = new SuccessiveHalvingSearch(1, 2, 2);
+		SuccessiveHalvingSearch.SearchResult result = search.search(configs, runner);
+		if (result.winner == null) {
+			context.log("[FORGE][SEARCH] Autonomous search produced no usable candidate: " + result.reason);
+			return null;
+		}
+
+		List<float[]> winnerWeights = weightSnapshots.get(result.winner.signature());
+		context.log("[FORGE][SEARCH] Selected candidate " + result.winner.signature()
+				+ " (" + result.winner + ") with validation criterion "
+				+ String.format("%.4f", result.winnerMetrics.criterion()) + " — " + result.reason);
+
+		return new CandidateResult("auto-search-winner",
+				new LlmConfig(result.winner.vocabSize, result.winner.dModel, result.winner.numHeads,
+						result.winner.numBlocks, result.winner.dff, result.winner.maxSeqLen, result.winner.epochs),
+				result.winnerMetrics.criterion(),
+				ForgeAutoConfigurator.countParameters(result.winner.vocabSize, result.winner.dModel,
+						result.winner.numHeads, result.winner.numBlocks, result.winner.dff),
+				0L, result.winnerMetrics.criterion(), false, null, winnerWeights);
+	}
+
+	/** Resolves the durable experiments root under the workspace forge-output directory. */
+	private Path resolveForgeExperimentsRoot() {
+		File workspaceDir;
+		String workspacePathStr = ProjectModelManager.getWorkspacePath();
+		if (workspacePathStr != null && !workspacePathStr.isEmpty()) {
+			workspaceDir = new File(workspacePathStr);
+		} else {
+			workspaceDir = context.getProjectRoot();
+		}
+		return workspaceDir.toPath().resolve("forge-output").resolve("experiments");
+	}
+
+	/**
+	 * Trains a single candidate for the given epoch budget using the existing GPU adapter
+	 * (with CPU fallback), capturing the trained weights for later promotion/selection.
+	 */
+	private SuccessiveHalvingSearch.CandidateMetrics trainCandidateForSearch(CandidateConfig config, int epochs,
+			String cleanCorpus, List<eu.kalafatic.evolution.forge.data.api.NormalizedSample> normSamples,
+			ForgeModelSource modelSource, Map<String, List<float[]>> weightSnapshots,
+			Map<String, TrainingCheckpoint> candidateCheckpoints,
+			ForgeExperimentStore store, String experimentId) {
+		SimpleBPETokenizer tokenizer = getOrCreateCachedTokenizer(cleanCorpus, config.vocabSize, modelSource);
+		int seqLen = Math.min(256, config.maxSeqLen);
+		int maxSamples = 500;
+		String cacheKey = config.vocabSize + "_" + seqLen + "_" + maxSamples;
+		List<eu.kalafatic.evolution.forge.data.api.TrainingSample> samples = cachedCandidateSamples.get(cacheKey);
+		if (samples == null || samples.isEmpty()) {
+			DatasetBuilder db = new DatasetBuilder();
+			if (normSamples != null && !normSamples.isEmpty()) {
+				samples = db.buildTrainingSamples(normSamples, tokenizer, seqLen, maxSamples);
+			} else {
+				List<Integer> allTokens = getOrCreateEncodedCorpus(tokenizer, cleanCorpus);
+				int stride = Math.max(1, seqLen / 2);
+				List<DatasetBuilder.Sample> sliding = db.buildSlidingWindow(allTokens, seqLen, stride, maxSamples);
+				samples = new ArrayList<>();
+				for (DatasetBuilder.Sample s : sliding) {
+					int len = s.input.size();
+					int[] ids = new int[len], labels = new int[len];
+					boolean[] mask = new boolean[len];
+					float[] att = new float[len];
+					for (int i = 0; i < len; i++) {
+						ids[i] = s.input.get(i);
+						labels[i] = (i + 1 < len) ? s.input.get(i + 1) : (s.target != null ? s.target : s.input.get(i));
+						mask[i] = true;
+						att[i] = 1.0f;
+					}
+					samples.add(new eu.kalafatic.evolution.forge.data.api.TrainingSample(ids, labels, mask, att));
+					if (samples.size() >= maxSamples) break;
+				}
+			}
+			cachedCandidateSamples.put(cacheKey, new ArrayList<>(samples));
+		}
+
+		if (samples == null || samples.isEmpty()) {
+			return new SuccessiveHalvingSearch.CandidateMetrics(Double.NaN, Double.NaN, epochs, 0, 0, true, false, "no samples");
+		}
+
+		int total = samples.size();
+		int trainCount = (int) (total * 0.8);
+		if (trainCount <= 0 && total > 0) trainCount = total;
+		List<eu.kalafatic.evolution.forge.data.api.TrainingSample> trainSamples =
+				new ArrayList<>(samples.subList(0, trainCount));
+		List<eu.kalafatic.evolution.forge.data.api.TrainingSample> valSamples =
+				new ArrayList<>(samples.subList(trainCount, total));
+
+		int actualVocabSize = tokenizer.compactToRealVocabulary();
+		EvoLlmModel model = new EvoLlmModel(actualVocabSize, config.dModel, config.numHeads, config.numBlocks, config.dff, seqLen);
+
+		// Genuine promotion/resume: screening starts fresh; refinement restores the
+		// candidate's complete training state (weights + AdamW moments + step + LR +
+		// TrainingController state) from its own screening checkpoint instead of
+		// re-initialising a random model. The checkpoint is read from the run-local cache,
+		// falling back to the durable experiment store so a restart can resume.
+		final String datasetFingerprint = Integer.toHexString(cleanCorpus.hashCode());
+		final String candidateId = config.signature();
+		TrainingCheckpoint prior = candidateCheckpoints.get(candidateId);
+		boolean resuming = prior != null;
+		if (!resuming && store != null && experimentId != null) {
+			try {
+				prior = store.loadCheckpoint(experimentId, candidateId, ForgeExperimentStore.Phase.REFINEMENT, ForgeExperimentStore.CheckpointKind.LATEST);
+				if (prior == null) {
+					prior = store.loadCheckpoint(experimentId, candidateId, ForgeExperimentStore.Phase.SCREENING, ForgeExperimentStore.CheckpointKind.LATEST);
+				}
+				if (prior != null) {
+					resuming = true;
+					candidateCheckpoints.put(candidateId, prior);
+				}
+			} catch (Exception e) {
+				context.log("[FORGE][SEARCH] Failed to load durable checkpoint for " + candidateId + ": " + e.getMessage());
+			}
+		}
+
+		// Refinement continues the candidate's trajectory: the epoch budget is ADDITIVE on
+		// top of the screening-completed epochs, so a promoted candidate trains
+		// (completed + budget) total epochs rather than restarting at budget epochs.
+		final int totalEpochTarget = resuming
+				? prior.getCompletedEpochs() + Math.max(1, epochs)
+				: Math.max(1, epochs);
+
+		double trainLoss = Double.NaN, valLoss = Double.NaN;
+		boolean diverged = false, overfit = false;
+		String stopReason = null;
+		long steps = 0, tokens = 0;
+		boolean trained = false;
+		try {
+			TrainingDevice device = admitTrainingDevice("candidate-" + config.signature(), config.vocabSize,
+					config.dModel, config.numBlocks, config.numHeads, config.dff, seqLen, config.effectiveBatch);
+			eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager fsm =
+					eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager.getInstance();
+			if (device == TrainingDevice.CUDA) {
+				GpuTrainingAdapter gpu = new GpuTrainingAdapter(model);
+				int micro = Math.max(1, config.effectiveBatch / config.accumulationSteps);
+				gpu.setMicroBatchSize(micro);
+				gpu.setAccumulationSteps(config.accumulationSteps);
+				gpu.setValidationSplitRatio(0.0f); // already split above
+				gpu.setInitialLearningRate(config.learningRate);
+				gpu.setEarlyStoppingEnabled(false);
+				gpu.setCaptureCheckpointEnabled(true);
+				if (resuming) {
+					gpu.setResumeCheckpoint(prior);
+				}
+				fsm.registerActiveGpuTrainer(context.getSessionId(), gpu, false);
+				try {
+					gpu.train(trainSamples, totalEpochTarget);
+				} finally {
+					fsm.unregisterActiveTrainer(context.getSessionId());
+				}
+				if (gpu.getLossHistory().isEmpty()) {
+					return new SuccessiveHalvingSearch.CandidateMetrics(Double.NaN, Double.NaN, epochs, 0, 0, true, false, "no loss history");
+				}
+				trainLoss = gpu.getLossHistory().get(gpu.getLossHistory().size() - 1);
+				valLoss = !valSamples.isEmpty() ? gpu.evaluateValidation(valSamples) : Double.NaN;
+				steps = gpu.getOptimizerStepsExecuted();
+				overfit = gpu.isOverfitDetected();
+				stopReason = gpu.getEarlyStopReason();
+				trained = true;
+				// Capture the candidate's complete checkpoint for promotion/resume.
+				if (!diverged && Double.isFinite(trainLoss)) {
+					TrainingCheckpoint cp = gpu.captureCheckpoint(candidateId, "auto-search",
+							gpu.getEpochsTrained(), (float) trainLoss, (float) valLoss,
+							datasetFingerprint, tokenizer.getVocab());
+					candidateCheckpoints.put(candidateId, cp);
+					persistCandidateCheckpoint(store, experimentId, candidateId, resuming, cp, config);
+				}
+			} else {
+				EvoLlmTrainer trainer = new EvoLlmTrainer(model);
+				trainer.setValidationSplitRatio(0.0f);
+				trainer.setLearningRate(config.learningRate);
+				trainer.setTrainingController(TrainingController.fixed());
+				if (resuming) {
+					trainer.setResumeCheckpoint(prior);
+				}
+				trainer.train(trainSamples, totalEpochTarget);
+				if (trainer.getLossHistory().isEmpty()) {
+					return new SuccessiveHalvingSearch.CandidateMetrics(Double.NaN, Double.NaN, epochs, 0, 0, true, false, "no loss history");
+				}
+				trainLoss = trainer.getLossHistory().get(trainer.getLossHistory().size() - 1);
+				valLoss = !valSamples.isEmpty() ? trainer.evaluateValidation(valSamples) : Double.NaN;
+				trained = true;
+				if (!diverged && Double.isFinite(trainLoss)) {
+					TrainingResult tr = trainer.getLastTrainingResult();
+					TrainingCheckpoint cp = trainer.captureCheckpoint(candidateId, "auto-search",
+							tr != null ? tr.getCompletedEpochs() : epochs, (float) trainLoss, (float) valLoss,
+							datasetFingerprint, tokenizer.getVocab());
+					candidateCheckpoints.put(candidateId, cp);
+					persistCandidateCheckpoint(store, experimentId, candidateId, resuming, cp, config);
+				}
+			}
+
+			if (!Double.isFinite(trainLoss)) {
+				diverged = true;
+				stopReason = "non-finite training loss";
+			} else if (!Double.isFinite(valLoss) && !valSamples.isEmpty()) {
+				diverged = true;
+				stopReason = "non-finite validation loss";
+			}
+		} catch (RuntimeException ex) {
+			diverged = true;
+			stopReason = ex.getMessage();
+		} finally {
+			releaseGpuAdmissionLease();
+		}
+
+		if (trained && !diverged) {
+			List<float[]> snap = new ArrayList<>();
+			for (Tensor p : model.parameters()) {
+				float[] d = p.getData();
+				float[] c = new float[d.length];
+				System.arraycopy(d, 0, c, 0, d.length);
+				snap.add(c);
+			}
+			weightSnapshots.put(config.signature(), snap);
+		}
+
+		for (eu.kalafatic.evolution.forge.data.api.TrainingSample s : trainSamples) tokens += s.inputIds.length;
+		return new SuccessiveHalvingSearch.CandidateMetrics(trainLoss, valLoss, epochs, steps, tokens,
+				diverged, overfit, stopReason);
+	}
+
+	/**
+	 * Persists a candidate's captured checkpoint to the durable experiment store, binding it
+	 * to the experiment + candidate identity and recording the candidate lifecycle state.
+	 * Checkpoint write precedes metadata update inside {@link ForgeExperimentStore}, so a
+	 * candidate is never marked SCREENED/REFINED before its checkpoint is durable. No-op when
+	 * no store is configured (degraded in-memory-only mode).
+	 */
+	private void persistCandidateCheckpoint(ForgeExperimentStore store, String experimentId,
+			String candidateId, boolean resuming, TrainingCheckpoint cp, CandidateConfig config) {
+		if (store == null || experimentId == null || cp == null) {
+			return;
+		}
+		ForgeExperimentStore.Phase phase = resuming
+				? ForgeExperimentStore.Phase.REFINEMENT : ForgeExperimentStore.Phase.SCREENING;
+		JSONObject cfg = new JSONObject();
+		cfg.put("vocabSize", config.vocabSize);
+		cfg.put("dModel", config.dModel);
+		cfg.put("numHeads", config.numHeads);
+		cfg.put("numBlocks", config.numBlocks);
+		cfg.put("dff", config.dff);
+		cfg.put("maxSeqLen", config.maxSeqLen);
+		cfg.put("learningRate", config.learningRate);
+		cfg.put("effectiveBatch", config.effectiveBatch);
+		cfg.put("accumulationSteps", config.accumulationSteps);
+		cfg.put("weightDecay", config.weightDecay);
+		cfg.put("clipFactor", config.clipFactor);
+		try {
+			store.saveCheckpoint(experimentId, candidateId, phase, ForgeExperimentStore.CheckpointKind.LATEST,
+					cp, candidateId, cfg);
+			// Best == latest at phase end: the controller's best-epoch decision state is
+			// captured inside the checkpoint's controller trailer; the end-of-phase weights
+			// are the best-so-far for that phase. Distinguishing the two keeps the layout
+			// ready for a future best-epoch-only artifact without changing the format.
+			store.saveCheckpoint(experimentId, candidateId, phase, ForgeExperimentStore.CheckpointKind.BEST,
+					cp, candidateId, cfg);
+			store.markCandidateState(experimentId, candidateId,
+					resuming ? ForgeExperimentStore.CandidateState.REFINED
+							: ForgeExperimentStore.CandidateState.SCREENED,
+					null);
+		} catch (Exception e) {
+			context.log("[FORGE][SEARCH] Failed to persist durable checkpoint for " + candidateId + ": " + e.getMessage());
 		}
 	}
 

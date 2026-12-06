@@ -330,6 +330,13 @@ public final class GpuTrainingEngine {
         public float beta2 = 0.95f;
         public float eps = 1e-8f;
         public float maxGradNorm = 1.0f;
+        /**
+         * Adaptive gradient-clipping factor. When {@code > 0}, the clip threshold is a
+         * multiple of an exponential moving average of the observed global gradient norm
+         * (so it adapts to the actual gradient scale instead of a fixed 1.0). A value of
+         * {@code 0} disables adaptive clipping and uses the fixed {@link #maxGradNorm}.
+         */
+        public float clipFactor = 4.0f;
         public int epochs = 3;
         public long seed = 42L;
 
@@ -822,6 +829,11 @@ public final class GpuTrainingEngine {
         private int stepCount = 0;
         private boolean closed = false;
         private float currentLr;
+        // Adaptive gradient-clipping state: an EMA of the global gradient norm and the
+        // effective clip threshold applied last step (for observability).
+        private float runningGradNorm = -1.0f;
+        private float lastGradNorm = -1.0f;
+        private float lastClipThreshold = -1.0f;
 
         public Session(Config cfg) {
             this.cfg = cfg;
@@ -1161,7 +1173,33 @@ public final class GpuTrainingEngine {
             float[] nb = new float[1];
             dev.memcpyDtoH(nb, dNorm);
             float globalNorm = (float) Math.sqrt(nb[0]);
-            float clipScale = (cfg.maxGradNorm > 0 && globalNorm > cfg.maxGradNorm) ? (cfg.maxGradNorm / globalNorm) : 1.0f;
+            lastGradNorm = globalNorm;
+
+            // Adaptive gradient clipping: clip at `clipFactor × EMA(globalNorm)`, so the
+            // threshold tracks the actual gradient scale instead of a fixed 1.0. The EMA is
+            // seeded from the first observed norm; NaN/Inf norms fall back to no clipping
+            // (the caller detects non-finite loss/gradients separately).
+            float clipScale;
+            if (Float.isNaN(globalNorm) || Float.isInfinite(globalNorm)) {
+                clipScale = 1.0f;
+                lastClipThreshold = -1.0f;
+            } else if (cfg.clipFactor > 0.0f) {
+                if (runningGradNorm < 0.0f || stepCount == 1) {
+                    runningGradNorm = globalNorm;
+                } else {
+                    // Slow EMA (decay 0.99) tracks the *stable* gradient scale; a sudden
+                    // spike barely moves it, so the spike is clipped back to the threshold.
+                    runningGradNorm = runningGradNorm * 0.99f + globalNorm * 0.01f;
+                }
+                float threshold = cfg.clipFactor * Math.max(runningGradNorm, 1e-6f);
+                lastClipThreshold = threshold;
+                clipScale = globalNorm > threshold ? threshold / globalNorm : 1.0f;
+            } else {
+                lastClipThreshold = cfg.maxGradNorm;
+                clipScale = (cfg.maxGradNorm > 0 && globalNorm > cfg.maxGradNorm)
+                        ? (cfg.maxGradNorm / globalNorm) : 1.0f;
+            }
+
             float bias1 = 1.0f - (float) Math.pow(cfg.beta1, stepCount);
             float bias2 = 1.0f - (float) Math.pow(cfg.beta2, stepCount);
             mod.function("adamw").launch(totalParams, List.of(dW, dGrad, dM, dV, dDecayMask,
@@ -1169,6 +1207,12 @@ public final class GpuTrainingEngine {
             zero(dev, mod, dGrad, totalParams);
             dev.free(dNorm);
         }
+
+        /** Global gradient norm observed at the last optimizer step (or -1 before any step). */
+        public float getLastGradNorm() { return lastGradNorm; }
+
+        /** Effective clip threshold applied at the last optimizer step (or -1). */
+        public float getLastClipThreshold() { return lastClipThreshold; }
 
         @Override
         public void close() {

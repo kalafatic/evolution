@@ -10,6 +10,7 @@ import eu.kalafatic.evolution.forge.model.llm.ModelParameters;
 import eu.kalafatic.evolution.forge.trainer.api.LossReduction;
 import eu.kalafatic.evolution.forge.trainer.api.TerminationReason;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingCheckpoint;
+import eu.kalafatic.evolution.forge.trainer.api.TrainingController;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingResult;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingTerminationStatus;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingWorkloadPlan;
@@ -71,6 +72,15 @@ public class EvoLlmTrainer {
          * Default is a no-op so existing consumers are unaffected.
          */
         default void onSkippedBatch(long cumulativeSkipped, String reason) {}
+
+        /**
+         * Invoked when patience-based early stopping terminates the run before the
+         * configured maximum epoch count. {@code epoch} is the 1-based epoch at which
+         * training stopped, {@code bestEpoch} the epoch with the lowest validation/train
+         * loss, {@code bestLoss} that loss, and {@code reason} a human-readable cause.
+         * Default is a no-op so existing consumers are unaffected.
+         */
+        default void onEarlyStopping(int epoch, int bestEpoch, double bestLoss, String reason) {}
     }
 
     public enum TrainingProfile {
@@ -108,6 +118,16 @@ public class EvoLlmTrainer {
     private int accumulationSteps = 2;
     private long baseSeed = 42L;
     private int configuredWarmupSteps = -1;
+
+    // Shared training controller (identical decision engine to the GPU GpuTrainingAdapter).
+    // When null, a default AUTO controller is created per run; callers may inject one for
+    // explicit parity or fixed-epoch behavior.
+    private TrainingController trainingController;
+
+    // The controller actually used by the most recent train() run (the injected one, or
+    // the fresh default created when none was injected). Used by captureCheckpoint() to
+    // persist the controller's accumulated decision state.
+    private TrainingController activeController;
 
     private LossReduction lossReduction = LossReduction.MEAN_PER_TOKEN;
     private final List<ProgressListener> progressListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
@@ -194,6 +214,14 @@ public class EvoLlmTrainer {
 
     public void setEarlyStoppingEnabled(boolean enabled) { this.earlyStoppingEnabled = enabled; }
     public boolean isEarlyStoppingEnabled() { return earlyStoppingEnabled; }
+
+    /**
+     * Injects the shared {@link TrainingController}. When {@code null} (default), a fresh
+     * default-AUTO controller is created for each run. Passing {@link TrainingController#fixed()}
+     * gives fixed-epoch behavior identical to the GPU adapter's explicit-preset path.
+     */
+    public void setTrainingController(TrainingController controller) { this.trainingController = controller; }
+    public TrainingController getTrainingController() { return trainingController; }
 
     public void setTargetLossThreshold(float threshold) { this.targetLossThreshold = threshold; }
     public float getTargetLossThreshold() { return targetLossThreshold; }
@@ -311,6 +339,22 @@ public class EvoLlmTrainer {
         return true;
     }
 
+    /** Captures the current model weights as the best checkpoint (used by the shared controller). */
+    private void captureBestCheckpoint() {
+        List<Tensor> params = model.parameters();
+        if (bestCheckpointWeights == null) {
+            bestCheckpointWeights = new ArrayList<>(params.size());
+            for (Tensor p : params) {
+                bestCheckpointWeights.add(p.getData().clone());
+            }
+        } else {
+            for (int i = 0; i < params.size(); i++) {
+                System.arraycopy(params.get(i).getData(), 0,
+                        bestCheckpointWeights.get(i), 0, params.get(i).getData().length);
+            }
+        }
+    }
+
     public static String formatDuration(long ms) {
         if (ms < 0) return "0 ms";
         if (ms < 1000) return ms + " ms";
@@ -335,7 +379,7 @@ public class EvoLlmTrainer {
         long stepCount = activeOptimizer != null ? activeOptimizer.getStepCounter() : model.getTrainingState().getStep();
         float curLr = activeOptimizer != null ? activeOptimizer.getLr() : initialLr;
 
-        return TrainingCheckpoint.capture(
+        TrainingCheckpoint chk = TrainingCheckpoint.capture(
                 runId,
                 modelName,
                 model,
@@ -351,6 +395,10 @@ public class EvoLlmTrainer {
                 vocab,
                 lastProcessedTokens
         );
+        // Persist the shared controller's accumulated decision state for deterministic
+        // continuation (stagnation/overfit counters, LR multiplier, best criterion, etc.).
+        chk.setControllerState(activeController);
+        return chk;
     }
 
     private List<String> canonicalParameterNames(List<Tensor> paramList) {
@@ -571,6 +619,20 @@ public class EvoLlmTrainer {
         int consecutiveAboveBest = 0;
         double prevEpochLoss = Double.NaN;
 
+        // Shared training controller (identical to the GPU adapter's). Create a fresh
+        // default-AUTO controller when none was injected.
+        final TrainingController controller = trainingController != null
+                ? trainingController
+                : TrainingController.defaultAuto();
+        this.activeController = controller;
+
+        // Restore the controller's accumulated decision state from the resume checkpoint
+        // (stagnation/overfit counters, LR multiplier, best criterion, recovery counts),
+        // so a resumed run continues the candidate's control trajectory.
+        if (resumeCheckpoint != null) {
+            resumeCheckpoint.restoreControllerState(controller);
+        }
+
         try {
             for (int epoch = startEpoch; epoch < epochs; epoch++) {
                 if (Thread.currentThread().isInterrupted()) {
@@ -678,7 +740,8 @@ public class EvoLlmTrainer {
                     }
 
                     optStep++;
-                    float currentLr = computeScheduledLr(optStep, totalOptimizationSteps, warmupSteps);
+                    float currentLr = computeScheduledLr(optStep, totalOptimizationSteps, warmupSteps)
+                            * controller.getLrMultiplier();
                     optimizer.setLr(currentLr);
 
                     paramGroups.zeroGradAll();
@@ -797,32 +860,13 @@ public class EvoLlmTrainer {
                     break;
                 }
 
-                // Divergence detection: sudden spike or persistent degradation vs the
-                // best-seen train loss. On divergence the best checkpoint is preserved.
-                if (bestTrainLoss != Double.POSITIVE_INFINITY) {
-                    boolean persistent = avgTrainLoss > bestTrainLoss * divergenceThreshold;
-                    boolean spike = !Double.isNaN(prevEpochLoss) && prevEpochLoss > 0.0
-                            && avgTrainLoss > prevEpochLoss * suddenSpikeRatio;
-                    if (spike || persistent) {
-                        consecutiveAboveBest++;
-                    } else {
-                        consecutiveAboveBest = 0;
-                    }
-                    if (consecutiveAboveBest >= divergencePatience) {
-                        System.err.printf("[EVO Trainer] Divergence detected after epoch %d (train %.4f vs best %.4f).%n",
-                                epoch + 1, avgTrainLoss, bestTrainLoss);
-                        result.setTerminationStatus(TrainingTerminationStatus.TRAINING_FAILED);
-                        result.setTerminationReason(TerminationReason.DIVERGENCE_DETECTED);
-                        result.setModelValid(false);
-                        result.setFailureDetails("Loss diverged at epoch " + (epoch + 1) + ": train " + avgTrainLoss
-                                + " vs best " + bestTrainLoss + " (best checkpoint preserved)");
-                        break;
-                    }
+                // Shared training-controller decision (identical to the GPU adapter).
+                TrainingController.Action action = controller.observe(epoch + 1, avgTrainLoss, avgValLoss);
+                if (action == TrainingController.Action.IMPROVED) {
+                    captureBestCheckpoint();
+                } else if (action == TrainingController.Action.RECOVER_DIVERGED) {
+                    restoreBestCheckpoint();
                 }
-                if (bestTrainLoss == Double.POSITIVE_INFINITY || avgTrainLoss < bestTrainLoss) {
-                    bestTrainLoss = avgTrainLoss;
-                }
-                prevEpochLoss = avgTrainLoss;
 
                 // Per-epoch telemetry (LR, gradient norm, clipping, steps, tokens, samples).
                 result.addEpochMetrics(new TrainingResult.EpochMetrics(epoch + 1, avgTrainLoss, avgValLoss,
@@ -843,23 +887,10 @@ public class EvoLlmTrainer {
                 result.setValLoss(avgValLoss);
                 applyValidationResult(result, valSamples, avgValLoss);
 
-                // Track the best-validation checkpoint so the caller can restore the
-                // best-generalizing model rather than the final (possibly overfit) one.
+                // Track the best validation loss for reporting/restoration.
                 if (avgValLoss > 0 && avgValLoss < bestValLoss) {
                     bestValLoss = avgValLoss;
                     bestEpoch = epoch + 1;
-                    List<Tensor> params = model.parameters();
-                    if (bestCheckpointWeights == null) {
-                        bestCheckpointWeights = new ArrayList<>(params.size());
-                        for (Tensor p : params) {
-                            bestCheckpointWeights.add(p.getData().clone());
-                        }
-                    } else {
-                        for (int i = 0; i < params.size(); i++) {
-                            System.arraycopy(params.get(i).getData(), 0,
-                                    bestCheckpointWeights.get(i), 0, params.get(i).getData().length);
-                        }
-                    }
                 }
 
                 System.out.printf("[EVO Epoch %d/%d] Train Loss (NLL/token): %.4f | Val Loss (NLL/token): %s | Time: %s%n",
@@ -869,17 +900,14 @@ public class EvoLlmTrainer {
                     listener.onEpochCompleted(epoch + 1, epochs, avgTrainLoss, avgValLoss, epochDuration);
                 }
 
-                // Configured termination criteria evaluated ONLY on fully
-                // completed epochs, using the real measured losses.
-                if (earlyStoppingEnabled && targetLossThreshold < Float.POSITIVE_INFINITY) {
-                    double criterion = (valSamples != null && !valSamples.isEmpty()) ? avgValLoss : avgTrainLoss;
-                    if (criterion <= targetLossThreshold) {
-                        System.out.printf("[EVO Trainer] Early stopping criterion met after epoch %d: loss %.4f <= threshold %.4f.%n",
-                                epoch + 1, criterion, targetLossThreshold);
-                        result.setTerminationStatus(TrainingTerminationStatus.TRAINING_STOPPED);
-                        result.setTerminationReason(TerminationReason.EARLY_STOPPING_CRITERIA);
-                        break;
-                    }
+                // Controller-driven termination (overfitting / stagnation at the LR floor).
+                if (action == TrainingController.Action.STOP_OVERFIT
+                        || action == TrainingController.Action.STOP_STAGNATED) {
+                    System.out.printf("[EVO Trainer] %s after epoch %d (best %.4f at epoch %d).%n",
+                            controller.getLastReason(), epoch + 1, controller.getBestLoss(), controller.getBestEpoch());
+                    result.setTerminationStatus(TrainingTerminationStatus.TRAINING_STOPPED);
+                    result.setTerminationReason(TerminationReason.EARLY_STOPPING_CRITERIA);
+                    break;
                 }
 
                 if (timeBudgetHours < Float.POSITIVE_INFINITY) {
