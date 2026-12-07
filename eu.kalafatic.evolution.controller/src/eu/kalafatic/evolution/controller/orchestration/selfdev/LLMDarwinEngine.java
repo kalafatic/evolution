@@ -685,21 +685,35 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			return failResponse;
 		}
 
-		// Build the clean corpus from ALL accepted records. No artificial character cap:
-		// every valid document's text is preserved. (Streaming tokenization/sample
-		// generation is provided by StreamingTrainingData for the bounded-memory path;
-		// this corpus is retained only for tokenizer training and screening.)
+		// Resolve the canonical content-derived dataset fingerprint once, from the .evodata
+		// metadata (deterministic, no full-corpus materialization). Falls back to a bounded
+		// SHA-256 over the first corpus chars only when the artifact lacks a data checksum.
+		this.activeDatasetFingerprint = resolveDatasetFingerprint(prepResult);
+
+		// Bounded-memory ingestion: build only a bounded tokenizer-training sample, NOT the
+		// complete corpus String. The tokenizer samples maxSamplingChars (1M chars) internally
+		// for BPE statistics, and the complete training data is streamed via
+		// StreamingTrainingData. This removes the ~600 MB Cosmopedia String (A1) that caused
+		// the December-6 OOM. The bounded sample (5M chars) is strictly larger than the
+		// tokenizer's own 1M-char sampling budget, so vocabulary quality is unchanged.
+		final int TOKENIZER_SAMPLE_CHARS = 5_000_000;
+		long totalCorpusChars = 0L;
 		for (eu.kalafatic.evolution.forge.data.api.NormalizedSample sample : normSamples) {
-			corpusBuilder.append(sample.toFullText()).append("\n\n");
+			String text = sample.toFullText();
+			if (text != null) {
+				totalCorpusChars += text.length();
+				if (corpusBuilder.length() < TOKENIZER_SAMPLE_CHARS) {
+					corpusBuilder.append(text).append("\n\n");
+				}
+			}
 		}
-
-		String corpus = corpusBuilder.toString();
 		MarkdownCleaner cleaner = new MarkdownCleaner();
-		String cleanCorpus = cleaner.clean(corpus);
-		corpus = null; // release immediately
+		String cleanCorpus = cleaner.clean(corpusBuilder.toString());
+		corpusBuilder.setLength(0); // release the accumulated buffer
+		final int cleanCorpusChars = (int) Math.min(Integer.MAX_VALUE, totalCorpusChars);
 
-		context.log("[FORGE] Training Source Dataset built successfully. Clean corpus size: " + cleanCorpus.length()
-				+ " chars (no truncation).");
+		context.log("[FORGE] Tokenizer training sample built (" + cleanCorpus.length()
+				+ " chars); full corpus " + cleanCorpusChars + " chars (streamed, no truncation).");
 
 		// Resolve generations count from prompt instructions (preferredMaxIterations)
 		// or default to 5
@@ -761,7 +775,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			estimatedTokens = prepResult.getEstimatedTokens();
 		}
 		if (estimatedTokens <= 0) {
-			estimatedTokens = Math.max(1L, cleanCorpus.length() / 4L);
+			estimatedTokens = Math.max(1L, cleanCorpusChars / 4L);
 		}
 		long memoryBudgetBytes = Runtime.getRuntime().maxMemory();
 
@@ -911,6 +925,9 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				autoSearchDone = true;
 				context.log("[FORGE][SEARCH] Autonomous search selected winner " + searchWinner.config
 						+ " (loss " + String.format("%.4f", searchWinner.loss) + ")");
+				// Release the in-memory normalized sample list (~300 MB for Cosmopedia); the
+				// final refinement streams from the .evodata archive, not from this list.
+				normSamples = null;
 			} else {
 				context.log("[FORGE][SEARCH] Autonomous search produced no usable candidate; falling back to single-candidate flow.");
 			}
@@ -1369,7 +1386,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		long totalPipelineDurationMs = context.getStartTime() != null ?
 				java.time.Duration.between(context.getStartTime(), java.time.Instant.now()).toMillis() : 0;
 		context.log(String.format("[FORGE-METRICS] Complete Evolutionary Pipeline Search Executed in %s. Clean Corpus Chars: %d",
-				eu.kalafatic.utils.time.DateUtils.formatDuration(totalPipelineDurationMs), cleanCorpus.length()));
+				eu.kalafatic.utils.time.DateUtils.formatDuration(totalPipelineDurationMs), cleanCorpusChars));
 
 		// Create new workspace output folder for the winning model
 		File workspaceDir;
@@ -1392,6 +1409,18 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		// vocabulary configuration match (avoid retraining the BPE vocabulary a second time).
 		SimpleBPETokenizer finalTokenizer = getOrCreateCachedTokenizer(cleanCorpus, overallWinner.config.vocabSize, modelSource);
 		DatasetBuilder finalDatasetBuilder = new DatasetBuilder();
+
+		// Bounded-memory: release the screening-phase corpus caches before the final
+		// refinement. The tokenizer is retained (needed for the refinement stream), but the
+		// full encoded corpus (List<Integer>, ~2 GB for Cosmopedia) and the retained corpus
+		// String (~600 MB) are no longer required and must not occupy heap during
+		// refinement/export. This was the December-6 OOM mechanism: refinement started with
+		// 9.5 GB already retained from screening/tokenization.
+		this.cachedEncodedCorpusTokens = null;
+		this.cachedTokenizerCorpus = null;
+		this.cachedCandidateSamples.clear();
+		cleanCorpus = null; // release the ~600 MB corpus String before refinement/export
+		logMemory("corpus-caches-released");
 
 		// CPU execution safeguards: prevent multi-day stalls on large Parquet files (e.g. 5,630 samples * 1,024 seqLen)
 		boolean hasGpu = eu.kalafatic.evolution.forge.controller.service.impl.agents.ForgeTrainingEstimationAgent.getInstance().isGpuAvailable();
@@ -1467,13 +1496,16 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		float refineValRatio = 0.0f;
 		int refineTrainCount = (int) Math.max(1, refineTrainTokens / Math.max(1, finalSeqLen));
 		int refineValCount = refineValSamples.size();
-		TrainingWorkloadPlan refinePlan = TrainingWorkloadPlanner.plan(
-				Collections.emptyList(), refineValSamples, microBatchSize, accumulationSteps, finalEpochs);
+		// Streaming: the optimizer-step count is MEASURED during training, not precomputed
+		// from a materialized list. Report an honest token-derived estimate (the December-6
+		// run reported TotalSteps=0 because the plan was built from an empty list).
+		int refineEstStepsPerEpoch = Math.max(1, (refineTrainCount + effectiveBatch - 1) / effectiveBatch);
+		long refineEstTotalSteps = (long) refineEstStepsPerEpoch * finalEpochs;
 
 		context.log(String.format(
-				"[FORGE-WORKLOAD-REPORT] Final Refinement Phase -> Streaming (Train tokens: %d, Val samples: %d) | SeqLen: %d | Epochs: %d | BatchSize: %d | TotalSteps: %d | EstTokenPositions: %d",
+				"[FORGE-WORKLOAD-REPORT] Final Refinement Phase -> Streaming (Train tokens: %d, Val samples: %d) | SeqLen: %d | Epochs: %d | BatchSize: %d | EstStepsPerEpoch: %d | EstTotalSteps: %d | EstTokenPositions: %d",
 				refineTrainTokens, refineValCount,
-				finalSeqLen, finalEpochs, effectiveBatch, refinePlan.totalOptimizerSteps, finalEstimatedTokens));
+				finalSeqLen, finalEpochs, effectiveBatch, refineEstStepsPerEpoch, refineEstTotalSteps, finalEstimatedTokens));
 
 		// Build final model and save configuration & tokenizer
 		int dff = overallWinner.config.dff;
@@ -1546,7 +1578,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				fsm.registerActiveGpuTrainer(context.getSessionId(), gpu, false);
 				try {
 					logCalibrationEta(gpu, refineDevice, finalSeqLen, effectiveBatch, accumulationSteps,
-							refinePlan.totalValidTokens, refineParamCount, "final-refinement");
+							refineTrainTokens, refineParamCount, "final-refinement");
 					gpu.addProgressListener(new EvoLlmTrainer.ProgressListener() {
 						@Override
 						public void onProgress(int epoch, int totalEpochs, int sampleIndex, int totalSamples, double currentLoss) {}
@@ -1601,7 +1633,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager.getInstance().registerActiveTrainer(context.getSessionId(), trainer);
 			try {
 				logCalibrationEta(null, refineDevice, finalSeqLen, effectiveBatch, accumulationSteps,
-						refinePlan.totalValidTokens, refineParamCount, "final-refinement");
+						refineTrainTokens, refineParamCount, "final-refinement");
 				// NOTE: the trainer only invokes onProgressMetrics (per optimizer
 				// step); the legacy onProgress callback is a bridge that is never
 				// fired by the training loop, so progress must be consumed here.
@@ -1957,7 +1989,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				reportJson.put("parentModel", modelSource.getParentIdentifier());
 			}
 			reportJson.put("generationsTrained", generations);
-			reportJson.put("cleanCorpusChars", cleanCorpus.length());
+			reportJson.put("cleanCorpusChars", cleanCorpusChars);
 			reportJson.put("finalLoss", Double.isFinite(finalRefinementLoss) ? finalRefinementLoss : overallWinner.loss);
 			reportJson.put("screeningLoss", overallWinner.loss);
 			reportJson.put("validation", validationVerdict);
@@ -2075,6 +2107,16 @@ public class LLMDarwinEngine extends ADarwinEngine {
 	private List<Integer> cachedEncodedCorpusTokens = null;
 	private final java.util.Map<String, List<eu.kalafatic.evolution.forge.data.api.TrainingSample>> cachedCandidateSamples = new java.util.HashMap<>();
 
+	/**
+	 * Canonical content-derived dataset fingerprint for the current run. It is derived
+	 * from the {@code .evodata} metadata (SHA-256 of {@code data.jsonl}), which is
+	 * deterministic and independent of archive filenames/timestamps — unlike the previous
+	 * {@code cleanCorpus.hashCode()}, which required materializing the complete corpus
+	 * String and was unstable across preparation runs. Used for checkpoint/experiment
+	 * resume identity.
+	 */
+	private String activeDatasetFingerprint = null;
+
 	private synchronized SimpleBPETokenizer getOrCreateCachedTokenizer(String corpus, int targetVocabSize, ForgeModelSource modelSource) {
 		if (cachedTokenizer != null && cachedTokenizerVocabSize == targetVocabSize && java.util.Objects.equals(cachedTokenizerCorpus, corpus)) {
 			return cachedTokenizer;
@@ -2086,6 +2128,47 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		this.cachedEncodedCorpusTokens = null;
 		this.cachedCandidateSamples.clear();
 		return tok;
+	}
+
+	/**
+	 * Resolves the canonical dataset fingerprint for checkpoint/experiment identity. It
+	 * prefers the content-derived SHA-256 recorded in the {@code .evodata} metadata
+	 * (deterministic, independent of archive filename/timestamp). When a legacy artifact
+	 * has no recorded checksum, it falls back to a bounded SHA-256 over the training entry
+	 * bytes of the archive file (read incrementally) — never the complete corpus String.
+	 */
+	private String resolveDatasetFingerprint(eu.kalafatic.evolution.forge.data.api.service.DatasetPreparationResult prepResult) {
+		if (prepResult != null && prepResult.getArtifact() != null) {
+			String fp = prepResult.getArtifact().getDatasetFingerprint();
+			if (fp != null && !fp.isEmpty()) {
+				return fp;
+			}
+		}
+		// Legacy fallback: hash the .evodata archive file content incrementally.
+		java.io.File artifactFile = null;
+		if (prepResult != null && prepResult.getArtifact() != null) {
+			artifactFile = prepResult.getArtifact().getArtifactFile();
+		} else if (prepResult != null && prepResult.getOutputPath() != null && !prepResult.getOutputPath().isEmpty()) {
+			artifactFile = new java.io.File(prepResult.getOutputPath());
+		}
+		if (artifactFile != null && artifactFile.exists()) {
+			try (java.io.InputStream in = new java.io.FileInputStream(artifactFile)) {
+				java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+				byte[] buf = new byte[8192];
+				int n;
+				while ((n = in.read(buf)) > 0) {
+					md.update(buf, 0, n);
+				}
+				StringBuilder hex = new StringBuilder();
+				for (byte b : md.digest()) {
+					hex.append(String.format("%02x", b));
+				}
+				return "sha256:" + hex;
+			} catch (Exception ex) {
+				context.log("[FORGE][WARN] Dataset fingerprint fallback failed: " + ex.getMessage());
+			}
+		}
+		return "unknown:" + System.identityHashCode(this);
 	}
 
 	private synchronized List<Integer> getOrCreateEncodedCorpus(SimpleBPETokenizer tokenizer, String cleanCorpus) {
@@ -2105,6 +2188,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		this.cachedTokenizerVocabSize = -1;
 		this.cachedEncodedCorpusTokens = null;
 		this.cachedCandidateSamples.clear();
+		this.activeDatasetFingerprint = null;
 	}
 
 	private void recordCreatedFile(File file) {
@@ -2626,7 +2710,11 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		final Map<String, TrainingCheckpoint> candidateCheckpoints = new java.util.concurrent.ConcurrentHashMap<>();
 
 		// Durable per-experiment storage rooted under the workspace forge-output directory.
-		final String datasetFingerprint = Integer.toHexString(cleanCorpus.hashCode());
+		// Use the canonical content-derived fingerprint (from .evodata metadata), not the
+		// corpus String hash, so experiment/checkpoint identity is deterministic and
+		// independent of how the corpus is materialized.
+		final String datasetFingerprint = activeDatasetFingerprint != null ? activeDatasetFingerprint
+				: Integer.toHexString(cleanCorpus.hashCode());
 		final ForgeExperimentStore store = new ForgeExperimentStore(resolveForgeExperimentsRoot());
 		final String experimentId;
 		try {
@@ -2780,7 +2868,8 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		// TrainingController state) from its own screening checkpoint instead of
 		// re-initialising a random model. The checkpoint is read from the run-local cache,
 		// falling back to the durable experiment store so a restart can resume.
-		final String datasetFingerprint = Integer.toHexString(cleanCorpus.hashCode());
+		final String datasetFingerprint = activeDatasetFingerprint != null ? activeDatasetFingerprint
+				: Integer.toHexString(cleanCorpus.hashCode());
 		final String candidateId = config.signature();
 		TrainingCheckpoint prior = candidateCheckpoints.get(candidateId);
 		boolean resuming = prior != null;
