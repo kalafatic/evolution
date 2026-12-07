@@ -57,6 +57,7 @@ public class EvoDatasetArtifact {
     private String tokenizerType;
     private String tokenizerVersion;
     private int tokenizerVocabSize;
+    private String dataSha256 = null;
     private final List<String> tokenizerSpecialTokens = new ArrayList<>();
     private String loadDiagnostics = "";
 
@@ -230,43 +231,44 @@ public class EvoDatasetArtifact {
         File tempFile = new File(artifactFile.getAbsolutePath() + ".tmp");
         long fixedTimestamp = 1704067200000L; // Deterministic zip entry timestamp
 
-        long actualTrainingBytes = 0;
-        long actualValidationBytes = 0;
-
-        // Serialize payloads first so per-entry SHA-256 checksums can be recorded
-        // in metadata.json (integrity layer, format v1.1).
-        byte[] trainEntryBytes = serializeSamplesToJsonl(trainSamples);
-        byte[] valEntryBytes = serializeSamplesToJsonl(valSamples);
-        actualTrainingBytes = trainEntryBytes.length;
-        actualValidationBytes = valEntryBytes.length;
-
-        if (stats != null) {
-            stats.setTrainingBytes(actualTrainingBytes);
-            stats.setValidationBytes(actualValidationBytes);
-        }
-
-        byte[] reportEntryBytes = buildReportText().getBytes(StandardCharsets.UTF_8);
-        String trainSha256 = sha256Hex(trainEntryBytes);
-        String valSha256 = sha256Hex(valEntryBytes);
-        String reportSha256 = sha256Hex(reportEntryBytes);
-        byte[] metaEntryBytes = buildMetadataJson(trainSha256, valSha256, reportSha256,
-                actualTrainingBytes, actualValidationBytes).getBytes(StandardCharsets.UTF_8);
-
+        // Incremental serialization (A4): the data.jsonl / val_data.jsonl entries are
+        // streamed sample-by-sample into the archive while the SHA-256 digest and byte
+        // count are accumulated on the fly. No complete serialized payload (byte[]) is
+        // ever retained in JVM heap, so archive write memory is bounded independently of
+        // dataset size.
+        long actualTrainingBytes;
+        long actualValidationBytes;
+        String trainSha256;
+        String valSha256;
         try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(tempFile), StandardCharsets.UTF_8)) {
-
-            // 1. data.jsonl
+            // 1. data.jsonl (streamed)
             ZipEntry zeData = new ZipEntry("data.jsonl");
             zeData.setTime(fixedTimestamp);
             zos.putNextEntry(zeData);
-            zos.write(trainEntryBytes);
+            java.security.MessageDigest trainMd = java.security.MessageDigest.getInstance("SHA-256");
+            actualTrainingBytes = writeJsonlStreamed(zos, trainSamples, trainMd);
             zos.closeEntry();
+            trainSha256 = digestHex(trainMd);
 
-            // 2. val_data.jsonl
+            // 2. val_data.jsonl (streamed)
             ZipEntry zeVal = new ZipEntry("val_data.jsonl");
             zeVal.setTime(fixedTimestamp);
             zos.putNextEntry(zeVal);
-            zos.write(valEntryBytes);
+            java.security.MessageDigest valMd = java.security.MessageDigest.getInstance("SHA-256");
+            actualValidationBytes = writeJsonlStreamed(zos, valSamples, valMd);
             zos.closeEntry();
+            valSha256 = digestHex(valMd);
+
+            // Stats must be finalized before the report/metadata text is built, so the
+            // measured byte counts are reflected in both documents.
+            if (stats != null) {
+                stats.setTrainingBytes(actualTrainingBytes);
+                stats.setValidationBytes(actualValidationBytes);
+            }
+            byte[] reportEntryBytes = buildReportText().getBytes(StandardCharsets.UTF_8);
+            String reportSha256 = sha256Hex(reportEntryBytes);
+            byte[] metaEntryBytes = buildMetadataJson(trainSha256, valSha256, reportSha256,
+                    actualTrainingBytes, actualValidationBytes).getBytes(StandardCharsets.UTF_8);
 
             // 3. metadata.json
             ZipEntry zeMeta = new ZipEntry("metadata.json");
@@ -295,17 +297,30 @@ public class EvoDatasetArtifact {
         validateArtifact(artifactFile);
     }
 
-    private static byte[] serializeSamplesToJsonl(List<NormalizedSample> samples) {
-        try {
-            java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
-            for (NormalizedSample s : samples) {
-                byte[] lineBytes = (s.toJsonLine() + "\n").getBytes(StandardCharsets.UTF_8);
-                baos.write(lineBytes);
-            }
-            return baos.toByteArray();
-        } catch (java.io.IOException e) {
-            throw new IllegalStateException("Failed to serialize dataset samples", e);
+    /**
+     * Streams one JSONL entry (one sample per line) into the archive output stream,
+     * feeding every byte into the provided SHA-256 digest and returning the total byte
+     * count. Memory is bounded: only the current sample's serialized line is held at a
+     * time — never the complete entry.
+     */
+    private static long writeJsonlStreamed(ZipOutputStream zos, List<NormalizedSample> samples,
+                                           java.security.MessageDigest digest) throws java.io.IOException {
+        long total = 0L;
+        for (NormalizedSample s : samples) {
+            byte[] lineBytes = (s.toJsonLine() + "\n").getBytes(StandardCharsets.UTF_8);
+            zos.write(lineBytes);
+            digest.update(lineBytes);
+            total += lineBytes.length;
         }
+        return total;
+    }
+
+    private static String digestHex(java.security.MessageDigest md) {
+        StringBuilder sb = new StringBuilder();
+        for (byte b : md.digest()) {
+            sb.append(String.format("%02x", b));
+        }
+        return sb.toString();
     }
 
     private static String sha256Hex(byte[] bytes) {
@@ -405,6 +420,10 @@ public class EvoDatasetArtifact {
                         }
                     }
                 }
+                // Expose the content-derived training-entry checksum as the canonical
+                // dataset fingerprint (deterministic, full-corpus identity without
+                // requiring the complete corpus String in heap).
+                artifact.dataSha256 = entrySha256.get("data.jsonl");
 
                 JSONObject tokenizerObj = metaJson.optJSONObject("tokenizer");
                 if (tokenizerObj != null) {
@@ -853,4 +872,19 @@ public class EvoDatasetArtifact {
     }
     public long getTotalTrainTokens() { return totalTrainTokens; }
     public long getTotalValTokens() { return totalValTokens; }
+
+    /**
+     * Returns the canonical content-derived dataset fingerprint: the SHA-256 of the
+     * {@code data.jsonl} training entry recorded in {@code metadata.json}. It is
+     * deterministic (independent of archive filename/timestamps) and is derived without
+     * materializing the complete corpus in JVM heap.
+     *
+     * @return {@code "sha256:<hex>"} when available, otherwise {@code null}
+     */
+    public String getDatasetFingerprint() {
+        if (dataSha256 == null || dataSha256.isEmpty()) {
+            return null;
+        }
+        return "sha256:" + dataSha256;
+    }
 }

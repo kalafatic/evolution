@@ -20,6 +20,7 @@ import java.util.List;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -147,5 +148,47 @@ public class StreamingTrainingDataTest {
         while (it.hasNext()) { it.next(); n++; }
         assertTrue(n > 0);
         assertFalse(it.hasNext());
+    }
+
+    @Test
+    public void testDatasetFingerprintIsContentDerivedAndDeterministic() throws Exception {
+        // The canonical dataset fingerprint must be derived from the training-entry content
+        // (SHA-256 of data.jsonl), NOT from the archive filename or timestamp. The same
+        // content written to two differently-named files must produce the same fingerprint.
+        List<NormalizedSample> samples = new ArrayList<>();
+        for (int i = 0; i < 40; i++) {
+            NormalizedSample s = new NormalizedSample();
+            s.setId("fp-" + i);
+            s.setType(TrainingSampleType.TEXT);
+            s.setText("fingerprint content " + i + " alpha beta gamma delta epsilon. ");
+            samples.add(s);
+        }
+        DatasetSourceConfig config = new DatasetSourceConfig();
+        config.setSourceType("SYNTHETIC");
+        DatasetSourceStats stats = new DatasetSourceStats();
+        stats.setAcceptedRecords(samples.size());
+
+        File f1 = new File(tempFolder.getRoot(), "fp-a.evodata");
+        EvoDatasetArtifact a1 = new EvoDatasetArtifact(f1);
+        a1.save(samples, config, stats, 0.0);
+        String fp1 = EvoDatasetArtifact.load(f1).getDatasetFingerprint();
+
+        File f2 = new File(tempFolder.getRoot(), "fp-b.evodata");
+        EvoDatasetArtifact a2 = new EvoDatasetArtifact(f2);
+        a2.save(samples, config, stats, 0.0);
+        String fp2 = EvoDatasetArtifact.load(f2).getDatasetFingerprint();
+
+        assertNotNull("fingerprint must be present", fp1);
+        assertTrue("fingerprint must use the sha256: convention", fp1.startsWith("sha256:"));
+        assertEquals("same content in different files must yield the same fingerprint", fp1, fp2);
+
+        // Changing the content must change the fingerprint (content identity, not file name).
+        List<NormalizedSample> changed = new ArrayList<>(samples);
+        changed.get(0).setText("completely different content zeta eta theta. ");
+        File f3 = new File(tempFolder.getRoot(), "fp-c.evodata");
+        EvoDatasetArtifact a3 = new EvoDatasetArtifact(f3);
+        a3.save(changed, config, stats, 0.0);
+        String fp3 = EvoDatasetArtifact.load(f3).getDatasetFingerprint();
+        assertFalse("different content must yield a different fingerprint", fp1.equals(fp3));
     }
 }
