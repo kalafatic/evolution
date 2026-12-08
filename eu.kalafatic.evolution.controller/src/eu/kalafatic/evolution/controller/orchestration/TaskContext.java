@@ -30,6 +30,8 @@ public class TaskContext {
     private File projectRoot;
     private final SelfDevProtocol protocol;
     private final Map<String, String> state = new ConcurrentHashMap<>();
+    /** Upper bound on the retained in-memory log transcript (sliding window). */
+    private static final int MAX_LOG_LINES = 10_000;
     private final List<String> logs = Collections.synchronizedList(new ArrayList<>());
     private final List<LogListener> listeners = new CopyOnWriteArrayList<>();
     private final List<ApprovalListener> approvalListeners = new CopyOnWriteArrayList<>();
@@ -155,7 +157,16 @@ public class TaskContext {
 
     public void log(String message) {
         String formatted = "[" + sessionId + "] " + message;
-        logs.add(formatted);
+        // Bound the in-memory log transcript: a long-running run must not retain an
+        // unbounded string list (a heap-retention vector). The transcript keeps the most
+        // recent MAX_LOG_LINES entries; durable logging (Log/SessionLogger) is unaffected.
+        synchronized (logs) {
+            logs.add(formatted);
+            int excess = logs.size() - MAX_LOG_LINES;
+            if (excess > 0) {
+                logs.subList(0, excess).clear();
+            }
+        }
         Log.log(sessionId, formatted);
         notifyListeners(formatted);
     }

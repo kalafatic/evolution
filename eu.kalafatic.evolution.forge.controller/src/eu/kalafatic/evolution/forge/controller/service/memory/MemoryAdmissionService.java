@@ -50,6 +50,51 @@ public final class MemoryAdmissionService {
         VRAM
     }
 
+    /**
+     * Continuous memory-pressure state, ordered from least to most severe. It is the
+     * runtime signal (not a preflight boolean) that training loops poll so that an
+     * escalating pressure can trigger progressively stronger containment: log, reduce
+     * workspace, throttle, and finally stop + release + preserve the last checkpoint.
+     */
+    public enum PressureState {
+        NORMAL,
+        ELEVATED,
+        HIGH,
+        CRITICAL,
+        RECOVERY_REQUIRED;
+
+        /** True when the pressure is high enough that a long-running phase should stop. */
+        public boolean requiresStop() {
+            return this == CRITICAL || this == RECOVERY_REQUIRED;
+        }
+    }
+
+    /**
+     * An outstanding, named memory commitment held against the shared budget. Reserving a
+     * phase subtracts from the availability observed by subsequent {@link #admit} calls, so
+     * two concurrently-running expensive phases can no longer both be admitted against the
+     * same headroom. Reservations are released explicitly (and idempotently) by the phase's
+     * {@code finally} block so a failed phase cannot permanently shrink the budget.
+     */
+    public static final class Reservation {
+        public final String operation;
+        public final Domain domain;
+        public final long bytes;
+        public final long timestampMs;
+
+        Reservation(String operation, Domain domain, long bytes) {
+            this.operation = operation;
+            this.domain = domain;
+            this.bytes = Math.max(0, bytes);
+            this.timestampMs = System.currentTimeMillis();
+        }
+
+        @Override
+        public String toString() {
+            return "Reservation{op=" + operation + " domain=" + domain + " bytes=" + bytes + "}";
+        }
+    }
+
     /** Immutable result of one admission evaluation. */
     public static final class Admission {
         public final String operation;
@@ -128,11 +173,35 @@ public final class MemoryAdmissionService {
         public long heapHeadroom() {
             return heapMax > 0 ? Math.max(0, heapMax - heapUsed) : 0;
         }
+
+        /**
+         * Constructs a heap-only snapshot for deterministic pressure classification and
+         * admission tests (other domains are reported as unobservable). Production callers
+         * use {@link MemoryAdmissionService#snapshot()} instead.
+         */
+        public static Snapshot heapSnapshot(long heapUsed, long heapMax) {
+            long max = Math.max(0, heapMax);
+            long used = Math.max(0, heapUsed);
+            return new Snapshot(used, max, max, -1, -1, -1, -1, 0, 0, -1, -1, -1, false,
+                    System.currentTimeMillis());
+        }
     }
 
     private final double safetyMarginRatio;
     private final double workspaceReductionRatio;
     private final GpuVramInspector vramInspector;
+
+    /** Outstanding reservations keyed by operation name (a phase holds at most one). */
+    private final java.util.concurrent.ConcurrentHashMap<String, Reservation> reservations =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    // Heap-pressure thresholds (fraction of max heap actually in use). Heap is the primary
+    // signal because the December-8 production failure was a JVM heap exhaustion; the other
+    // domains are corroborating, never the sole trigger for a stop.
+    private static final double PRESSURE_ELEVATED = 0.60;
+    private static final double PRESSURE_HIGH = 0.75;
+    private static final double PRESSURE_CRITICAL = 0.85;
+    private static final double PRESSURE_RECOVERY = 0.95;
 
     public MemoryAdmissionService(GpuVramInspector vramInspector) {
         this(vramInspector, 0.2, 0.5);
@@ -143,6 +212,120 @@ public final class MemoryAdmissionService {
         this.vramInspector = vramInspector;
         this.safetyMarginRatio = Math.max(0.0, safetyMarginRatio);
         this.workspaceReductionRatio = Math.max(0.0, Math.min(1.0, workspaceReductionRatio));
+    }
+
+    /**
+     * Reserves {@code bytes} in {@code domain} under {@code operation}, replacing any
+     * prior reservation for the same operation. A reservation is a runtime commitment that
+     * reduces the availability observed by subsequent {@link #admit} calls; it does NOT
+     * itself admit anything (callers must still {@link #admit} first). Reserved bytes must
+     * be returned via {@link #release}.
+     */
+    public Reservation reserve(String operation, Domain domain, long bytes) {
+        Reservation r = new Reservation(operation, domain, bytes);
+        reservations.put(operation, r);
+        return r;
+    }
+
+    /** Releases (idempotently) the reservation held under {@code operation}. */
+    public void release(String operation) {
+        reservations.remove(operation);
+    }
+
+    /** Releases all outstanding reservations. */
+    public void releaseAll() {
+        reservations.clear();
+    }
+
+    /** Sum of outstanding reservations for {@code domain}. */
+    public long reservedBytes(Domain domain) {
+        long total = 0;
+        for (Reservation r : reservations.values()) {
+            if (r.domain == domain) {
+                total += r.bytes;
+            }
+        }
+        return total;
+    }
+
+    /** Snapshot of the current reservation set (defensive copy, for telemetry/tests). */
+    public java.util.List<Reservation> activeReservations() {
+        return java.util.List.copyOf(reservations.values());
+    }
+
+    /**
+     * Classifies the current heap pressure into a continuous state. Heap utilization is the
+     * primary signal; a near-exhausted heap escalates to {@link PressureState#RECOVERY_REQUIRED},
+     * which is the state that commands a training loop to stop, release and preserve the last
+     * checkpoint rather than continue into an {@link OutOfMemoryError}.
+     */
+    public PressureState assessPressure(Snapshot s) {
+        if (s == null || s.heapMax <= 0) {
+            return PressureState.NORMAL;
+        }
+        return classifyUtilization((double) s.heapUsed / (double) s.heapMax);
+    }
+
+    private static PressureState classifyUtilization(double utilization) {
+        if (utilization >= PRESSURE_RECOVERY) {
+            return PressureState.RECOVERY_REQUIRED;
+        }
+        if (utilization >= PRESSURE_CRITICAL) {
+            return PressureState.CRITICAL;
+        }
+        if (utilization >= PRESSURE_HIGH) {
+            return PressureState.HIGH;
+        }
+        if (utilization >= PRESSURE_ELEVATED) {
+            return PressureState.ELEVATED;
+        }
+        return PressureState.NORMAL;
+    }
+
+    /**
+     * Computes a defensible estimate of the JVM-heap working set for one training phase. The
+     * previous estimator (weights + 2× moments + a fixed 64 MB) ignored the dominant term —
+     * per-token activations retained for backpropagation — and therefore reported ~110 MB for
+     * a 233M-token-position refinement that actually required gigabytes. This estimator
+     * accounts for:
+     * <ul>
+     *   <li>weights ({@code paramCount × 4} bytes, float32);</li>
+     *   <li>gradients ({@code paramCount × 4} bytes);</li>
+     *   <li>optimizer moments (AdamW m+v, {@code 2 × paramCount × 4} bytes);</li>
+     *   <li>activations: {@code batch × seqLen × numBlocks × (dModel + dff)} floats retained
+     *       for the backward pass, with a matching activation-gradient term;</li>
+     *   <li>a fixed streaming-buffer/checkpoint/GC-headroom allowance.</li>
+     * </ul>
+     */
+    public static long estimateTrainingWorkingSetBytes(long paramCount, int seqLen, int batch,
+                                                       int numBlocks, int dModel, int dff) {
+        long paramBytes = paramCount * 4L;
+        long gradBytes = paramBytes;
+        long optimizerBytes = 2L * paramBytes;
+        long tokensInFlight = (long) Math.max(1, batch) * Math.max(1, seqLen);
+        long perTokenActivationFloats = (long) Math.max(1, numBlocks)
+                * ((long) Math.max(1, dModel) + Math.max(1, dff));
+        long forwardActivations = tokensInFlight * perTokenActivationFloats * 4L;
+        long backwardActivations = forwardActivations;
+        long activations = forwardActivations + backwardActivations;
+        long overhead = 64L * 1024 * 1024;
+        return paramBytes + gradBytes + optimizerBytes + activations + overhead;
+    }
+
+    /**
+     * Captures a heap-only observation, skipping the (potentially expensive) VRAM inspection
+     * and RSS/GC bean reads. Training loops call this at per-step frequency for pressure
+     * gating, where a full {@link #snapshot()} (which invokes the GPU inspector) would be a
+     * measurable per-step overhead.
+     */
+    public Snapshot snapshotHeapOnly() {
+        MemoryMXBean mem = ManagementFactory.getMemoryMXBean();
+        MemoryUsage heap = mem.getHeapMemoryUsage();
+        long heapUsed = heap.getUsed();
+        long heapCommitted = heap.getCommitted();
+        long heapMax = heap.getMax() > 0 ? heap.getMax() : heapCommitted;
+        return new Snapshot(heapUsed, heapCommitted, heapMax, -1, -1, -1, -1, 0, 0, -1, -1, -1, false,
+                System.currentTimeMillis());
     }
 
     /** Captures the current memory-domain observation. */
@@ -208,6 +391,12 @@ public final class MemoryAdmissionService {
     public Admission admit(String operation, Domain domain, long estimatedDemandBytes) {
         Snapshot s = snapshot();
         long availability = availabilityFor(s, domain);
+        // Subtract bytes already committed by other running phases so a new admission is
+        // measured against the *remaining* budget, never the full headroom.
+        long reserved = reservedBytes(domain);
+        if (availability >= 0 && reserved > 0) {
+            availability = Math.max(0, availability - reserved);
+        }
         long margin = Math.round(estimatedDemandBytes * safetyMarginRatio);
         long required = estimatedDemandBytes + margin;
 

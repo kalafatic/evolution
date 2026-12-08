@@ -92,4 +92,103 @@ public class MemoryAdmissionServiceTest {
         Admission cpuTraining = svc.admitTraining("refinement", 1024L, 1024L * 1024 * 1024, false);
         assertEquals(Decision.ADMIT, cpuTraining.decision);
     }
+
+    @Test
+    public void testEstimatorRejectsImplausibleDemand() {
+        // December-8 production parameters: 3,049,344 params, seqLen=512, batch=32,
+        // 7 blocks, dModel=128, dff=512. The old estimator reported ~110 MB (115,898,368
+        // bytes) and admitted a refinement that required gigabytes. The corrected estimator
+        // must account for weights + gradients + AdamW moments + per-token activations.
+        long paramCount = 3_049_344L;
+        long demand = MemoryAdmissionService.estimateTrainingWorkingSetBytes(
+                paramCount, 512, 32, 7, 128, 512);
+
+        // Reject the implausible ~110 MB figure outright.
+        assertTrue("demand must exceed the implausible 110 MB estimate", demand > 300_000_000L);
+        // Must account for more than weights+grads+moments alone (12 bytes/param).
+        assertTrue("demand must exceed params+grads+moments", demand > paramCount * 12L);
+
+        // Activations dominate and must scale with batch size (not fixed).
+        long smallBatch = MemoryAdmissionService.estimateTrainingWorkingSetBytes(
+                paramCount, 512, 4, 7, 128, 512);
+        assertTrue("larger batch must imply larger activation demand", demand > smallBatch);
+    }
+
+    @Test
+    public void testReservationReducesAvailabilityAndReleaseRestores() {
+        MemoryAdmissionService svc = new MemoryAdmissionService(NO_GPU, 0.2, 0.5);
+        long headroom = svc.snapshot().heapHeadroom();
+        assertTrue("heap max must be observable", headroom > 0);
+
+        long demand = (long) (headroom * 0.5);
+        // Baseline: fits comfortably without any outstanding reservation.
+        assertEquals(Decision.ADMIT, svc.admit("probe", Domain.JVM_HEAP, demand).decision);
+
+        // Hold 90% of headroom under another phase: the same demand no longer fits.
+        svc.reserve("other-phase", Domain.JVM_HEAP, (long) (headroom * 0.9));
+        assertEquals("reservation must reduce observed availability",
+                Decision.REJECT_WITH_REASON, svc.admit("probe", Domain.JVM_HEAP, demand).decision);
+
+        // Releasing the reservation restores the original headroom.
+        svc.release("other-phase");
+        assertEquals(Decision.ADMIT, svc.admit("probe", Domain.JVM_HEAP, demand).decision);
+        assertEquals(0L, svc.reservedBytes(Domain.JVM_HEAP));
+    }
+
+    @Test
+    public void testHeapOnlySnapshotSkipsVram() {
+        MemoryAdmissionService svc = new MemoryAdmissionService(NO_GPU, 0.2, 0.5);
+        Snapshot s = svc.snapshotHeapOnly();
+        assertTrue("heap-only snapshot must report an observable heap max", s.heapMax > 0);
+        assertFalse("heap-only snapshot must not perform VRAM inspection", s.vramAvailable);
+        // Classifies against the same thresholds as a full snapshot.
+        assertEquals(MemoryAdmissionService.PressureState.NORMAL,
+                svc.assessPressure(Snapshot.heapSnapshot(0, s.heapMax)));
+    }
+
+    @Test
+    public void testPressureStateClassification() {
+        MemoryAdmissionService svc = new MemoryAdmissionService(NO_GPU, 0.2, 0.5);
+        // Utilization thresholds: NORMAL <0.60, ELEVATED <0.75, HIGH <0.85,
+        // CRITICAL <0.95, RECOVERY_REQUIRED >=0.95.
+        assertEquals(MemoryAdmissionService.PressureState.NORMAL,
+                svc.assessPressure(Snapshot.heapSnapshot(500, 1000)));
+        assertEquals(MemoryAdmissionService.PressureState.ELEVATED,
+                svc.assessPressure(Snapshot.heapSnapshot(650, 1000)));
+        assertEquals(MemoryAdmissionService.PressureState.HIGH,
+                svc.assessPressure(Snapshot.heapSnapshot(800, 1000)));
+        assertEquals(MemoryAdmissionService.PressureState.CRITICAL,
+                svc.assessPressure(Snapshot.heapSnapshot(880, 1000)));
+        assertEquals(MemoryAdmissionService.PressureState.RECOVERY_REQUIRED,
+                svc.assessPressure(Snapshot.heapSnapshot(960, 1000)));
+
+        // Only the top two states command a stop.
+        assertFalse(MemoryAdmissionService.PressureState.HIGH.requiresStop());
+        assertTrue(MemoryAdmissionService.PressureState.CRITICAL.requiresStop());
+        assertTrue(MemoryAdmissionService.PressureState.RECOVERY_REQUIRED.requiresStop());
+    }
+
+    @Test
+    public void testReservationStressNoRetention() {
+        MemoryAdmissionService svc = new MemoryAdmissionService(NO_GPU, 0.2, 0.5);
+        // Repeated reserve/admit/release cycles must not accumulate reservations or leak
+        // registry entries (a bounded-stress regression against gradual retention).
+        for (int i = 0; i < 50_000; i++) {
+            svc.reserve("phase", Domain.JVM_HEAP, 1024L);
+            svc.admit("probe", Domain.JVM_HEAP, 1024L);
+            svc.release("phase");
+        }
+        assertEquals(0L, svc.reservedBytes(Domain.JVM_HEAP));
+        assertTrue("reservation registry must be empty after full release",
+                svc.activeReservations().isEmpty());
+
+        // Re-reserving under the same operation name replaces, never appends.
+        svc.reserve("phase", Domain.JVM_HEAP, 1024L);
+        svc.reserve("phase", Domain.JVM_HEAP, 2048L);
+        assertEquals(1, svc.activeReservations().size());
+        assertEquals(2048L, svc.reservedBytes(Domain.JVM_HEAP));
+
+        svc.releaseAll();
+        assertTrue(svc.activeReservations().isEmpty());
+    }
 }

@@ -526,6 +526,9 @@ public class LLMDarwinEngine extends ADarwinEngine {
 	@Override
 	public OrchestratorResponse orchestrateEvolution(TaskRequest taskRequest, IterationManager iterationManager)
 			throws Exception {
+		// Reset the OOM-containment latch at the very start of the run so a prior run's
+		// abort state can never leak into (and wrongly FAIL) this run.
+		forgeOomAborted.set(false);
 		long overallForgingStartTime = System.currentTimeMillis();
 		context.setStartTime(Instant.now());
 		OrchestrationState state = context.getOrchestrationState();
@@ -1597,20 +1600,33 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		// Periodic-checkpoint throttle state shared by both CPU and GPU progress listeners.
 		final long[] lastChkMillis = { System.currentTimeMillis() };
 		final long CHECKPOINT_MIN_INTERVAL_MS = 5 * 60 * 1000L; // at most one checkpoint per 5 minutes
+		// Heap-pressure log throttle shared by both refinement listeners (one line per 30s).
+		final long[] lastPressureLogMillis = { 0L };
 
 		// Central memory admission before the most expensive phase (R9/R16): request a JVM
-		// heap budget for the refinement workspace (optimizer state ≈ 3× weights, activations,
-		// and a bounded streaming buffer). A rejection is logged (never silently ignored); the
-		// phase proceeds only when the admission authority admits it (possibly with reduced
-		// workspace). Heap demand estimate: optimizer moments (2× weights) + weights + a
-		// conservative activation/streaming allowance.
-		long refineWeightsBytes = refineParamCount * 4L;
-		long refineHeapDemand = refineWeightsBytes * 4L + (64L * 1024 * 1024); // weights + 2× moments + 64 MB slack
+		// heap budget for the refinement workspace. The demand is computed by the admission
+		// authority's training working-set estimator, which accounts for weights + gradients
+		// + AdamW moments + per-token activations (the dominant term) + streaming/checkpoint
+		// overhead. The previous estimate (weights + 2× moments + 64 MB slack ≈ 110 MB for a
+		// 233M-token-position run) ignored activations and therefore admitted a phase that
+		// required gigabytes — the December-8 OOM root cause at the admission layer.
+		long refineHeapDemand = MemoryAdmissionService.estimateTrainingWorkingSetBytes(
+				refineParamCount, finalSeqLen, effectiveBatch,
+				overallWinner.config.layers, overallWinner.config.embeddingSize, dff);
 		boolean refineHeapAdmitted = admitHeapPhase("final-refinement", refineHeapDemand);
+		// Reserve the admitted budget so any concurrent expensive phase (export, validation,
+		// a second training job) is measured against the remaining headroom, not the full
+		// heap. Released in the finally block regardless of outcome.
+		memoryAdmission.reserve("final-refinement", MemoryAdmissionService.Domain.JVM_HEAP, refineHeapDemand);
 		if (!refineHeapAdmitted) {
 			context.log("[FORGE-ADMISSION] WARNING: final-refinement heap budget rejected by the admission authority; "
 					+ "proceeding with a reduced workspace and periodic checkpoints (training may be slower).");
 		}
+
+		// OOM containment latch: a progress-listener pressure check flips this when the heap
+		// enters CRITICAL/RECOVERY_REQUIRED, commanding the training loop to stop (requestStop),
+		// preserve the last checkpoint and mark the run FAILED instead of a false PASS.
+		// (The latch itself is reset at the start of orchestrateEvolution.)
 
 		TrainingDevice refineDevice = admitTrainingDevice("final-refinement",
 				actualVocabSize, overallWinner.config.embeddingSize, overallWinner.config.layers,
@@ -1666,6 +1682,16 @@ public class LLMDarwinEngine extends ADarwinEngine {
 
 						@Override
 						public void onEpochCompleted(int epoch, int totalEpochs, double trainLoss, double valLoss, long durationMs) {
+							// Runtime heap-pressure gate BEFORE any further work: on CRITICAL pressure
+							// the loop is stopped and an emergency checkpoint is preserved.
+							if (enforceRefinementHeapPressure("refinement-epoch-" + epoch, gpu::requestStop,
+									forgeOomAborted, lastPressureLogMillis)) {
+								persistRefinementCheckpoint(gpu.captureCheckpoint("refine", dynamicModelName,
+										epoch, (float) trainLoss, (float) valLoss,
+										activeDatasetFingerprint, finalTokenizer.getVocab()),
+										refinementChkDir, "oom-emergency-epoch-" + epoch);
+								return;
+							}
 							context.log(String.format(
 									"[EVO Training Progress] Global Winner Refinement - Epoch %d/%d completed in %s | Train Loss: %.4f | Val Loss: %s",
 									epoch, totalEpochs, eu.kalafatic.utils.time.DateUtils.formatDuration(durationMs), trainLoss, fmtLoss(valLoss)));
@@ -1681,6 +1707,15 @@ public class LLMDarwinEngine extends ADarwinEngine {
 						public void onProgressMetrics(int epoch, int totalEpochs, int currentStep, int totalSteps,
 								long processedTokens, long totalTokens, double tokensPerSec, double stepsPerSec,
 								double estimatedRemainingSeconds, double currentLoss) {
+							// Runtime heap-pressure gate: stop + emergency checkpoint on CRITICAL pressure.
+							if (enforceRefinementHeapPressure("refinement-step-" + currentStep, gpu::requestStop,
+									forgeOomAborted, lastPressureLogMillis)) {
+								persistRefinementCheckpoint(gpu.captureCheckpoint("refine", dynamicModelName,
+										gpu.getEpochsTrained(), (float) currentLoss, Float.NaN,
+										activeDatasetFingerprint, finalTokenizer.getVocab()),
+										refinementChkDir, "oom-emergency-step-" + currentStep);
+								return;
+							}
 							// Throttled mid-epoch checkpoint: persist at most once per interval.
 							long now = System.currentTimeMillis();
 							if (now - lastChkMillis[0] >= CHECKPOINT_MIN_INTERVAL_MS && currentStep > 0) {
@@ -1750,6 +1785,15 @@ public class LLMDarwinEngine extends ADarwinEngine {
 					public void onProgressMetrics(int epoch, int totalEpochs, int currentStep, int totalSteps,
 							long processedTokens, long totalTokens, double tokensPerSec, double stepsPerSec,
 							double estimatedRemainingSeconds, double currentLoss) {
+						// Runtime heap-pressure gate: stop + emergency checkpoint on CRITICAL pressure.
+						if (enforceRefinementHeapPressure("refinement-step-" + currentStep, trainer::requestStop,
+								forgeOomAborted, lastPressureLogMillis)) {
+							persistRefinementCheckpoint(trainer.captureCheckpoint("refine", dynamicModelName,
+									epoch + 1, (float) currentLoss, Float.NaN,
+									activeDatasetFingerprint, finalTokenizer.getVocab()),
+									refinementChkDir, "oom-emergency-step-" + currentStep);
+							return;
+						}
 						int logInterval = Math.max(1, Math.max(1, totalSteps / 10));
 						if (currentStep % logInterval == 0 || currentStep == totalSteps) {
 							double pct = totalSteps > 0 ? (double) currentStep / totalSteps * 100.0 : 0.0;
@@ -1770,6 +1814,16 @@ public class LLMDarwinEngine extends ADarwinEngine {
 
 					@Override
 					public void onEpochCompleted(int epoch, int totalEpochs, double trainLoss, double valLoss, long durationMs) {
+						// Runtime heap-pressure gate BEFORE any further work: on CRITICAL pressure
+						// the loop is stopped and an emergency checkpoint is preserved.
+						if (enforceRefinementHeapPressure("refinement-epoch-" + epoch, trainer::requestStop,
+								forgeOomAborted, lastPressureLogMillis)) {
+							persistRefinementCheckpoint(trainer.captureCheckpoint("refine", dynamicModelName,
+									epoch, (float) trainLoss, (float) valLoss,
+									activeDatasetFingerprint, finalTokenizer.getVocab()),
+									refinementChkDir, "oom-emergency-epoch-" + epoch);
+							return;
+						}
 						context.log(String.format(
 								"[EVO Training Progress] Global Winner Refinement - Epoch %d/%d completed in %s | Train Loss: %.4f | Val Loss: %s",
 								epoch, totalEpochs, eu.kalafatic.utils.time.DateUtils.formatDuration(durationMs), trainLoss, fmtLoss(valLoss)));
@@ -1787,6 +1841,25 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			context.log(String.format("[FORGE-TRAINING] selectedDevice=%s actualDevice=%s backend=%s",
 					refineDevice.label(), trainer.getActualDevice(), trainer.getBackendName()));
 			lossHist = trainer.getLossHistory();
+		}
+
+		// Release the refinement heap reservation now that training has completed (whether
+		// normally or via an OOM stop): subsequent phases (validation, export, registration)
+		// must admit against the remaining budget, not against a stale reservation.
+		memoryAdmission.release("final-refinement");
+
+		// OOM containment: if the runtime heap-pressure gate stopped the refinement loop,
+		// mark the run FAILED and abort before any export so an incomplete model can never
+		// be reported as a successful PASS. The last checkpoint is already preserved by the
+		// gate's emergency persist.
+		if (forgeOomAborted.get()) {
+			context.log("[FORGE-OOM-CONTAINMENT] Refinement aborted due to CRITICAL heap pressure. "
+					+ "Last checkpoint preserved; no *.evo export will be produced (no false PASS).");
+			eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager.getInstance()
+					.updateSessionTerminalStatus(context.getSessionId(), "FAILED");
+			iterationManager.transition(SystemState.FAILED, context);
+			throw new IllegalStateException(
+					"[FORGE-OOM-CONTAINMENT] Refinement aborted due to CRITICAL heap pressure (last checkpoint preserved).");
 		}
 
 		// Capture the true final (refinement) loss: the last finite train loss of the
@@ -2216,7 +2289,19 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		} finally {
 			clearEngineRunCaches();
 			releaseGpuAdmissionLease();
-			eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager.getInstance().unregisterActiveTrainer(sid, true);
+			// Safety net: release any refinement heap reservation still held if the run
+			// aborted before the post-training release (release is idempotent).
+			memoryAdmission.release("final-refinement");
+			// On an OOM-containment abort the terminal status must stay FAILED; the default
+			// unregister path would otherwise clobber it back to COMPLETED (a false PASS).
+			if (forgeOomAborted.get()) {
+				eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager.getInstance()
+						.unregisterActiveTrainer(sid, false);
+				eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager.getInstance()
+						.updateSessionTerminalStatus(sid, "FAILED");
+			} else {
+				eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager.getInstance().unregisterActiveTrainer(sid, true);
+			}
 		}
 	}
 
@@ -2385,6 +2470,12 @@ public class LLMDarwinEngine extends ADarwinEngine {
 	private final MemoryAdmissionService memoryAdmission = new MemoryAdmissionService(
 			new FallbackGpuVramInspector(new NvidiaSmiGpuVramInspector(), new CudaDeviceGpuVramInspector()));
 
+	// OOM-containment latch for the current evolution run. Set by the refinement
+	// heap-pressure gate when it stops training; read by the outer finally block so the
+	// terminal workflow status is FAILED (never clobbered back to COMPLETED).
+	private final java.util.concurrent.atomic.AtomicBoolean forgeOomAborted =
+			new java.util.concurrent.atomic.AtomicBoolean(false);
+
 	/** Releases the GPU admission lease (idempotent; called from the phase finally blocks). */
 	private void releaseGpuAdmissionLease() {
 		GPU_ADMISSION_LEASE.release();
@@ -2400,6 +2491,50 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		} catch (Exception ignored) {
 			// monitoring must never break training
 		}
+	}
+
+	/**
+	 * Runtime heap-pressure gate wired into the refinement training loops. On
+	 * CRITICAL / RECOVERY_REQUIRED pressure it commands the training loop to stop
+	 * (via {@code requestStop}) and returns {@code true} exactly once (the first
+	 * transition into the stop state) so the caller can persist an emergency
+	 * checkpoint. Non-fatal pressure (ELEVATED / HIGH) is only logged, throttled to
+	 * one line per 30s so the gate itself never becomes a log-flood leak.
+	 */
+	private boolean enforceRefinementHeapPressure(String phase, Runnable requestStop,
+			java.util.concurrent.atomic.AtomicBoolean oomAborted, long[] lastLogMillis) {
+		try {
+			// Heap-only snapshot: this gate runs at per-optimizer-step frequency, so it must
+			// not invoke the (expensive) VRAM inspector that a full snapshot() would trigger.
+			MemoryAdmissionService.Snapshot s = memoryAdmission.snapshotHeapOnly();
+			MemoryAdmissionService.PressureState p = memoryAdmission.assessPressure(s);
+			if (p.requiresStop()) {
+				if (oomAborted.compareAndSet(false, true)) {
+					context.log(String.format(
+							"[FORGE-OOM-CONTAINMENT] phase=%s pressure=%s heapUsed=%dMB heapMax=%dMB — stopping refinement, preserving last checkpoint",
+							phase, p, s.heapUsed / (1024 * 1024), s.heapMax / (1024 * 1024)));
+					if (requestStop != null) {
+						try {
+							requestStop.run();
+						} catch (Exception ignored) {
+							// a stop request failure must not break training
+						}
+					}
+					return true;
+				}
+				return false;
+			}
+			long now = System.currentTimeMillis();
+			if (p != MemoryAdmissionService.PressureState.NORMAL && now - lastLogMillis[0] >= 30_000L) {
+				lastLogMillis[0] = now;
+				context.log(String.format(
+						"[FORGE-HEAP-PRESSURE] phase=%s pressure=%s heapUsed=%dMB heapMax=%dMB",
+						phase, p, s.heapUsed / (1024 * 1024), s.heapMax / (1024 * 1024)));
+			}
+		} catch (Exception ignored) {
+			// containment must never itself break training
+		}
+		return false;
 	}
 
 	private TrainingDevice admitTrainingDevice(String phase, int vocabSize, int hiddenSize, int layers,
