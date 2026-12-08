@@ -429,11 +429,19 @@ public class EvoLlmTrainer {
      * <p>This is the production AUTO path for CPU. CPU and GPU consume the same logical
      * streaming source ({@code StreamingTrainingData}); only physical batch size may differ.</p>
      */
+    /**
+     * Binary-compatible overload (validation supplied as a {@link List}). Delegates to the
+     * {@link Iterable} overload; {@code List} is more specific than {@code Iterable}, so
+     * existing callers passing a list resolve here without ambiguity.
+     */
     public TrainingResult train(Iterable<TrainingSample> source, List<TrainingSample> valSamples, int epochs) {
+        return train(source, (Iterable<TrainingSample>) valSamples, epochs);
+    }
+
+    public TrainingResult train(Iterable<TrainingSample> source, Iterable<TrainingSample> valSource, int epochs) {
         long startTime = System.currentTimeMillis();
         TrainingResult result = new TrainingResult();
         result.setPlannedEpochs(epochs);
-
         if (source == null) {
             result.setTerminationStatus(TrainingTerminationStatus.TRAINING_FAILED);
             result.setTerminationReason(TerminationReason.NO_TRAINING_SAMPLES);
@@ -510,6 +518,7 @@ public class EvoLlmTrainer {
                 List<TrainingBatch> window = new ArrayList<>(accumulationSteps);
                 boolean epochHadData = false;
                 boolean epochStoppedEarly = false;
+                long epochStartTime = System.currentTimeMillis();
 
                 while (it.hasNext()) {
                     if (Thread.currentThread().isInterrupted() || abortRequested || pauseRequested || stopRequested) {
@@ -531,6 +540,7 @@ public class EvoLlmTrainer {
                             optStep = processStreamWindow(window, optStep, controller, paramGroups,
                                     optimizer, epochAcc);
                             window.clear();
+                            notifyStreamMetrics(epoch, epochs, optStep, epochAcc);
                         }
                     }
                 }
@@ -545,6 +555,7 @@ public class EvoLlmTrainer {
                     optStep = processStreamWindow(window, optStep, controller, paramGroups,
                             optimizer, epochAcc);
                     window.clear();
+                    notifyStreamMetrics(epoch, epochs, optStep, epochAcc);
                 }
                 long epochValidTokens = (long) epochAcc[0];
                 double epochTotalLoss = epochAcc[1];
@@ -569,8 +580,12 @@ public class EvoLlmTrainer {
                 completedEpochs = epoch + 1;
                 trained = true;
 
-                double avgValLoss = evaluateValidation(valSamples != null ? valSamples : Collections.emptyList());
+                double avgValLoss = evaluateValidation(valSource);
                 lastValLoss = avgValLoss;
+                long epochDuration = System.currentTimeMillis() - epochStartTime;
+                for (ProgressListener listener : progressListeners) {
+                    listener.onEpochCompleted(epoch + 1, epochs, avgTrainLoss, avgValLoss, epochDuration);
+                }
                 TrainingController.Action action = controller.observe(epoch + 1, avgTrainLoss, avgValLoss);
                 if (action == TrainingController.Action.STOP_OVERFIT
                         || action == TrainingController.Action.STOP_STAGNATED) {
@@ -630,6 +645,19 @@ public class EvoLlmTrainer {
         epochAcc[0] += wTok;   // valid tokens
         epochAcc[1] += wLoss;  // total loss
         return optStep;
+    }
+
+    /** Fires per-optimizer-step progress metrics for the streaming overload (bounded). */
+    private void notifyStreamMetrics(int epoch, int epochs, int optStep, double[] epochAcc) {
+        if (progressListeners.isEmpty()) {
+            return;
+        }
+        long validTokens = (long) epochAcc[0];
+        double loss = validTokens > 0 ? epochAcc[1] / validTokens : 0.0;
+        for (ProgressListener listener : progressListeners) {
+            listener.onProgressMetrics(epoch, epochs, optStep, optStep,
+                    lastProcessedTokens, lastProcessedTokens, 0.0, 0.0, 0.0, loss, 0.0f);
+        }
     }
 
     public TrainingResult train(List<?> rawSamples, int epochs) {
@@ -1074,10 +1102,14 @@ public class EvoLlmTrainer {
                 }
 
                 // Shared training-controller decision (identical to the GPU adapter).
+                // Best-checkpoint capture/restore is gated on a REAL validation signal: a
+                // run with no validation split (avgValLoss == -1 sentinel) must not record a
+                // "best-validation" checkpoint, since there is no validation criterion to
+                // select a best epoch against.
                 TrainingController.Action action = controller.observe(epoch + 1, avgTrainLoss, avgValLoss);
-                if (action == TrainingController.Action.IMPROVED) {
+                if (action == TrainingController.Action.IMPROVED && avgValLoss > 0.0) {
                     captureBestCheckpoint();
-                } else if (action == TrainingController.Action.RECOVER_DIVERGED) {
+                } else if (action == TrainingController.Action.RECOVER_DIVERGED && avgValLoss > 0.0) {
                     restoreBestCheckpoint();
                 }
 
@@ -1279,17 +1311,29 @@ public class EvoLlmTrainer {
         // A genuine cross-entropy loss is always > 0, so -1 is unambiguous and must never
         // be confused with a measured 0.0 loss (see ValidationStatus / "Val Loss: N/A").
         if (valSamples == null || valSamples.isEmpty()) return -1.0;
+        return evaluateValidation((Iterable<TrainingSample>) valSamples);
+    }
+
+    /**
+     * Incremental validation (A5): evaluates the validation partition by streaming it in
+     * bounded, per-sample batches and aggregating only the running loss and token count.
+     * The source is re-iterated per call (each {@link Iterable#iterator()} re-opens the
+     * archive), so a streaming validation source supports repeated validation passes with
+     * bounded memory and without reducing coverage.
+     */
+    public double evaluateValidation(Iterable<TrainingSample> valSource) {
+        if (valSource == null) return -1.0;
         double totalLoss = 0.0;
         long totalValidTokens = 0;
-
-        for (TrainingSample sample : valSamples) {
+        for (TrainingSample sample : valSource) {
+            if (sample == null || sample.inputIds == null || sample.inputIds.length == 0) continue;
             Tensor logits = model.forward(sample.inputIds, sample.getAttentionMaskAsFloat());
             float[] logitsData = logits.getData();
             int seqLen = sample.inputIds.length;
             int vocabSize = (int) logits.getShape()[1];
 
             for (int t = 0; t < seqLen; t++) {
-                if (!sample.lossMask[t]) continue;
+                if (sample.lossMask == null || t >= sample.lossMask.length || !sample.lossMask[t]) continue;
                 totalValidTokens++;
 
                 int offset = t * vocabSize;

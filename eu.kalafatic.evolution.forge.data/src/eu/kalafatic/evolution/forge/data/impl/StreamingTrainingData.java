@@ -218,7 +218,7 @@ public final class StreamingTrainingData implements Iterable<TrainingSample> {
         return "### Instruction:\n" + prompt + "\n\n### Response:\n" + resp + "\n";
     }
 
-    private static NormalizedSample parseLine(String line, String sourceName) {
+    static NormalizedSample parseLine(String line, String sourceName) {
         JSONObject json = new JSONObject(line.trim());
         NormalizedSample sample = new NormalizedSample();
         if (json.has("id") && !json.isNull("id")) {

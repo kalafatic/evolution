@@ -134,37 +134,66 @@ public class ForgeOrchestratorImpl implements ForgeOrchestrator {
                     ? new File(prepResult.getOutputPath()).getName() : defaultTimestampName;
             logToFile(logFile, "[FORGE-TRAINING] input=" + evodataFileName);
 
-            StringBuilder corpusBuilder = new StringBuilder();
-            if (prepResult != null && prepResult.getArtifact() != null && prepResult.getArtifact().getSamples() != null) {
-                for (NormalizedSample sample : prepResult.getArtifact().getSamples()) {
-                    corpusBuilder.append(sample.toFullText()).append("\n\n");
-                }
+            // ------------------------------------------------------------------
+            // Bounded-memory data ingestion (R1/R2/R3/R5): do NOT build a complete corpus
+            // StringBuilder/String, do NOT materialize the complete normalized-sample list,
+            // and do NOT build a complete encoded-token list. The canonical .evodata archive
+            // is streamed; the tokenizer is trained on a bounded streamed sample (its own BPE
+            // sampling budget is 1M chars, so a 5M-char sample is strictly non-regressive).
+            // ------------------------------------------------------------------
+            File evodataFile = null;
+            if (prepResult != null && prepResult.getOutputPath() != null && !prepResult.getOutputPath().isEmpty()) {
+                evodataFile = new File(prepResult.getOutputPath());
+            } else if (prepResult != null && prepResult.getArtifact() != null) {
+                evodataFile = prepResult.getArtifact().getArtifactFile();
             }
 
-            List<Path> scannedPaths = resolveScannedPaths(job.getSourcePaths(), projectPath, logFile);
-            if (!scannedPaths.isEmpty()) {
-                SourceAnalysisAgent sourceAnalysisAgent = new SourceAnalysisAgent();
-                List<KnowledgeUnit> knowledgeUnits = sourceAnalysisAgent.analyze(scannedPaths, projectPath);
-
-                ConsistencyAgent consistencyAgent = new ConsistencyAgent();
-                List<ConsistencyAgent.ConsistencyViolation> consistencyViolations = consistencyAgent.checkConsistency(knowledgeUnits);
-                logToFile(logFile, "Knowledge units analyzed: " + knowledgeUnits.size() + ", consistency conflicts: " + consistencyViolations.size());
-
-                for (KnowledgeUnit unit : knowledgeUnits) {
-                    if (unit.getContent() != null && !unit.getContent().trim().isEmpty()) {
-                        corpusBuilder.append(unit.getContent()).append("\n\n");
+            // Bounded tokenizer-training sample streamed from the archive (train + val).
+            final int TOKENIZER_SAMPLE_CHARS = 5_000_000;
+            StringBuilder tokenizerSampleBuilder = new StringBuilder();
+            if (evodataFile != null && evodataFile.exists()) {
+                eu.kalafatic.evolution.forge.data.impl.StreamingNormalizedData sampleStream =
+                        new eu.kalafatic.evolution.forge.data.impl.StreamingNormalizedData(evodataFile, "data.jsonl", "val_data.jsonl");
+                for (NormalizedSample s : sampleStream) {
+                    String text = s.toFullText();
+                    if (text != null) {
+                        tokenizerSampleBuilder.append(text).append("\n\n");
+                    }
+                    if (tokenizerSampleBuilder.length() >= TOKENIZER_SAMPLE_CHARS) {
+                        break;
                     }
                 }
             }
 
-            String corpus = corpusBuilder.toString();
-            if (corpus.trim().isEmpty()) {
+            // Append any project-knowledge units (bounded; produced by SourceAnalysisAgent).
+            List<Path> scannedPaths = resolveScannedPaths(job.getSourcePaths(), projectPath, logFile);
+            if (!scannedPaths.isEmpty()) {
+                SourceAnalysisAgent sourceAnalysisAgent = new SourceAnalysisAgent();
+                List<KnowledgeUnit> knowledgeUnits = sourceAnalysisAgent.analyze(scannedPaths, projectPath);
+                ConsistencyAgent consistencyAgent = new ConsistencyAgent();
+                List<ConsistencyAgent.ConsistencyViolation> consistencyViolations = consistencyAgent.checkConsistency(knowledgeUnits);
+                logToFile(logFile, "Knowledge units analyzed: " + knowledgeUnits.size() + ", consistency conflicts: " + consistencyViolations.size());
+                for (KnowledgeUnit unit : knowledgeUnits) {
+                    if (unit.getContent() != null && !unit.getContent().trim().isEmpty()) {
+                        tokenizerSampleBuilder.append(unit.getContent()).append("\n\n");
+                    }
+                }
+            }
+
+            String cleanCorpus = tokenizerSampleBuilder.toString();
+            tokenizerSampleBuilder.setLength(0);
+            if (cleanCorpus.trim().isEmpty()) {
                 MarkdownLoader loader = new MarkdownLoader();
-                corpus = loader.loadFromDirectory(projectPath);
+                cleanCorpus = loader.loadFromDirectory(projectPath);
             }
 
             MarkdownCleaner cleaner = new MarkdownCleaner();
-            String cleanCorpus = cleaner.clean(corpus);
+            String tokenizerSample = cleaner.clean(cleanCorpus);
+            cleanCorpus = null;
+            // Retain a bounded fallback corpus for the degraded training path (bounded to the
+            // tokenizer-sample budget; never the complete dataset). Used only when the
+            // canonical .evodata yields no training records.
+            final String fallbackCorpus = tokenizerSample;
 
             String primaryTargetStr = job.getSourcePaths().get(0);
             ForgeModelSource modelSource = ForgeModelSourceFactory.createSource(primaryTargetStr);
@@ -179,8 +208,8 @@ public class ForgeOrchestratorImpl implements ForgeOrchestrator {
                 logToFile(logFile, "Overriding model config with parent model architecture: hidden=" + parentArtifact.getEmbeddingSize());
             }
 
-            SimpleBPETokenizer tokenizer = modelSource.getTokenizer(cleanCorpus, job.getModelConfig().getVocabSize());
-            List<Integer> allTokens = tokenizer.encode(cleanCorpus);
+            SimpleBPETokenizer tokenizer = modelSource.getTokenizer(tokenizerSample, job.getModelConfig().getVocabSize());
+            tokenizerSample = null;
 
             // Validate dataset/tokenizer compatibility before training: a dataset
             // that declares a tokenizer identity must match the training tokenizer.
@@ -190,6 +219,10 @@ public class ForgeOrchestratorImpl implements ForgeOrchestrator {
 
             // Record the tokenizer identity inside the .evodata metadata so that a
             // dataset explicitly declares the tokenizer/vocabulary used to prepare it.
+            // Dataset fingerprint for checkpoint compatibility is the canonical
+            // content-derived fingerprint from the .evodata metadata (train + val entries),
+            // NOT a corpus String hash — so the same dataset yields the same fingerprint
+            // across runs and any content change starts training fresh.
             final String[] datasetFingerprintHolder = {evodataFileName};
             try {
                 if (prepResult != null && prepResult.getArtifact() != null
@@ -203,19 +236,24 @@ public class ForgeOrchestratorImpl implements ForgeOrchestrator {
                                     "<|im_start|>", "<|im_end|>", "<|endoftext|>")
                     );
                 }
-                // Dataset fingerprint for checkpoint compatibility. It is derived
-                // from the TRAINING CORPUS CONTENT (not the .evodata container
-                // file, whose timestamped name/metadata would change on every
-                // preparation run and defeat cross-execution resume). The same
-                // corpus therefore yields the same fingerprint across runs,
-                // while any dataset change starts training fresh.
-                java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
-                md.update(cleanCorpus.getBytes(StandardCharsets.UTF_8));
-                StringBuilder hex = new StringBuilder();
-                for (byte b : md.digest()) {
-                    hex.append(String.format("%02x", b));
+                String canonicalFp = null;
+                if (prepResult != null && prepResult.getArtifact() != null) {
+                    canonicalFp = prepResult.getArtifact().getDatasetFingerprint();
                 }
-                datasetFingerprintHolder[0] = "sha256:" + hex;
+                if (canonicalFp != null && !canonicalFp.isEmpty()) {
+                    datasetFingerprintHolder[0] = canonicalFp;
+                } else if (evodataFile != null && evodataFile.exists()) {
+                    // Legacy fallback: stream the archive file bytes into SHA-256 (bounded).
+                    java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+                    try (java.io.InputStream in = new java.io.FileInputStream(evodataFile)) {
+                        byte[] buf = new byte[8192];
+                        int n;
+                        while ((n = in.read(buf)) > 0) md.update(buf, 0, n);
+                    }
+                    StringBuilder hex = new StringBuilder();
+                    for (byte b : md.digest()) hex.append(String.format("%02x", b));
+                    datasetFingerprintHolder[0] = "sha256:" + hex;
+                }
             } catch (Exception ex) {
                 logToFile(logFile, "[FORGE][WARN] Could not record tokenizer identity / dataset fingerprint: " + ex.getMessage());
             }
@@ -223,23 +261,7 @@ public class ForgeOrchestratorImpl implements ForgeOrchestrator {
 
             DatasetBuilder datasetBuilder = new DatasetBuilder();
 
-            // Enforce the documented dataset limits (configurable through the
-            // existing configuration architecture; defaults: 100,000 tokens,
-            // 5,000 samples). Tokens are capped before window generation so the
-            // cap also bounds sample creation.
-            int maxTokens = job.getTrainingConfig().getMaxTokens();
-            List<Integer> windowTokens = allTokens;
-            if (maxTokens > 0 && allTokens.size() > maxTokens) {
-                windowTokens = new ArrayList<>(allTokens.subList(0, maxTokens));
-                logToFile(logFile, String.format("[FORGE][LIMIT] Token count capped to configured maxTokens=%d (was %d).",
-                        maxTokens, allTokens.size()));
-            }
-            int maxSamples = job.getTrainingConfig().getMaxSamples();
-            List<DatasetBuilder.Sample> samples = datasetBuilder.buildSlidingWindow(windowTokens, 16, 8,
-                    maxSamples > 0 ? maxSamples : Integer.MAX_VALUE);
-            logToFile(logFile, "Dataset preparation complete. Total tokens: " + allTokens.size()
-                    + ", Sliding-window training samples: " + samples.size()
-                    + (maxSamples > 0 ? " (maxSamples cap: " + maxSamples + ")" : ""));
+            logToFile(logFile, "Dataset preparation complete (streaming; tokenizer trained on bounded sample).");
 
             // STAGE 3: PREFLIGHT VALIDATION
             job.setState(JobState.READY_TO_TRAIN);
@@ -423,36 +445,66 @@ public class ForgeOrchestratorImpl implements ForgeOrchestrator {
                 logToFile(logFile, "[FORGE][SESSION][WARN] Could not register trainer with ForgeSessionManager: " + e.getMessage());
             }
 
-            List<NormalizedSample> normSamples = (prepResult != null && prepResult.getArtifact() != null && prepResult.getArtifact().getSamples() != null)
-                    ? prepResult.getArtifact().getSamples() : java.util.Collections.emptyList();
+            // ------------------------------------------------------------------
+            // Bounded training input (R3/R4): do NOT materialize the complete normalized
+            // sample list or the complete training-sample list. The canonical .evodata
+            // partition is streamed via StreamingTrainingData (train + val), so the training
+            // input is consumed incrementally and the only in-memory sample collection is
+            // bounded by the configured maxTokens/maxSamples (an explicit user configuration,
+            // not a hidden dataset-size cap).
+            // ------------------------------------------------------------------
+            final int maxTokens = job.getTrainingConfig().getMaxTokens();
+            final int maxSamples = job.getTrainingConfig().getMaxSamples();
 
-            List<TrainingSample> trainingSamples;
-            if (!normSamples.isEmpty()) {
-                trainingSamples = datasetBuilder.buildTrainingSamples(normSamples, tokenizer, job.getModelConfig().getMaxSeqLen(),
-                        maxSamples > 0 ? maxSamples : Integer.MAX_VALUE);
+            Iterable<TrainingSample> trainSource;
+            Iterable<TrainingSample> valSource;
+            if (evodataFile != null && evodataFile.exists()) {
+                int seqLen = job.getModelConfig().getMaxSeqLen();
+                trainSource = new eu.kalafatic.evolution.forge.data.impl.StreamingTrainingData(
+                        evodataFile, "data.jsonl", tokenizer, seqLen);
+                valSource = new eu.kalafatic.evolution.forge.data.impl.StreamingTrainingData(
+                        evodataFile, "val_data.jsonl", tokenizer, seqLen);
+                // Honor explicit training-data limits (maxTokens/maxSamples) as a bounded
+                // prefix of the streamed source. These are user-configured limits, not
+                // silent truncation; when unset (<=0) the complete stream is consumed.
+                if (maxTokens > 0 || maxSamples > 0) {
+                    final long tokenCap = maxTokens > 0 ? (long) maxTokens : Long.MAX_VALUE;
+                    final int sampleCap = maxSamples > 0 ? maxSamples : Integer.MAX_VALUE;
+                    trainSource = boundedSource(trainSource, tokenCap, sampleCap);
+                }
+                // Degraded fallback: when the canonical archive has no training records
+                // (e.g. the source folder was repurposed and preparation yielded no data),
+                // fall back to a bounded in-memory training set built from the streamed
+                // tokenizer sample (bounded by maxTokens/maxSamples), preserving the legacy
+                // self-forging-from-project behavior without a full-corpus String.
+                if (!sourceHasSamples(trainSource)) {
+                    List<TrainingSample> bounded = buildBoundedTrainingSamples(tokenizer, job, fallbackCorpus);
+                    if (!bounded.isEmpty()) {
+                        trainSource = bounded;
+                    } else {
+                        trainSource = java.util.Collections.emptyList();
+                    }
+                    valSource = java.util.Collections.emptyList();
+                }
             } else {
-                trainingSamples = samples.stream()
-                        .map(s -> {
-                            int len = s.input.size();
-                            int[] inputIds = new int[len];
-                            int[] labels = new int[len];
-                            boolean[] lossMask = new boolean[len];
-                            float[] attMask = new float[len];
-                            for (int i = 0; i < len; i++) {
-                                inputIds[i] = s.input.get(i);
-                                labels[i] = (i + 1 < len) ? s.input.get(i + 1) : (s.target != null ? s.target : s.input.get(i));
-                                lossMask[i] = true;
-                                attMask[i] = 1.0f;
-                            }
-                            return new TrainingSample(inputIds, labels, lossMask, attMask);
-                        })
-                        .collect(Collectors.toList());
+                // No .evodata available: fall back to a bounded in-memory sample list (the
+                // legacy path); bounded by maxTokens/maxSamples and never the full corpus.
+                List<NormalizedSample> normSamples = (prepResult != null && prepResult.getArtifact() != null && prepResult.getArtifact().getSamples() != null)
+                        ? prepResult.getArtifact().getSamples() : java.util.Collections.emptyList();
+                if (!normSamples.isEmpty()) {
+                    List<TrainingSample> bounded = datasetBuilder.buildTrainingSamples(normSamples, tokenizer,
+                            job.getModelConfig().getMaxSeqLen(), maxSamples > 0 ? maxSamples : Integer.MAX_VALUE);
+                    trainSource = bounded;
+                } else {
+                    trainSource = buildBoundedTrainingSamples(tokenizer, job, fallbackCorpus);
+                }
+                valSource = java.util.Collections.emptyList();
             }
 
             TrainingResult trainResult;
             String terminalStatus = "FAILED";
             try {
-                trainResult = trainer.train(trainingSamples, job.getTrainingConfig().getEpochs());
+                trainResult = trainer.train(trainSource, valSource, job.getTrainingConfig().getEpochs());
                 terminalStatus = deriveTerminalStatus(trainResult);
             } finally {
                 // Report the REAL terminal state to the session manager so the
@@ -765,6 +817,55 @@ public class ForgeOrchestratorImpl implements ForgeOrchestrator {
         }
     }
 
+    /**
+     * True when a streaming training source yields at least one usable sample (checks one
+     * sample without consuming the re-iterable source).
+     */
+    private static boolean sourceHasSamples(Iterable<TrainingSample> source) {
+        if (source == null) return false;
+        java.util.Iterator<TrainingSample> it = source.iterator();
+        return it.hasNext() && it.next() != null;
+    }
+
+    /**
+     * Builds a bounded in-memory training set from a bounded fallback corpus (the tokenizer
+     * sample, never the complete dataset), honoring the configured maxTokens/maxSamples caps.
+     */
+    private static List<TrainingSample> buildBoundedTrainingSamples(SimpleBPETokenizer tokenizer,
+                                                                    ForgeJob job, String fallbackCorpus) {
+        List<TrainingSample> out = new ArrayList<>();
+        if (fallbackCorpus == null || fallbackCorpus.trim().isEmpty()) {
+            return out;
+        }
+        int maxTokens = job.getTrainingConfig().getMaxTokens();
+        int maxSamples = job.getTrainingConfig().getMaxSamples();
+        List<Integer> tokens = tokenizer.encode(fallbackCorpus);
+        if (maxTokens > 0 && tokens.size() > maxTokens) {
+            tokens = new ArrayList<>(tokens.subList(0, maxTokens));
+        }
+        int seqLen = Math.max(2, job.getModelConfig().getMaxSeqLen());
+        DatasetBuilder db = new DatasetBuilder();
+        int stride = Math.max(1, seqLen / 2);
+        List<DatasetBuilder.Sample> windows = db.buildSlidingWindow(tokens, seqLen, stride,
+                maxSamples > 0 ? maxSamples : Integer.MAX_VALUE);
+        for (DatasetBuilder.Sample s : windows) {
+            int len = s.input.size();
+            int[] ids = new int[len];
+            int[] labels = new int[len];
+            boolean[] mask = new boolean[len];
+            float[] att = new float[len];
+            for (int i = 0; i < len; i++) {
+                ids[i] = s.input.get(i);
+                labels[i] = (i + 1 < len) ? s.input.get(i + 1) : (s.target != null ? s.target : s.input.get(i));
+                mask[i] = true;
+                att[i] = 1.0f;
+            }
+            out.add(new TrainingSample(ids, labels, mask, att));
+            if (maxSamples > 0 && out.size() >= maxSamples) break;
+        }
+        return out;
+    }
+
     private static String fingerprintPrefix(String fingerprint) {
         if (fingerprint == null || fingerprint.isEmpty()) return "nofp";
         if (fingerprint.startsWith("sha256:") && fingerprint.length() > "sha256:".length() + 8) {
@@ -774,6 +875,55 @@ public class ForgeOrchestratorImpl implements ForgeOrchestrator {
             return fingerprint.substring("sha256:".length());
         }
         return Integer.toHexString(fingerprint.hashCode());
+    }
+
+    /**
+     * Wraps a streaming training source with an explicit bounded prefix (token cap + sample
+     * cap). This honors the user-configured {@code maxTokens}/{@code maxSamples} limits as a
+     * streaming bound — the source is consumed lazily, so memory is bounded by the caps, not
+     * by the total dataset size. Each {@link Iterable#iterator()} re-opens the underlying
+     * source, so repeated epochs work identically.
+     */
+    private static Iterable<TrainingSample> boundedSource(Iterable<TrainingSample> delegate, long tokenCap, int sampleCap) {
+        return () -> new java.util.Iterator<TrainingSample>() {
+            private final java.util.Iterator<TrainingSample> inner = delegate.iterator();
+            private long tokensSeen = 0;
+            private int samplesSeen = 0;
+            private TrainingSample next;
+
+            {
+                advance();
+            }
+
+            private void advance() {
+                next = null;
+                if (!inner.hasNext() || samplesSeen >= sampleCap || tokensSeen >= tokenCap) {
+                    return;
+                }
+                TrainingSample s = inner.next();
+                if (s != null && s.inputIds != null) {
+                    if (tokensSeen + s.inputIds.length > tokenCap) {
+                        return; // do not exceed the token cap mid-sample
+                    }
+                    tokensSeen += s.inputIds.length;
+                }
+                samplesSeen++;
+                next = s;
+            }
+
+            @Override
+            public boolean hasNext() {
+                return next != null;
+            }
+
+            @Override
+            public TrainingSample next() {
+                if (next == null) throw new java.util.NoSuchElementException();
+                TrainingSample r = next;
+                advance();
+                return r;
+            }
+        };
     }
 
     private static String sanitizeModelName(String name) {

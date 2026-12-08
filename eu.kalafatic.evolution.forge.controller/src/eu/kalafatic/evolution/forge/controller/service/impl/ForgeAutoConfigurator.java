@@ -27,7 +27,7 @@ public final class ForgeAutoConfigurator {
     private static final long MAX_PARAMS = 200_000_000L;
     private static final int MIN_BLOCKS = 2;
     private static final int MAX_BLOCKS = 32;
-    private static final int MIN_DMODEL = 64;
+    private static final int MIN_DMODEL = 128;
     private static final int MAX_DMODEL = 2048;
     private static final int MIN_SEQLEN = 128;
     private static final int MAX_SEQLEN = 4096;

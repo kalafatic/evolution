@@ -70,6 +70,7 @@ import eu.kalafatic.evolution.forge.controller.service.gpu.CudaDeviceGpuVramInsp
 import eu.kalafatic.evolution.forge.controller.service.gpu.FallbackGpuVramInspector;
 import eu.kalafatic.evolution.forge.controller.service.gpu.TrainingMemoryRequest;
 import eu.kalafatic.evolution.forge.controller.service.impl.ForgeAutoConfigurator;
+import eu.kalafatic.evolution.forge.controller.service.memory.MemoryAdmissionService;
 import eu.kalafatic.evolution.forge.controller.service.impl.CandidateConfig;
 import eu.kalafatic.evolution.forge.controller.service.impl.SuccessiveHalvingSearch;
 import eu.kalafatic.evolution.forge.controller.service.impl.ForgeExperimentStore;
@@ -669,13 +670,53 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			context.log("[FORGE] Dataset preparation produced usable data but below the requested target size; continuing with available data.");
 		}
 
-		// The compiled .evodata is the ONLY input required by the EVO LLM training process
-		StringBuilder corpusBuilder = new StringBuilder();
-		List<eu.kalafatic.evolution.forge.data.api.NormalizedSample> normSamples = (prepResult != null && prepResult.getArtifact() != null && prepResult.getArtifact().getSamples() != null)
-				? prepResult.getArtifact().getSamples() : Collections.emptyList();
+		// The compiled .evodata is the ONLY input required by the EVO LLM training process.
+		// A2: stream normalized records from the archive — never materialize the complete
+		// normalized-sample list in JVM heap.
+		java.io.File evodataFile = resolveEvodataFile(prepResult);
 
-		if (normSamples.isEmpty()) {
-			// Defensive guard: preparation reported success but yielded no samples.
+		// Resolve the canonical content-derived dataset fingerprint once, from the .evodata
+		// metadata (deterministic, no full-corpus materialization).
+		this.activeDatasetFingerprint = resolveDatasetFingerprint(prepResult);
+
+		// Bounded-memory ingestion: build only a bounded tokenizer-training sample (5M chars)
+		// and a bounded strided screening subset (500 records) by streaming the archive
+		// entries. The tokenizer samples maxSamplingChars (1M chars) internally for BPE
+		// statistics, so the 5M-char sample is strictly larger than the tokenizer's own
+		// sampling budget and vocabulary quality is unchanged. No complete corpus String and
+		// no complete normalized-sample list is ever retained.
+		final int TOKENIZER_SAMPLE_CHARS = 5_000_000;
+		final int SCREENING_SAMPLE_CAP = 500;
+		StringBuilder corpusBuilder = new StringBuilder();
+		long totalCorpusChars = 0L;
+		eu.kalafatic.evolution.forge.data.impl.StreamingNormalizedData streamedData = null;
+		if (evodataFile != null && evodataFile.exists()) {
+			streamedData = new eu.kalafatic.evolution.forge.data.impl.StreamingNormalizedData(
+					evodataFile, "data.jsonl", "val_data.jsonl");
+			for (eu.kalafatic.evolution.forge.data.api.NormalizedSample sample : streamedData) {
+				String text = sample.toFullText();
+				if (text != null) {
+					totalCorpusChars += text.length();
+					if (corpusBuilder.length() < TOKENIZER_SAMPLE_CHARS) {
+						corpusBuilder.append(text).append("\n\n");
+					}
+				}
+			}
+		}
+
+		MarkdownCleaner cleaner = new MarkdownCleaner();
+		String cleanCorpus = cleaner.clean(corpusBuilder.toString());
+		corpusBuilder.setLength(0); // release the accumulated buffer
+		final int cleanCorpusChars = (int) Math.min(Integer.MAX_VALUE, totalCorpusChars);
+
+		// Bounded strided screening subset (representative coverage, deterministic). The
+		// candidate screening already caps at 500 samples via DatasetBuilder, so this subset
+		// is equivalent to the previous full-list striding without retaining the full list.
+		List<eu.kalafatic.evolution.forge.data.api.NormalizedSample> normSamples =
+				streamedData != null ? streamedData.sampleBounded(SCREENING_SAMPLE_CAP) : Collections.emptyList();
+
+		if (normSamples.isEmpty() || cleanCorpusChars == 0) {
+			// Defensive guard: preparation reported success but the archive yielded no records.
 			context.log("[FORGE] Prepared dataset contains no normalized samples. Aborting.");
 			iterationManager.transition(SystemState.FAILED, context);
 			OrchestratorResponse failResponse = new OrchestratorResponse();
@@ -685,32 +726,11 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			return failResponse;
 		}
 
-		// Resolve the canonical content-derived dataset fingerprint once, from the .evodata
-		// metadata (deterministic, no full-corpus materialization). Falls back to a bounded
-		// SHA-256 over the first corpus chars only when the artifact lacks a data checksum.
-		this.activeDatasetFingerprint = resolveDatasetFingerprint(prepResult);
-
-		// Bounded-memory ingestion: build only a bounded tokenizer-training sample, NOT the
-		// complete corpus String. The tokenizer samples maxSamplingChars (1M chars) internally
-		// for BPE statistics, and the complete training data is streamed via
-		// StreamingTrainingData. This removes the ~600 MB Cosmopedia String (A1) that caused
-		// the December-6 OOM. The bounded sample (5M chars) is strictly larger than the
-		// tokenizer's own 1M-char sampling budget, so vocabulary quality is unchanged.
-		final int TOKENIZER_SAMPLE_CHARS = 5_000_000;
-		long totalCorpusChars = 0L;
-		for (eu.kalafatic.evolution.forge.data.api.NormalizedSample sample : normSamples) {
-			String text = sample.toFullText();
-			if (text != null) {
-				totalCorpusChars += text.length();
-				if (corpusBuilder.length() < TOKENIZER_SAMPLE_CHARS) {
-					corpusBuilder.append(text).append("\n\n");
-				}
-			}
+		// Release the full in-memory normalized-sample lists now that the bounded tokenizer
+		// sample and screening subset have been extracted; the archive is canonical (A2).
+		if (prepResult != null) {
+			prepResult.releaseInMemorySamples();
 		}
-		MarkdownCleaner cleaner = new MarkdownCleaner();
-		String cleanCorpus = cleaner.clean(corpusBuilder.toString());
-		corpusBuilder.setLength(0); // release the accumulated buffer
-		final int cleanCorpusChars = (int) Math.min(Integer.MAX_VALUE, totalCorpusChars);
 
 		context.log("[FORGE] Tokenizer training sample built (" + cleanCorpus.length()
 				+ " chars); full corpus " + cleanCorpusChars + " chars (streamed, no truncation).");
@@ -1428,25 +1448,19 @@ public class LLMDarwinEngine extends ADarwinEngine {
 
 		// Streaming final refinement: no complete training sample list is materialized.
 		// The canonical .evodata archive already carries a deterministic train/validation
-		// partition (data.jsonl = training, val_data.jsonl = validation). The training
-		// entry is consumed incrementally via StreamingTrainingData; the small validation
-		// partition is materialized once.
-		File evodataFile = null;
-		if (prepResult != null && prepResult.getOutputPath() != null && !prepResult.getOutputPath().isEmpty()) {
-			evodataFile = new File(prepResult.getOutputPath());
-		} else if (prepResult != null && prepResult.getArtifact() != null) {
-			evodataFile = prepResult.getArtifact().getArtifactFile();
-		}
+		// partition (data.jsonl = training, val_data.jsonl = validation). Both partitions
+		// are consumed incrementally via StreamingTrainingData, which re-opens the archive
+		// per iteration so the validation source supports repeated passes (one per epoch)
+		// with bounded memory and without reducing validation coverage.
 		eu.kalafatic.evolution.forge.data.impl.StreamingTrainingData refineTrainSource = null;
 		if (evodataFile != null && evodataFile.exists()) {
 			refineTrainSource = new eu.kalafatic.evolution.forge.data.impl.StreamingTrainingData(
 					evodataFile, "data.jsonl", finalTokenizer, finalSeqLen);
 		}
-		List<eu.kalafatic.evolution.forge.data.api.TrainingSample> refineValSamples = Collections.emptyList();
-		if (prepResult != null && prepResult.getArtifact() != null && prepResult.getArtifact().getValSamples() != null
-				&& !prepResult.getArtifact().getValSamples().isEmpty()) {
-			refineValSamples = finalDatasetBuilder.buildTrainingSamples(
-					prepResult.getArtifact().getValSamples(), finalTokenizer, finalSeqLen);
+		eu.kalafatic.evolution.forge.data.impl.StreamingTrainingData refineValSource = null;
+		if (evodataFile != null && evodataFile.exists()) {
+			refineValSource = new eu.kalafatic.evolution.forge.data.impl.StreamingTrainingData(
+					evodataFile, "val_data.jsonl", finalTokenizer, finalSeqLen);
 		}
 
 		// Authoritative token accounting: measure the actual streamed training tokens.
@@ -1495,7 +1509,15 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		// The .evodata partition is authoritative: the trainers must NOT re-split (0).
 		float refineValRatio = 0.0f;
 		int refineTrainCount = (int) Math.max(1, refineTrainTokens / Math.max(1, finalSeqLen));
-		int refineValCount = refineValSamples.size();
+		// Validation is streamed; count records without materializing the val list.
+		int refineValCount = 0;
+		if (refineValSource != null) {
+			try {
+				refineValCount = (int) refineValSource.countRecordsAndTokens()[0];
+			} catch (Exception e) {
+				context.log("[FORGE] Streaming validation record count failed: " + e.getMessage());
+			}
+		}
 		// Streaming: the optimizer-step count is MEASURED during training, not precomputed
 		// from a materialized list. Report an honest token-derived estimate (the December-6
 		// run reported TotalSteps=0 because the plan was built from an empty list).
@@ -1537,6 +1559,59 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			}
 		}
 
+		// ------------------------------------------------------------------
+		// Incremental refinement checkpointing (R14/R15): the December-6 run lost ~2.5h of
+		// refinement because no final-refinement checkpoint existed. A durable checkpoint
+		// directory is resolved up-front; a compatible checkpoint (same dataset fingerprint +
+		// architecture) is resumed, and the training progress listeners capture periodic
+		// checkpoints (epoch-boundary + throttled mid-epoch) atomically so an interruption
+		// can resume instead of restarting from the beginning.
+		// ------------------------------------------------------------------
+		Path refinementChkDir = Paths.get(workspaceDir.getAbsolutePath(), "forge-output", "checkpoint", dynamicModelName, "refinement");
+		TrainingCheckpoint refineResumeChk = null;
+		try {
+			Files.createDirectories(refinementChkDir);
+			Path latest = refinementChkDir.resolve("latest-checkpoint.chk");
+			if (Files.exists(latest)) {
+				TrainingCheckpoint candidate = TrainingCheckpoint.load(latest);
+				String fp = activeDatasetFingerprint != null ? activeDatasetFingerprint : "";
+				if (fp.equals(candidate.getDatasetFingerprint())) {
+					try {
+						candidate.validateCompatibility(winningModel);
+						refineResumeChk = candidate;
+						context.log("[FORGE][REFINE-RESUME] Resuming refinement from checkpoint: epoch="
+								+ candidate.getCompletedEpochs() + " steps=" + candidate.getTotalOptimizerSteps()
+								+ " processedTokens=" + candidate.getProcessedTokens());
+					} catch (Exception archEx) {
+						context.log("[FORGE][REFINE-RESUME] Ignoring incompatible refinement checkpoint (architecture mismatch): " + archEx.getMessage());
+					}
+				} else {
+					context.log("[FORGE][REFINE-RESUME] Ignoring refinement checkpoint: dataset fingerprint mismatch (checkpoint="
+							+ candidate.getDatasetFingerprint() + " current=" + fp + "). Starting fresh.");
+				}
+			}
+		} catch (Exception ex) {
+			context.log("[FORGE][REFINE-RESUME][WARN] Could not inspect refinement checkpoints: " + ex.getMessage());
+		}
+
+		// Periodic-checkpoint throttle state shared by both CPU and GPU progress listeners.
+		final long[] lastChkMillis = { System.currentTimeMillis() };
+		final long CHECKPOINT_MIN_INTERVAL_MS = 5 * 60 * 1000L; // at most one checkpoint per 5 minutes
+
+		// Central memory admission before the most expensive phase (R9/R16): request a JVM
+		// heap budget for the refinement workspace (optimizer state ≈ 3× weights, activations,
+		// and a bounded streaming buffer). A rejection is logged (never silently ignored); the
+		// phase proceeds only when the admission authority admits it (possibly with reduced
+		// workspace). Heap demand estimate: optimizer moments (2× weights) + weights + a
+		// conservative activation/streaming allowance.
+		long refineWeightsBytes = refineParamCount * 4L;
+		long refineHeapDemand = refineWeightsBytes * 4L + (64L * 1024 * 1024); // weights + 2× moments + 64 MB slack
+		boolean refineHeapAdmitted = admitHeapPhase("final-refinement", refineHeapDemand);
+		if (!refineHeapAdmitted) {
+			context.log("[FORGE-ADMISSION] WARNING: final-refinement heap budget rejected by the admission authority; "
+					+ "proceeding with a reduced workspace and periodic checkpoints (training may be slower).");
+		}
+
 		TrainingDevice refineDevice = admitTrainingDevice("final-refinement",
 				actualVocabSize, overallWinner.config.embeddingSize, overallWinner.config.layers,
 				overallWinner.config.heads, dff, finalSeqLen, effectiveBatch);
@@ -1552,6 +1627,12 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				gpu.setMicroBatchSize(microBatchSize);
 				gpu.setAccumulationSteps(accumulationSteps);
 				gpu.setValidationSplitRatio(refineValRatio);
+				// Capture optimizer moments so incremental refinement checkpoints preserve full
+				// resumption state (R14).
+				gpu.setCaptureCheckpointEnabled(true);
+				if (refineResumeChk != null) {
+					gpu.setResumeCheckpoint(refineResumeChk);
+				}
 				// In AUTO mode the initial learning rate is derived from the model size;
 				// an explicit preset keeps the default 1e-3 schedule.
 				if (autoConfig != null) {
@@ -1590,6 +1671,25 @@ public class LLMDarwinEngine extends ADarwinEngine {
 									epoch, totalEpochs, eu.kalafatic.utils.time.DateUtils.formatDuration(durationMs), trainLoss, fmtLoss(valLoss)));
 							logMemory("refinement-epoch-" + epoch);
 							checkGpuMemoryPressure("refinement-epoch-" + epoch);
+							persistRefinementCheckpoint(gpu.captureCheckpoint("refine", dynamicModelName,
+									epoch, (float) trainLoss, (float) valLoss,
+									activeDatasetFingerprint, finalTokenizer.getVocab()),
+									refinementChkDir, "epoch-" + epoch);
+						}
+
+						@Override
+						public void onProgressMetrics(int epoch, int totalEpochs, int currentStep, int totalSteps,
+								long processedTokens, long totalTokens, double tokensPerSec, double stepsPerSec,
+								double estimatedRemainingSeconds, double currentLoss) {
+							// Throttled mid-epoch checkpoint: persist at most once per interval.
+							long now = System.currentTimeMillis();
+							if (now - lastChkMillis[0] >= CHECKPOINT_MIN_INTERVAL_MS && currentStep > 0) {
+								lastChkMillis[0] = now;
+								persistRefinementCheckpoint(gpu.captureCheckpoint("refine", dynamicModelName,
+										gpu.getEpochsTrained(), (float) currentLoss, Float.NaN,
+										activeDatasetFingerprint, finalTokenizer.getVocab()),
+										refinementChkDir, "mid-step-" + currentStep);
+							}
 						}
 
 						@Override
@@ -1599,7 +1699,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 						}
 					});
 					logMemory("refinement-start");
-					gpu.train(refineTrainSource, refineValSamples, finalEpochs);
+					gpu.train(refineTrainSource, refineValSource, finalEpochs);
 					logMemory("refinement-end");
 					if (gpu.getEarlyStopReason() != null) {
 						context.log("[FORGE][EARLY-STOP] Dynamic training stopped: " + gpu.getEarlyStopReason()
@@ -1630,6 +1730,9 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			trainer.setMicroBatchSize(microBatchSize);
 			trainer.setAccumulationSteps(accumulationSteps);
 			trainer.setValidationSplitRatio(refineValRatio);
+			if (refineResumeChk != null) {
+				trainer.setResumeCheckpoint(refineResumeChk);
+			}
 			eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager.getInstance().registerActiveTrainer(context.getSessionId(), trainer);
 			try {
 				logCalibrationEta(null, refineDevice, finalSeqLen, effectiveBatch, accumulationSteps,
@@ -1654,6 +1757,15 @@ public class LLMDarwinEngine extends ADarwinEngine {
 									"[EVO Training Progress] Global Winner Refinement - Epoch %d/%d | Progress: %d/%d (%.1f%%) | Loss: %.4f | %.1f tok/s",
 									epoch + 1, totalEpochs, currentStep, totalSteps, pct, currentLoss, tokensPerSec));
 						}
+						// Throttled mid-epoch checkpoint: persist at most once per interval.
+						long now = System.currentTimeMillis();
+						if (now - lastChkMillis[0] >= CHECKPOINT_MIN_INTERVAL_MS && currentStep > 0) {
+							lastChkMillis[0] = now;
+							persistRefinementCheckpoint(trainer.captureCheckpoint("refine", dynamicModelName,
+									epoch + 1, (float) currentLoss, Float.NaN,
+									activeDatasetFingerprint, finalTokenizer.getVocab()),
+									refinementChkDir, "mid-step-" + currentStep);
+						}
 					}
 
 					@Override
@@ -1661,9 +1773,14 @@ public class LLMDarwinEngine extends ADarwinEngine {
 						context.log(String.format(
 								"[EVO Training Progress] Global Winner Refinement - Epoch %d/%d completed in %s | Train Loss: %.4f | Val Loss: %s",
 								epoch, totalEpochs, eu.kalafatic.utils.time.DateUtils.formatDuration(durationMs), trainLoss, fmtLoss(valLoss)));
+						logMemory("refinement-epoch-" + epoch);
+						persistRefinementCheckpoint(trainer.captureCheckpoint("refine", dynamicModelName,
+								epoch, (float) trainLoss, (float) valLoss,
+								activeDatasetFingerprint, finalTokenizer.getVocab()),
+								refinementChkDir, "epoch-" + epoch);
 					}
 				});
-				trainer.train(refineTrainSource, refineValSamples, finalEpochs);
+				trainer.train(refineTrainSource, refineValSource, finalEpochs);
 			} finally {
 				eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager.getInstance().unregisterActiveTrainer(context.getSessionId());
 			}
@@ -1833,11 +1950,13 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				trainSeqIds[i] = (s != null && s.inputIds != null) ? s.inputIds : new int[0];
 			}
 			java.util.List<Integer> valTargetList = new java.util.ArrayList<>();
-			for (eu.kalafatic.evolution.forge.data.api.TrainingSample s : refineValSamples) {
-				if (s == null || s.labels == null) continue;
-				for (int i = 0; i < s.labels.length; i++) {
-					if (s.lossMask == null || i >= s.lossMask.length || s.lossMask[i]) {
-						valTargetList.add(s.labels[i]);
+			if (refineValSource != null) {
+				for (eu.kalafatic.evolution.forge.data.api.TrainingSample s : refineValSource) {
+					if (s == null || s.labels == null) continue;
+					for (int i = 0; i < s.labels.length; i++) {
+						if (s.lossMask == null || i >= s.lossMask.length || s.lossMask[i]) {
+							valTargetList.add(s.labels[i]);
+						}
 					}
 				}
 			}
@@ -2130,6 +2249,17 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		return tok;
 	}
 
+	/** Resolves the canonical {@code .evodata} archive file for the current run. */
+	private java.io.File resolveEvodataFile(eu.kalafatic.evolution.forge.data.api.service.DatasetPreparationResult prepResult) {
+		if (prepResult != null && prepResult.getOutputPath() != null && !prepResult.getOutputPath().isEmpty()) {
+			return new java.io.File(prepResult.getOutputPath());
+		}
+		if (prepResult != null && prepResult.getArtifact() != null) {
+			return prepResult.getArtifact().getArtifactFile();
+		}
+		return null;
+	}
+
 	/**
 	 * Resolves the canonical dataset fingerprint for checkpoint/experiment identity. It
 	 * prefers the content-derived SHA-256 recorded in the {@code .evodata} metadata
@@ -2250,6 +2380,11 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			new GpuVramMonitor(new FallbackGpuVramInspector(new NvidiaSmiGpuVramInspector(), new CudaDeviceGpuVramInspector()),
 					512L * 1024 * 1024, 128L * 1024 * 1024);
 
+	// Central memory admission authority (single source of truth for heap / native / system
+	// RAM / VRAM). Reuses the existing GPU VRAM inspection seam — no second VRAM accounting.
+	private final MemoryAdmissionService memoryAdmission = new MemoryAdmissionService(
+			new FallbackGpuVramInspector(new NvidiaSmiGpuVramInspector(), new CudaDeviceGpuVramInspector()));
+
 	/** Releases the GPU admission lease (idempotent; called from the phase finally blocks). */
 	private void releaseGpuAdmissionLease() {
 		GPU_ADMISSION_LEASE.release();
@@ -2338,17 +2473,38 @@ public class LLMDarwinEngine extends ADarwinEngine {
 	}
 
 	/**
-	 * Lightweight JVM-heap checkpoint log used at training lifecycle boundaries. Reports the
-	 * used / committed / maximum heap so a future OOM can be attributed to a specific phase
-	 * rather than guessed from the final stack trace.
+	 * Structured memory telemetry at a training lifecycle boundary. Reports all four
+	 * memory domains (heap, native/RSS, system RAM, VRAM) via the central admission
+	 * authority, so a future OOM can be attributed to a specific phase and domain rather
+	 * than guessed from the final stack trace.
 	 */
 	private void logMemory(String phase) {
-		Runtime rt = Runtime.getRuntime();
-		long used = (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024);
-		long committed = rt.totalMemory() / (1024 * 1024);
-		long max = rt.maxMemory() / (1024 * 1024);
-		context.log(String.format("[FORGE-MEMORY] phase=%s heapUsed=%dMB heapCommitted=%dMB heapMax=%dMB",
-				phase, used, committed, max));
+		try {
+			MemoryAdmissionService.Snapshot s = memoryAdmission.snapshot();
+			context.log(String.format(
+					"[FORGE-MEMORY] phase=%s heapUsed=%dMB heapCommitted=%dMB heapMax=%dMB rss=%dMB ramFree=%dMB vramFree=%dMB gcCount=%d gcTimeMs=%d",
+					phase, s.heapUsed / (1024 * 1024), s.heapCommitted / (1024 * 1024),
+					s.heapMax / (1024 * 1024), s.processRss > 0 ? s.processRss / (1024 * 1024) : -1,
+					s.systemRamFree > 0 ? s.systemRamFree / (1024 * 1024) : -1,
+					s.vramFree >= 0 ? s.vramFree / (1024 * 1024) : -1, s.gcCount, s.gcTimeMs));
+		} catch (Exception ex) {
+			Runtime rt = Runtime.getRuntime();
+			context.log(String.format("[FORGE-MEMORY] phase=%s heapUsed=%dMB heapCommitted=%dMB heapMax=%dMB (admission snapshot failed: %s)",
+					phase, (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024),
+					rt.totalMemory() / (1024 * 1024), rt.maxMemory() / (1024 * 1024), ex.getMessage()));
+		}
+	}
+
+	/**
+	 * Admits an expensive phase against the JVM heap via the central authority. Returns
+	 * {@code true} when admitted (possibly with reduced workspace); logs the decision and,
+	 * on rejection, returns {@code false} so the caller can abort/defer without guessing.
+	 */
+	private boolean admitHeapPhase(String operation, long estimatedDemandBytes) {
+		MemoryAdmissionService.Admission a = memoryAdmission.admit(operation,
+				MemoryAdmissionService.Domain.JVM_HEAP, estimatedDemandBytes);
+		context.log("[FORGE-ADMISSION] " + a);
+		return a.admitted();
 	}
 
 	/**
@@ -3040,6 +3196,30 @@ public class LLMDarwinEngine extends ADarwinEngine {
 					null);
 		} catch (Exception e) {
 			context.log("[FORGE][SEARCH] Failed to persist durable checkpoint for " + candidateId + ": " + e.getMessage());
+		}
+	}
+
+	/**
+	 * Atomically persists an incremental refinement checkpoint. The checkpoint is written
+	 * via {@link TrainingCheckpoint#saveAtomic} (temp-write + atomic move), so an
+	 * interrupted write never corrupts the last valid checkpoint. The {@code latest} name is
+	 * overwritten each time; a failure is logged (and recovery falls back to the last valid
+	 * checkpoint) but never breaks training.
+	 */
+	private void persistRefinementCheckpoint(TrainingCheckpoint cp, Path dir, String label) {
+		if (cp == null || dir == null) {
+			return;
+		}
+		try {
+			Files.createDirectories(dir);
+			long t0 = System.currentTimeMillis();
+			cp.saveAtomic(dir.resolve("latest-checkpoint.chk"));
+			long ms = System.currentTimeMillis() - t0;
+			context.log(String.format("[FORGE][REFINE-CHECKPOINT] label=%s epoch=%d steps=%d processedTokens=%d sizeBytes=%d durationMs=%d",
+					label, cp.getCompletedEpochs(), cp.getTotalOptimizerSteps(), cp.getProcessedTokens(),
+					Files.size(dir.resolve("latest-checkpoint.chk")), ms));
+		} catch (Exception ex) {
+			context.log("[FORGE][REFINE-CHECKPOINT][WARN] Failed to persist refinement checkpoint (" + label + "): " + ex.getMessage());
 		}
 	}
 

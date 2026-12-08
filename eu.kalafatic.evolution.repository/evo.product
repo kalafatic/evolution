@@ -9,7 +9,7 @@
    <launcherArgs>
       <programArgs>-nosplash
       </programArgs>
-      <vmArgs>-Xms2g -Xmx16g -Dfile.encoding=UTF-8 --enable-native-access=ALL-UNNAMED
+      <vmArgs>-Xms2g -Xmx16g -Dfile.encoding=UTF-8 --enable-native-access=ALL-UNNAMED -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=${user.home}/.evo-forge/diagnostics/heapdump.hprof -Xlog:gc*,safepoint:file=${user.home}/.evo-forge/diagnostics/gc.log:time,uptime,level,tags:filecount=4,filesize=20m
       </vmArgs>
       <vmArgsMac>-XstartOnFirstThread -Dorg.eclipse.swt.internal.carbon.smallFonts
       </vmArgsMac>

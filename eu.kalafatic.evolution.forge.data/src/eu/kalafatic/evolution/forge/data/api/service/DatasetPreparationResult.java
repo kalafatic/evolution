@@ -60,6 +60,20 @@ public class DatasetPreparationResult {
     public List<NormalizedSample> getSamples() { return samples; }
     public void setSamples(List<NormalizedSample> samples) { this.samples = samples; }
 
+    /**
+     * Releases the in-memory normalized-sample list (and the artifact's train/validation
+     * lists) after the bounded tokenizer sample, screening subset, token counts and
+     * fingerprint have been extracted. The canonical {@code .evodata} archive remains the
+     * source of truth and can be streamed or reloaded on demand. This lets the AUTO path
+     * drop the dataset-size-proportional sample list (A2) before training.
+     */
+    public void releaseInMemorySamples() {
+        this.samples = new ArrayList<>();
+        if (this.artifact != null) {
+            this.artifact.releaseInMemorySamples();
+        }
+    }
+
     public int getSourcesProcessed() { return sourcesProcessed; }
     public void setSourcesProcessed(int sourcesProcessed) { this.sourcesProcessed = sourcesProcessed; }
 

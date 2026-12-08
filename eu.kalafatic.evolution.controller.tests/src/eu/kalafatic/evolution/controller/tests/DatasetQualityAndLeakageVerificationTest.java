@@ -153,36 +153,50 @@ public class DatasetQualityAndLeakageVerificationTest {
 
     @Test
     public void testTrainValidationLeakagePreventionInEvoDatasetArtifact() throws Exception {
-        File targetEvodata = tempFolder.newFile("leakage_test.evodata");
+        // The split uses Collections.shuffle(units, new Random(42)) to choose which records
+        // go to validation, so a test must NOT depend on a particular sample being selected.
+        // We make the duplicate relationship deterministic regardless of shuffle order: two
+        // records with identical content are created, and a 50/50 split guarantees one lands
+        // in train and the other in validation. Whichever record is assigned to validation is
+        // therefore an exact duplicate of the training record and must be excluded.
 
-        List<NormalizedSample> samples = new ArrayList<>();
-        // Create 10 samples
-        for (int i = 0; i < 10; i++) {
-            samples.add(NormalizedSample.createTextSample("Unique training statement number " + i + " for leakage test.", "src"));
-        }
-        // Force sample 9 (which would be in validation split with 10% split) to be an exact duplicate of sample 0
-        samples.set(9, NormalizedSample.createTextSample("Unique training statement number 0 for leakage test.", "src"));
+        // Phase A: a validation record that duplicates a training record is excluded.
+        File leakEvodata = tempFolder.newFile("leakage_excluded.evodata");
+        List<NormalizedSample> dupSamples = new ArrayList<>();
+        dupSamples.add(NormalizedSample.createTextSample("Deterministic duplicate content for leakage test.", "src"));
+        dupSamples.add(NormalizedSample.createTextSample("Deterministic duplicate content for leakage test.", "src"));
 
         EvoDataWriter writer = new EvoDataWriter();
-        DatasetSourceConfig config = new DatasetSourceConfig("LOCAL", targetEvodata.getAbsolutePath());
-        DatasetSourceStats stats = new DatasetSourceStats();
+        DatasetSourceConfig dupConfig = new DatasetSourceConfig("LOCAL", leakEvodata.getAbsolutePath());
+        DatasetSourceStats dupStats = new DatasetSourceStats();
+        EvoDatasetArtifact dupArtifact = writer.write(leakEvodata, dupSamples, dupConfig, dupStats, 0.5);
 
-        EvoDatasetArtifact artifact = writer.write(targetEvodata, samples, config, stats, 0.1);
+        assertNotNull(dupArtifact);
+        assertEquals(EvoDatasetArtifact.Status.READY, dupArtifact.getStatus());
+        assertEquals("one duplicate record must remain in training", 1, dupArtifact.getTrainSamples().size());
+        assertEquals("Leaking validation sample must be excluded", 0, dupArtifact.getValSamples().size());
+        assertEquals("Train/val leakage count must be recorded as 1", 1, dupStats.getTrainValLeakageCount());
 
-        assertNotNull(artifact);
-        assertEquals(EvoDatasetArtifact.Status.READY, artifact.getStatus());
+        EvoDatasetArtifact dupLoaded = EvoDatasetArtifact.load(leakEvodata);
+        assertEquals(1, dupLoaded.getTrainSamples().size());
+        assertEquals(0, dupLoaded.getValSamples().size());
+        assertTrue("Report must mention Train/Val Leakage Filtered: 1",
+                dupLoaded.buildReportText().contains("Train/Val Leakage Filtered: 1"));
 
-        // Validate that train and validation samples do not contain identical items
-        assertEquals(9, artifact.getTrainSamples().size());
-        assertEquals("Leaking validation sample must be excluded", 0, artifact.getValSamples().size());
-        assertEquals("Train/val leakage count must be recorded as 1", 1, stats.getTrainValLeakageCount());
+        // Phase B: a non-duplicate validation record is retained (no false exclusion).
+        File distinctEvodata = tempFolder.newFile("leakage_retained.evodata");
+        List<NormalizedSample> distinctSamples = new ArrayList<>();
+        distinctSamples.add(NormalizedSample.createTextSample("First distinct validation record content.", "src"));
+        distinctSamples.add(NormalizedSample.createTextSample("Second distinct validation record content.", "src"));
 
-        EvoDatasetArtifact loaded = EvoDatasetArtifact.load(targetEvodata);
-        assertEquals(9, loaded.getTrainSamples().size());
-        assertEquals(0, loaded.getValSamples().size());
+        DatasetSourceConfig distinctConfig = new DatasetSourceConfig("LOCAL", distinctEvodata.getAbsolutePath());
+        DatasetSourceStats distinctStats = new DatasetSourceStats();
+        EvoDatasetArtifact distinctArtifact = writer.write(distinctEvodata, distinctSamples, distinctConfig, distinctStats, 0.5);
 
-        String report = loaded.buildReportText();
-        assertTrue("Report must mention Train/Val Leakage Filtered", report.contains("Train/Val Leakage Filtered: 1"));
+        assertNotNull(distinctArtifact);
+        assertEquals("distinct training record must remain", 1, distinctArtifact.getTrainSamples().size());
+        assertEquals("distinct validation record must be retained", 1, distinctArtifact.getValSamples().size());
+        assertEquals("no leakage must be recorded for distinct records", 0, distinctStats.getTrainValLeakageCount());
     }
 
     @Test

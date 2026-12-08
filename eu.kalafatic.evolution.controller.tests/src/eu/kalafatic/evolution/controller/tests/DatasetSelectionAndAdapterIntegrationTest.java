@@ -221,8 +221,16 @@ public class DatasetSelectionAndAdapterIntegrationTest {
         // Load back
         EvoDatasetArtifact loaded = EvoDatasetArtifact.load(evodataFile);
         assertEquals(2, loaded.getTrainSamples().size());
-        assertEquals(TrainingSampleType.TEXT, loaded.getTrainSamples().get(0).getType());
-        assertEquals(TrainingSampleType.CONVERSATION, loaded.getTrainSamples().get(1).getType());
+        // The train/validation split shuffles units with a fixed Random(42) seed, so the
+        // on-disk order is deterministic but NOT the input order. Verify type-preservation
+        // round-trip order-independently: both a TEXT and a CONVERSATION sample must survive,
+        // each with its correct type.
+        java.util.Set<TrainingSampleType> loadedTypes = new java.util.HashSet<>();
+        for (eu.kalafatic.evolution.forge.data.api.NormalizedSample s : loaded.getTrainSamples()) {
+            loadedTypes.add(s.getType());
+        }
+        assertEquals("both TEXT and CONVERSATION types must survive the round-trip",
+                java.util.Set.of(TrainingSampleType.TEXT, TrainingSampleType.CONVERSATION), loadedTypes);
 
         // Call save again and verify total tokens are NOT accumulated twice
         long firstTotal = artifact.getTotalTrainTokens();

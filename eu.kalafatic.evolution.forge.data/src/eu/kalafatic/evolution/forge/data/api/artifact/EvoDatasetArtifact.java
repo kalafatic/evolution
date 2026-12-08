@@ -58,6 +58,7 @@ public class EvoDatasetArtifact {
     private String tokenizerVersion;
     private int tokenizerVocabSize;
     private String dataSha256 = null;
+    private String valSha256 = null;
     private final List<String> tokenizerSpecialTokens = new ArrayList<>();
     private String loadDiagnostics = "";
 
@@ -249,6 +250,9 @@ public class EvoDatasetArtifact {
             actualTrainingBytes = writeJsonlStreamed(zos, trainSamples, trainMd);
             zos.closeEntry();
             trainSha256 = digestHex(trainMd);
+            // Record the canonical content-derived fingerprint so a freshly-saved artifact
+            // reports the same identity as a re-loaded one (no re-hash on read).
+            this.dataSha256 = trainSha256;
 
             // 2. val_data.jsonl (streamed)
             ZipEntry zeVal = new ZipEntry("val_data.jsonl");
@@ -258,6 +262,7 @@ public class EvoDatasetArtifact {
             actualValidationBytes = writeJsonlStreamed(zos, valSamples, valMd);
             zos.closeEntry();
             valSha256 = digestHex(valMd);
+            this.valSha256 = valSha256;
 
             // Stats must be finalized before the report/metadata text is built, so the
             // measured byte counts are reflected in both documents.
@@ -337,27 +342,91 @@ public class EvoDatasetArtifact {
         }
     }
 
+    /**
+     * Bounded-memory validation: verifies archive integrity and content requirements by
+     * streaming entries (checksum verification, record counting, placeholder scan) without
+     * materializing the complete sample list. This keeps both the write path ({@link #save})
+     * and the metadata-rewrite path ({@link #rewriteMetadataWithTokenizerIdentity}) bounded.
+     */
     private void validateArtifact(File file) throws Exception {
         if (!file.exists() || file.length() == 0) {
             this.status = Status.FAILED;
             throw new IllegalStateException("Dataset artifact file is missing or 0 bytes.");
         }
 
-        EvoDatasetArtifact loaded = load(file);
-        if (loaded.getStatus() == Status.CORRUPTED) {
-            this.status = Status.FAILED;
-            throw new IllegalStateException("Validation failed: dataset artifact integrity check failed: " + loaded.getLoadDiagnostics());
-        }
-        if (loaded.getTrainSamples().isEmpty()) {
-            this.status = Status.FAILED;
-            throw new IllegalStateException("Validation failed: Dataset artifact contains 0 training samples.");
+        // Pass 1: load metadata.json (small) to obtain the recorded entry checksums.
+        Map<String, String> entrySha256 = new HashMap<>();
+        try (ZipInputStream zis = new ZipInputStream(new FileInputStream(file), StandardCharsets.UTF_8)) {
+            ZipEntry entry;
+            while ((entry = zis.getNextEntry()) != null) {
+                String name = entry.getName();
+                if (name != null && !name.contains("..") && "metadata.json".equals(new File(name).getName())) {
+                    byte[] metaBytes = zis.readAllBytes(); // metadata.json is small (bounded)
+                    JSONObject metaJson = new JSONObject(new String(metaBytes, StandardCharsets.UTF_8));
+                    JSONObject filesObj = metaJson.optJSONObject("files");
+                    if (filesObj != null) {
+                        for (Object keyObj : filesObj.keySet()) {
+                            String key = (String) keyObj;
+                            JSONObject fObj = filesObj.optJSONObject(key);
+                            if (fObj != null) {
+                                String sha = fObj.optString("sha256", "");
+                                if (!sha.isEmpty()) {
+                                    entrySha256.put(key, sha);
+                                }
+                            }
+                        }
+                    }
+                }
+                zis.closeEntry();
+            }
         }
 
-        for (NormalizedSample s : loaded.getTrainSamples()) {
-            if (s.toFullText().contains("Sample #") && s.toFullText().contains("Normalized sample content")) {
-                this.status = Status.FAILED;
-                throw new IllegalStateException("Validation failed: Artifact contains synthetic placeholder records.");
+        // Pass 2: stream data entries, verifying checksums (exact raw bytes) and scanning
+        // for placeholders. The DigestInputStream hashes the exact decompressed entry bytes
+        // as they pass through, so no reconstructed-line assumption is required.
+        long trainRecords = 0;
+        java.util.List<String> integrityFailures = new ArrayList<>();
+        try (ZipInputStream zis = new ZipInputStream(new FileInputStream(file), StandardCharsets.UTF_8)) {
+            ZipEntry entry;
+            while ((entry = zis.getNextEntry()) != null) {
+                String name = entry.getName();
+                if (name == null || name.contains("..") || name.startsWith("/") || name.contains("\\..") || name.contains("../")) {
+                    zis.closeEntry();
+                    continue;
+                }
+                String normalizedName = new File(name).getName();
+                if ("data.jsonl".equals(normalizedName) || "val_data.jsonl".equals(normalizedName)) {
+                    java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+                    java.io.InputStream digestStream = new java.security.DigestInputStream(zis, md);
+                    BufferedReader r = new BufferedReader(new InputStreamReader(digestStream, StandardCharsets.UTF_8));
+                    String line;
+                    while ((line = r.readLine()) != null) {
+                        if (line.trim().isEmpty()) continue;
+                        if ("data.jsonl".equals(normalizedName)) {
+                            trainRecords++;
+                            if (line.contains("Sample #") && line.contains("Normalized sample content")) {
+                                this.status = Status.FAILED;
+                                throw new IllegalStateException("Validation failed: Artifact contains synthetic placeholder records.");
+                            }
+                        }
+                    }
+                    String storedSha = entrySha256.get(normalizedName);
+                    String computedSha = digestHex(md);
+                    if (storedSha != null && !storedSha.isEmpty() && !storedSha.equals(computedSha)) {
+                        integrityFailures.add(normalizedName + " checksum mismatch");
+                    }
+                }
+                zis.closeEntry();
             }
+        }
+
+        if (!integrityFailures.isEmpty()) {
+            this.status = Status.FAILED;
+            throw new IllegalStateException("Validation failed: dataset artifact integrity check failed: " + String.join("; ", integrityFailures));
+        }
+        if (trainRecords == 0) {
+            this.status = Status.FAILED;
+            throw new IllegalStateException("Validation failed: Dataset artifact contains 0 training samples.");
         }
     }
 
@@ -424,6 +493,7 @@ public class EvoDatasetArtifact {
                 // dataset fingerprint (deterministic, full-corpus identity without
                 // requiring the complete corpus String in heap).
                 artifact.dataSha256 = entrySha256.get("data.jsonl");
+                artifact.valSha256 = entrySha256.get("val_data.jsonl");
 
                 JSONObject tokenizerObj = metaJson.optJSONObject("tokenizer");
                 if (tokenizerObj != null) {
@@ -492,7 +562,11 @@ public class EvoDatasetArtifact {
             }
         }
 
-        // Pass 2: data entries with checksum verification
+        // Pass 2: data entries with checksum verification. Stream-parse each entry line by
+        // line (DigestInputStream hashes the exact raw bytes) instead of readAllBytes +
+        // split("\n"), which transiently tripled memory (byte[] + UTF-16 String + String[]).
+        // The resulting trainSamples/valSamples lists are still materialized — that is
+        // load()'s contract — but the transient archive-wide copies are eliminated.
         List<String> integrityFailures = new ArrayList<>();
         try (ZipInputStream zis = new ZipInputStream(new FileInputStream(file), StandardCharsets.UTF_8)) {
             ZipEntry entry;
@@ -506,20 +580,12 @@ public class EvoDatasetArtifact {
                 String normalizedName = new File(name).getName();
                 if ("data.jsonl".equals(normalizedName) || "val_data.jsonl".equals(normalizedName)) {
                     boolean isVal = "val_data.jsonl".equals(normalizedName);
-                    byte[] entryBytes = zis.readAllBytes();
+                    java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+                    java.io.InputStream digestStream = new java.security.DigestInputStream(zis, md);
+                    BufferedReader r = new BufferedReader(new InputStreamReader(digestStream, StandardCharsets.UTF_8));
 
-                    String storedSha = entrySha256.get(normalizedName);
-                    if (storedSha != null && !storedSha.isEmpty()) {
-                        String computedSha = sha256Hex(entryBytes);
-                        if (!storedSha.equals(computedSha)) {
-                            integrityFailures.add(normalizedName + " checksum mismatch (stored " + storedSha + ", computed " + computedSha + ")");
-                        }
-                    }
-
-                    String content = new String(entryBytes, StandardCharsets.UTF_8);
-                    String[] lines = content.split("\n");
-
-                    for (String line : lines) {
+                    String line;
+                    while ((line = r.readLine()) != null) {
                         String trimmed = line.trim();
                         if (!trimmed.isEmpty()) {
                             try {
@@ -585,6 +651,12 @@ public class EvoDatasetArtifact {
                                 }
                             }
                         }
+                    }
+
+                    String storedSha = entrySha256.get(normalizedName);
+                    String computedSha = digestHex(md);
+                    if (storedSha != null && !storedSha.isEmpty() && !storedSha.equals(computedSha)) {
+                        integrityFailures.add(normalizedName + " checksum mismatch (stored " + storedSha + ", computed " + computedSha + ")");
                     }
                 }
                 zis.closeEntry();
@@ -806,55 +878,130 @@ public class EvoDatasetArtifact {
         }
         setTokenizerIdentity(type, version, vocabSize, specialTokens);
 
-        Map<String, byte[]> entries = new HashMap<>();
+        // Bounded-memory rewrite (A4): stream each entry from the source archive to a
+        // temporary archive with a fixed 8 KiB copy buffer, computing SHA-256 and byte
+        // counts incrementally. data.jsonl / val_data.jsonl are copied byte-for-byte, so
+        // their checksums (and therefore the dataset fingerprint) are preserved without
+        // ever materializing the complete archive in heap. Only the small metadata.json
+        // and report.txt documents are held in memory.
+        File tempFile = new File(artifactFile.getAbsolutePath() + ".tmp");
+        long fixedTimestamp = 1704067200000L;
+
+        String trainSha256 = null;
+        String valSha256 = null;
+        String reportSha256 = null;
+        long trainBytes = 0;
+        long valBytes = 0;
         byte[] reportBytes = null;
-        try (ZipInputStream zis = new ZipInputStream(new FileInputStream(artifactFile), StandardCharsets.UTF_8)) {
+
+        try (ZipInputStream zis = new ZipInputStream(new FileInputStream(artifactFile), StandardCharsets.UTF_8);
+             ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(tempFile), StandardCharsets.UTF_8)) {
             ZipEntry entry;
             while ((entry = zis.getNextEntry()) != null) {
                 String name = entry.getName();
-                if (name != null && !name.contains("..")) {
-                    String normalized = new File(name).getName();
-                    byte[] bytes = zis.readAllBytes();
-                    if ("report.txt".equals(normalized)) {
-                        reportBytes = bytes;
-                    } else if (!"metadata.json".equals(normalized)) {
-                        entries.put(normalized, bytes);
+                if (name == null || name.contains("..") || name.startsWith("/") || name.contains("\\..") || name.contains("../")) {
+                    zis.closeEntry();
+                    continue;
+                }
+                String normalized = new File(name).getName();
+                if ("metadata.json".equals(normalized)) {
+                    // Metadata is regenerated (tokenizer identity changed); skip source copy.
+                    zis.closeEntry();
+                    continue;
+                }
+                java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+                if ("data.jsonl".equals(normalized)) {
+                    ZipEntry out = new ZipEntry(normalized);
+                    out.setTime(fixedTimestamp);
+                    zos.putNextEntry(out);
+                    trainBytes = streamCopyEntry(zis, zos, md);
+                    zos.closeEntry();
+                    trainSha256 = digestHex(md);
+                    this.dataSha256 = trainSha256;
+                } else if ("val_data.jsonl".equals(normalized)) {
+                    ZipEntry out = new ZipEntry(normalized);
+                    out.setTime(fixedTimestamp);
+                    zos.putNextEntry(out);
+                    valBytes = streamCopyEntry(zis, zos, md);
+                    zos.closeEntry();
+                    valSha256 = digestHex(md);
+                    this.valSha256 = valSha256;
+                } else if ("report.txt".equals(normalized)) {
+                    // report.txt is a small text document; capture it to preserve provenance,
+                    // and stream-copy it unchanged.
+                    java.io.ByteArrayOutputStream reportBos = new java.io.ByteArrayOutputStream(4096);
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = zis.read(buf)) > 0) {
+                        reportBos.write(buf, 0, n);
+                        md.update(buf, 0, n);
                     }
+                    reportBytes = reportBos.toByteArray();
+                    reportSha256 = digestHex(md);
+                    ZipEntry out = new ZipEntry(normalized);
+                    out.setTime(fixedTimestamp);
+                    zos.putNextEntry(out);
+                    zos.write(reportBytes);
+                    zos.closeEntry();
+                } else {
+                    // Preserve any other archive entry (provenance) byte-for-byte.
+                    ZipEntry out = new ZipEntry(normalized);
+                    out.setTime(fixedTimestamp);
+                    zos.putNextEntry(out);
+                    streamCopyEntry(zis, zos, md);
+                    zos.closeEntry();
                 }
                 zis.closeEntry();
             }
-        }
 
-        byte[] trainBytes = entries.get("data.jsonl");
-        byte[] valBytes = entries.get("val_data.jsonl");
-        if (trainBytes == null) {
-            throw new IllegalStateException("Artifact has no data.jsonl entry");
-        }
-        byte[] newReportBytes = (reportBytes != null) ? reportBytes : buildReportText().getBytes(StandardCharsets.UTF_8);
-        byte[] metaBytes = buildMetadataJson(
-                sha256Hex(trainBytes),
-                sha256Hex(valBytes != null ? valBytes : new byte[0]),
-                sha256Hex(newReportBytes),
-                trainBytes.length,
-                valBytes != null ? valBytes.length : 0
-        ).getBytes(StandardCharsets.UTF_8);
-
-        File tempFile = new File(artifactFile.getAbsolutePath() + ".tmp");
-        long fixedTimestamp = 1704067200000L;
-        try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(tempFile), StandardCharsets.UTF_8)) {
-            writeEntry(zos, "data.jsonl", trainBytes, fixedTimestamp);
-            if (valBytes != null) {
-                writeEntry(zos, "val_data.jsonl", valBytes, fixedTimestamp);
+            if (trainSha256 == null) {
+                throw new IllegalStateException("Artifact has no data.jsonl entry");
             }
+            if (reportSha256 == null) {
+                reportBytes = buildReportText().getBytes(StandardCharsets.UTF_8);
+                reportSha256 = sha256Hex(reportBytes);
+            }
+
+            byte[] metaBytes = buildMetadataJson(
+                    trainSha256,
+                    valSha256 != null ? valSha256 : sha256Hex(new byte[0]),
+                    reportSha256,
+                    trainBytes,
+                    valBytes
+            ).getBytes(StandardCharsets.UTF_8);
             writeEntry(zos, "metadata.json", metaBytes, fixedTimestamp);
-            writeEntry(zos, "report.txt", newReportBytes, fixedTimestamp);
         }
+
+        // Validate the rewritten archive before atomically replacing the original. A failed
+        // rewrite must never destroy the last valid archive (the original is untouched until
+        // the temporary archive passes integrity validation).
+        validateArtifact(tempFile);
+
         if (artifactFile.exists()) {
             artifactFile.delete();
         }
         if (!tempFile.renameTo(artifactFile)) {
             java.nio.file.Files.move(tempFile.toPath(), artifactFile.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
         }
+    }
+
+    /**
+     * Streams one archive entry from {@code zis} to {@code zos} through a fixed buffer,
+     * feeding every byte into {@code md} (may be null) and returning the byte count. Bounded
+     * memory: only the fixed buffer is retained, never the complete entry.
+     */
+    private static long streamCopyEntry(ZipInputStream zis, ZipOutputStream zos, java.security.MessageDigest md) throws java.io.IOException {
+        byte[] buf = new byte[8192];
+        long total = 0;
+        int n;
+        while ((n = zis.read(buf)) > 0) {
+            zos.write(buf, 0, n);
+            if (md != null) {
+                md.update(buf, 0, n);
+            }
+            total += n;
+        }
+        return total;
     }
 
     private static void writeEntry(ZipOutputStream zos, String name, byte[] bytes, long timestamp) throws java.io.IOException {
@@ -874,17 +1021,35 @@ public class EvoDatasetArtifact {
     public long getTotalValTokens() { return totalValTokens; }
 
     /**
-     * Returns the canonical content-derived dataset fingerprint: the SHA-256 of the
-     * {@code data.jsonl} training entry recorded in {@code metadata.json}. It is
-     * deterministic (independent of archive filename/timestamps) and is derived without
-     * materializing the complete corpus in JVM heap.
+     * Returns the canonical content-derived dataset fingerprint: the SHA-256 over the
+     * concatenation of the recorded {@code data.jsonl} and {@code val_data.jsonl} entry
+     * checksums, so the fingerprint covers the complete canonical dataset (training and
+     * validation partitions) consistently. It is deterministic (independent of archive
+     * filename/timestamps), is preserved byte-for-byte across save, reload and tokenizer
+     * metadata rewrite, and is derived without materializing the complete corpus in heap.
      *
-     * @return {@code "sha256:<hex>"} when available, otherwise {@code null}
+     * @return {@code "sha256:<hex>"} when the training-entry checksum is available,
+     *         otherwise {@code null}
      */
     public String getDatasetFingerprint() {
         if (dataSha256 == null || dataSha256.isEmpty()) {
             return null;
         }
-        return "sha256:" + dataSha256;
+        // Combine both partition checksums so a change to either partition changes the
+        // fingerprint (train/validation entries are included consistently).
+        String combined = dataSha256 + "|" + (valSha256 != null ? valSha256 : "");
+        return "sha256:" + sha256Hex(combined.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /**
+     * Releases the in-memory normalized-sample lists (train and validation) after the
+     * archive has been written and validated. The archive remains the canonical source of
+     * truth and can be re-read via {@link #load(File)} or streamed. This lets the
+     * production AUTO path drop the dataset-size-proportional heap list (A2) once the
+     * bounded tokenizer sample and screening subset have been extracted.
+     */
+    public void releaseInMemorySamples() {
+        trainSamples.clear();
+        valSamples.clear();
     }
 }

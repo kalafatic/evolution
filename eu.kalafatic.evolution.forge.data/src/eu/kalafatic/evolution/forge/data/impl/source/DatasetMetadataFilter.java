@@ -30,6 +30,14 @@ public final class DatasetMetadataFilter {
             return true;
         }
 
+        // 1b. Forge output directories: a forge session writes its own .evo / .evodata /
+        //     Modelfile / forging.log / checkpoints under dist/. Re-ingesting those outputs
+        //     as source data corrupts the dataset and silently breaks checkpoint resume (a
+        //     second execution would scan the first run's outputs and change the fingerprint).
+        if (pathStr.contains("/dist/")) {
+            return true;
+        }
+
         String fileName = path.getFileName() != null ? path.getFileName().toString().toLowerCase(Locale.ROOT) : "";
 
         // 2. Specific metadata/infrastructure files

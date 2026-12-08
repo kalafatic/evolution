@@ -469,7 +469,15 @@ public class GpuTrainingAdapter {
      * defined by iterator exhaustion; the final partial batch is processed, never dropped.
      * CPU and CUDA consume the same logical stream; only physical batch size may differ.
      */
+    /**
+     * Binary-compatible overload (validation supplied as a {@link List}). Delegates to the
+     * {@link Iterable} overload.
+     */
     public void train(Iterable<TrainingSample> source, List<TrainingSample> valSamples, int epochs) {
+        train(source, (Iterable<TrainingSample>) valSamples, epochs);
+    }
+
+    public void train(Iterable<TrainingSample> source, Iterable<TrainingSample> valSource, int epochs) {
         resetRunState();
         if (source == null) {
             return;
@@ -557,8 +565,8 @@ public class GpuTrainingAdapter {
                 epochsTrained = epoch + 1;
 
                 double valLoss = Double.NaN;
-                if (valSamples != null && !valSamples.isEmpty()) {
-                    valLoss = evaluateValidationOnDevice(session, valSamples);
+                if (valSource != null) {
+                    valLoss = evaluateValidationOnDevice(session, valSource);
                 }
 
                 TrainingController.Action action = controller.observe(epoch + 1, avgTrainLoss, valLoss);
@@ -1028,13 +1036,13 @@ public class GpuTrainingAdapter {
      * are evaluated without touching the CPU model. This is numerically equivalent to
      * {@link #evaluateValidation} but avoids the large CPU-side attention activations.
      */
-    private double evaluateValidationOnDevice(GpuTrainingEngine.Session session, List<TrainingSample> valSamples) {
-        if (valSamples == null || valSamples.isEmpty()) {
+    private double evaluateValidationOnDevice(GpuTrainingEngine.Session session, Iterable<TrainingSample> valSource) {
+        if (valSource == null) {
             return Double.NaN;
         }
         double totalLoss = 0.0;
         long totalValid = 0;
-        for (TrainingSample s : valSamples) {
+        for (TrainingSample s : valSource) {
             if (s == null || s.inputIds == null || s.inputIds.length == 0) {
                 continue;
             }

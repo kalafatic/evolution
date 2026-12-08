@@ -191,4 +191,60 @@ public class StreamingTrainingDataTest {
         String fp3 = EvoDatasetArtifact.load(f3).getDatasetFingerprint();
         assertFalse("different content must yield a different fingerprint", fp1.equals(fp3));
     }
+
+    @Test
+    public void testStreamingNormalizedDataBoundedSampling() throws Exception {
+        // StreamingNormalizedData must yield every record incrementally (no list materialization)
+        // and sampleBounded must return a bounded, deterministic strided subset.
+        List<NormalizedSample> samples = new ArrayList<>();
+        for (int i = 0; i < 120; i++) {
+            NormalizedSample s = new NormalizedSample();
+            s.setId("rec-" + i);
+            s.setType(TrainingSampleType.TEXT);
+            s.setText("record " + i + " the quick brown fox jumps over the lazy dog. ");
+            samples.add(s);
+        }
+        File f = new File(tempFolder.getRoot(), "streamnorm.evodata");
+        EvoDatasetArtifact artifact = new EvoDatasetArtifact(f);
+        DatasetSourceConfig config = new DatasetSourceConfig();
+        config.setSourceType("SYNTHETIC");
+        DatasetSourceStats stats = new DatasetSourceStats();
+        stats.setAcceptedRecords(samples.size());
+        artifact.save(samples, config, stats, 0.0);
+
+        eu.kalafatic.evolution.forge.data.impl.StreamingNormalizedData stream =
+                new eu.kalafatic.evolution.forge.data.impl.StreamingNormalizedData(f, "data.jsonl");
+
+        // Full iteration yields all records (no truncation).
+        int seen = 0;
+        for (NormalizedSample s : stream) {
+            assertNotNull(s);
+            seen++;
+        }
+        assertEquals("streaming must yield every record", samples.size(), seen);
+
+        // countRecords matches the full count.
+        assertEquals("countRecords must match", samples.size(), stream.countRecords());
+
+        // sampleBounded returns exactly maxRecords and is deterministic across two calls.
+        int cap = 20;
+        List<NormalizedSample> sub1 = stream.sampleBounded(cap);
+        List<NormalizedSample> sub2 = stream.sampleBounded(cap);
+        assertEquals("bounded sample must be capped", cap, sub1.size());
+        assertEquals("bounded sample must be deterministic", sub1.size(), sub2.size());
+        for (int i = 0; i < sub1.size(); i++) {
+            assertEquals("bounded sample records must match", sub1.get(i).getId(), sub2.get(i).getId());
+        }
+
+        // The bounded subset must be representative (strided across the whole entry),
+        // i.e. not just the first `cap` records.
+        boolean spansEntry = false;
+        for (NormalizedSample s : sub1) {
+            if (s.getId().equals("rec-119") || s.getId().equals("rec-100")) {
+                spansEntry = true;
+                break;
+            }
+        }
+        assertTrue("bounded sample must span the entry (strided coverage)", spansEntry);
+    }
 }
