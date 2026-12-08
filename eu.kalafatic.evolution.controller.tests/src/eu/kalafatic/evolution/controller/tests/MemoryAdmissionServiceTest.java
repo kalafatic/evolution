@@ -191,4 +191,69 @@ public class MemoryAdmissionServiceTest {
         svc.releaseAll();
         assertTrue(svc.activeReservations().isEmpty());
     }
+
+    @Test
+    public void testPressureHysteresisPreventsOscillation() {
+        MemoryAdmissionService svc = new MemoryAdmissionService(NO_GPU, 0.2, 0.5);
+        // Escalate to CRITICAL at 0.88 utilization.
+        assertEquals(MemoryAdmissionService.PressureState.CRITICAL,
+                svc.assessPressure(Snapshot.heapSnapshot(880, 1000)));
+        // 0.83 is within the hysteresis band below CRITICAL's 0.85 entry → stays CRITICAL.
+        assertEquals(MemoryAdmissionService.PressureState.CRITICAL,
+                svc.assessPressure(Snapshot.heapSnapshot(830, 1000)));
+        // 0.81 has dropped below 0.85 - 0.03 = 0.82 → de-escalates to HIGH.
+        assertEquals(MemoryAdmissionService.PressureState.HIGH,
+                svc.assessPressure(Snapshot.heapSnapshot(810, 1000)));
+        // Reset returns to NORMAL for the next run.
+        svc.resetPressure();
+        assertEquals(MemoryAdmissionService.PressureState.NORMAL, svc.getCurrentPressure());
+    }
+
+    @Test
+    public void testProcessMemoryDistinguishesRssFromVmSize() {
+        MemoryAdmissionService svc = new MemoryAdmissionService(NO_GPU, 0.2, 0.5);
+        Snapshot s = svc.snapshot();
+        if (s.processRss > 0) {
+            // Linux: virtual memory (VmSize) must be >= resident memory (VmRSS).
+            assertTrue("VmSize must be >= VmRSS", s.processVmSize >= s.processRss);
+            assertTrue("native (RSS - committed heap) must be non-negative", s.nativeMemoryBytes() >= 0);
+        } else {
+            // Non-Linux: both must be reported unavailable (-1), never a fabricated zero.
+            assertEquals(-1, s.processVmSize);
+        }
+    }
+
+    @Test
+    public void testReserveAdmittedMatchesGrantedWorkspace() {
+        MemoryAdmissionService svc = new MemoryAdmissionService(NO_GPU, 0.2, 0.5);
+        // A reduced-workspace admission must reserve the reduced demand, not the full one.
+        Admission reduced = Admission.of("op", Domain.JVM_HEAP, Decision.ADMIT_WITH_REDUCED_WORKSPACE,
+                1000L, 500L, 200L, 500L, "reduced");
+        svc.reserveAdmitted("op", Domain.JVM_HEAP, reduced);
+        assertEquals("reduced admission must reserve the reduced demand", 500L, svc.reservedBytes(Domain.JVM_HEAP));
+
+        // A full admission reserves the full demand.
+        svc.releaseAll();
+        Admission full = Admission.of("op", Domain.JVM_HEAP, Decision.ADMIT,
+                1000L, 2000L, 200L, 1000L, "full");
+        svc.reserveAdmitted("op", Domain.JVM_HEAP, full);
+        assertEquals("full admission must reserve the full demand", 1000L, svc.reservedBytes(Domain.JVM_HEAP));
+    }
+
+    @Test
+    public void testConcurrentReservationsAreSummed() {
+        MemoryAdmissionService svc = new MemoryAdmissionService(NO_GPU, 0.2, 0.5);
+        svc.reserve("phase-a", Domain.JVM_HEAP, 1000L);
+        svc.reserve("phase-b", Domain.JVM_HEAP, 2000L);
+        assertEquals(3000L, svc.reservedBytes(Domain.JVM_HEAP));
+        // Reserving a different domain does not affect the heap total.
+        svc.reserve("phase-c", Domain.VRAM, 999L);
+        assertEquals(3000L, svc.reservedBytes(Domain.JVM_HEAP));
+        assertEquals(999L, svc.reservedBytes(Domain.VRAM));
+        svc.release("phase-a");
+        assertEquals(2000L, svc.reservedBytes(Domain.JVM_HEAP));
+        svc.releaseAll();
+        assertEquals(0L, svc.reservedBytes(Domain.JVM_HEAP));
+        assertEquals(0L, svc.reservedBytes(Domain.VRAM));
+    }
 }

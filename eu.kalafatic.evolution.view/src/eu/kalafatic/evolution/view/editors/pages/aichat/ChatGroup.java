@@ -985,6 +985,15 @@ public class ChatGroup extends AEvoGroup {
     private String lastJson = "";
 
     /**
+     * Maximum number of messages serialized into a single WebKit update. Bounding the window
+     * caps the per-refresh JSON payload at a fixed size regardless of the total conversation
+     * length, so a long-running session with thousands of messages can no longer cause
+     * linear, unbounded heap growth from UI refreshes. The complete transcript remains in the
+     * EMF model (server-side) and is not repeatedly copied into the browser update path.
+     */
+    private static final int MAX_BROWSER_MESSAGES = 1000;
+
+    /**
      * True while a JavaHandler BrowserFunction callback is executing on the UI
      * thread. Browser.execute() must never be called synchronously in that state:
      * the nested WebKit call cannot complete until the outer callback returns,
@@ -1011,9 +1020,14 @@ public class ChatGroup extends AEvoGroup {
 
         JSONArray array = new JSONArray();
         if (currentSession != null) {
-            // Optimization: Only send if content changed
-            for (ChatMessage m : currentSession.getMessages()) {
-                JSONObject json = toJsonObject(m);
+            // Bounded window: only the most recent MAX_BROWSER_MESSAGES are serialized into
+            // the browser update payload, so refresh cost and payload size stay bounded even
+            // as the session transcript grows without limit.
+            List<ChatMessage> messages = currentSession.getMessages();
+            int total = messages.size();
+            int start = Math.max(0, total - MAX_BROWSER_MESSAGES);
+            for (int i = start; i < total; i++) {
+                JSONObject json = toJsonObject(messages.get(i));
                 if (json != null) array.put(json);
             }
         }

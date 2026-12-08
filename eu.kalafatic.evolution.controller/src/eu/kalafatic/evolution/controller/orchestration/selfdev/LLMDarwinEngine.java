@@ -526,9 +526,10 @@ public class LLMDarwinEngine extends ADarwinEngine {
 	@Override
 	public OrchestratorResponse orchestrateEvolution(TaskRequest taskRequest, IterationManager iterationManager)
 			throws Exception {
-		// Reset the OOM-containment latch at the very start of the run so a prior run's
-		// abort state can never leak into (and wrongly FAIL) this run.
+		// Reset the OOM-containment latch and the pressure hysteresis state at the very start
+		// of the run so a prior run's abort/pressure state can never leak into this run.
 		forgeOomAborted.set(false);
+		memoryAdmission.resetPressure();
 		long overallForgingStartTime = System.currentTimeMillis();
 		context.setStartTime(Instant.now());
 		OrchestrationState state = context.getOrchestrationState();
@@ -1074,6 +1075,13 @@ public class LLMDarwinEngine extends ADarwinEngine {
 						candTrainedWeights = trainingResult.trainedWeights;
 						nativeSuccess = true;
 					} catch (Exception e) {
+						// OOM containment: an abort during candidate screening stops the whole
+						// search, not just this candidate (otherwise we would keep training new
+						// candidates into a saturated heap).
+						if (forgeOomAborted.get()) {
+							throw new IllegalStateException(
+									"[FORGE-OOM-CONTAINMENT] Aborting evolution due to CRITICAL heap pressure during candidate screening.", e);
+						}
 						context.log("[FORGE] Candidate training FAILED for " + candidateName
 								+ " (trainingStatus=FAILED, validationStatus=NOT_EXECUTED): " + e.getMessage());
 						nativeLoss = Double.NaN;
@@ -1613,12 +1621,12 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		long refineHeapDemand = MemoryAdmissionService.estimateTrainingWorkingSetBytes(
 				refineParamCount, finalSeqLen, effectiveBatch,
 				overallWinner.config.layers, overallWinner.config.embeddingSize, dff);
-		boolean refineHeapAdmitted = admitHeapPhase("final-refinement", refineHeapDemand);
-		// Reserve the admitted budget so any concurrent expensive phase (export, validation,
-		// a second training job) is measured against the remaining headroom, not the full
-		// heap. Released in the finally block regardless of outcome.
-		memoryAdmission.reserve("final-refinement", MemoryAdmissionService.Domain.JVM_HEAP, refineHeapDemand);
-		if (!refineHeapAdmitted) {
+		MemoryAdmissionService.Admission refineAdmission = admitHeapPhase("final-refinement", refineHeapDemand);
+		// Reserve the GRANTED budget (reduced when admission granted a reduced workspace) so any
+		// concurrent expensive phase (export, validation, a second training job) is measured
+		// against the remaining headroom, not the full heap. Released in the finally block.
+		memoryAdmission.reserveAdmitted("final-refinement", MemoryAdmissionService.Domain.JVM_HEAP, refineAdmission);
+		if (!refineAdmission.admitted()) {
 			context.log("[FORGE-ADMISSION] WARNING: final-refinement heap budget rejected by the admission authority; "
 					+ "proceeding with a reduced workspace and periodic checkpoints (training may be slower).");
 		}
@@ -2635,11 +2643,11 @@ public class LLMDarwinEngine extends ADarwinEngine {
 	 * {@code true} when admitted (possibly with reduced workspace); logs the decision and,
 	 * on rejection, returns {@code false} so the caller can abort/defer without guessing.
 	 */
-	private boolean admitHeapPhase(String operation, long estimatedDemandBytes) {
+	private MemoryAdmissionService.Admission admitHeapPhase(String operation, long estimatedDemandBytes) {
 		MemoryAdmissionService.Admission a = memoryAdmission.admit(operation,
 				MemoryAdmissionService.Domain.JVM_HEAP, estimatedDemandBytes);
 		context.log("[FORGE-ADMISSION] " + a);
-		return a.admitted();
+		return a;
 	}
 
 	/**
@@ -2706,6 +2714,8 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		EvoLlmModel model = null;
 		EvoLlmTrainer trainer = null;
 		long tStart = System.currentTimeMillis();
+		// Heap-pressure log throttle for candidate screening (shared by GPU and CPU listeners).
+		final long[] candPressureLogMillis = { 0L };
 		try {
 			long tTokStart = System.currentTimeMillis();
 			tokenizer = getOrCreateCachedTokenizer(cleanCorpus, config.vocabSize, modelSource);
@@ -2844,6 +2854,11 @@ public class LLMDarwinEngine extends ADarwinEngine {
 
 							@Override
 							public void onEpochCompleted(int epoch, int totalEpochs, double trainLoss, double valLoss, long durationMs) {
+								// Candidate screening receives the same runtime heap-pressure gate.
+								if (enforceRefinementHeapPressure("screening-epoch-" + epoch, gpu::requestStop,
+										forgeOomAborted, candPressureLogMillis)) {
+									return;
+								}
 								context.log(String.format(
 										"[FORGE-EPOCH] Candidate Evaluation - Epoch %d/%d completed in %s | Train Loss: %.4f | Val Loss: %s",
 										epoch, totalEpochs, eu.kalafatic.utils.time.DateUtils.formatDuration(durationMs), trainLoss, fmtLoss(valLoss)));
@@ -2883,6 +2898,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				trainer.setValidationSplitRatio(0.0f);
 				trainer.setMicroBatchSize(candMicroBatch);
 				trainer.setAccumulationSteps(candAccumulation);
+				final EvoLlmTrainer candTrainer = trainer;
 				eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager.getInstance().registerActiveTrainer(context.getSessionId(), trainer);
 				try {
 					logCalibrationEta(null, device, seqLen, candMicroBatch * candAccumulation, candAccumulation,
@@ -2901,6 +2917,11 @@ public class LLMDarwinEngine extends ADarwinEngine {
 
 						@Override
 						public void onEpochCompleted(int epoch, int totalEpochs, double trainLoss, double valLoss, long durationMs) {
+							// Candidate screening receives the same runtime heap-pressure gate.
+							if (enforceRefinementHeapPressure("screening-epoch-" + epoch, candTrainer::requestStop,
+									forgeOomAborted, candPressureLogMillis)) {
+								return;
+							}
 							context.log(String.format(
 									"[FORGE-EPOCH] Candidate Evaluation - Epoch %d/%d completed in %s | Train Loss: %.4f | Val Loss: %s",
 									epoch, totalEpochs, eu.kalafatic.utils.time.DateUtils.formatDuration(durationMs), trainLoss, fmtLoss(valLoss)));
@@ -2922,6 +2943,13 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				trainLoss = trainer.getLossHistory().get(trainer.getLossHistory().size() - 1);
 				candLossHist = trainer.getLossHistory();
 				valLoss = !valSamples.isEmpty() ? trainer.evaluateValidation(valSamples) : Double.NaN;
+			}
+
+			// OOM containment: a pressure stop during candidate screening must abort the
+			// search, never produce a silently-degraded candidate as if training succeeded.
+			if (forgeOomAborted.get()) {
+				throw new IllegalStateException(
+						"[FORGE-OOM-CONTAINMENT] Candidate screening aborted due to CRITICAL heap pressure.");
 			}
 
 			if (candLossHist != null && !candLossHist.isEmpty()) {
@@ -3191,6 +3219,8 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		String stopReason = null;
 		long steps = 0, tokens = 0;
 		boolean trained = false;
+		// Heap-pressure log throttle for the autonomous-search candidate training loops.
+		final long[] searchPressureLogMillis = { 0L };
 		try {
 			TrainingDevice device = admitTrainingDevice("candidate-" + config.signature(), config.vocabSize,
 					config.dModel, config.numBlocks, config.numHeads, config.dff, seqLen, config.effectiveBatch);
@@ -3210,9 +3240,31 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				}
 				fsm.registerActiveGpuTrainer(context.getSessionId(), gpu, false);
 				try {
+					gpu.addProgressListener(new EvoLlmTrainer.ProgressListener() {
+						@Override
+						public void onProgress(int epoch, int totalEpochs, int sampleIndex, int totalSamples, double currentLoss) {}
+
+						@Override
+						public void onEpochCompleted(int epoch, int totalEpochs, double trainLoss, double valLoss, long durationMs) {
+							enforceRefinementHeapPressure("search-epoch-" + epoch, gpu::requestStop,
+									forgeOomAborted, searchPressureLogMillis);
+						}
+
+						@Override
+						public void onProgressMetrics(int epoch, int totalEpochs, int currentStep, int totalSteps,
+								long processedTokens, long totalTokens, double tokensPerSec, double stepsPerSec,
+								double estimatedRemainingSeconds, double currentLoss) {
+							enforceRefinementHeapPressure("search-step-" + currentStep, gpu::requestStop,
+									forgeOomAborted, searchPressureLogMillis);
+						}
+					});
 					gpu.train(trainSamples, totalEpochTarget);
 				} finally {
 					fsm.unregisterActiveTrainer(context.getSessionId());
+				}
+				if (forgeOomAborted.get()) {
+					throw new IllegalStateException(
+							"[FORGE-OOM-CONTAINMENT] Candidate search (GPU) aborted due to CRITICAL heap pressure.");
 				}
 				if (gpu.getLossHistory().isEmpty()) {
 					return new SuccessiveHalvingSearch.CandidateMetrics(Double.NaN, Double.NaN, epochs, 0, 0, true, false, "no loss history");
@@ -3239,7 +3291,29 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				if (resuming) {
 					trainer.setResumeCheckpoint(prior);
 				}
+				trainer.addProgressListener(new EvoLlmTrainer.ProgressListener() {
+					@Override
+					public void onProgress(int epoch, int totalEpochs, int sampleIndex, int totalSamples, double currentLoss) {}
+
+					@Override
+					public void onEpochCompleted(int epoch, int totalEpochs, double trainLoss, double valLoss, long durationMs) {
+						enforceRefinementHeapPressure("search-epoch-" + epoch, trainer::requestStop,
+								forgeOomAborted, searchPressureLogMillis);
+					}
+
+					@Override
+					public void onProgressMetrics(int epoch, int totalEpochs, int currentStep, int totalSteps,
+							long processedTokens, long totalTokens, double tokensPerSec, double stepsPerSec,
+							double estimatedRemainingSeconds, double currentLoss) {
+						enforceRefinementHeapPressure("search-step-" + currentStep, trainer::requestStop,
+								forgeOomAborted, searchPressureLogMillis);
+					}
+				});
 				trainer.train(trainSamples, totalEpochTarget);
+				if (forgeOomAborted.get()) {
+					throw new IllegalStateException(
+							"[FORGE-OOM-CONTAINMENT] Candidate search (CPU) aborted due to CRITICAL heap pressure.");
+				}
 				if (trainer.getLossHistory().isEmpty()) {
 					return new SuccessiveHalvingSearch.CandidateMetrics(Double.NaN, Double.NaN, epochs, 0, 0, true, false, "no loss history");
 				}
@@ -3264,6 +3338,11 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				stopReason = "non-finite validation loss";
 			}
 		} catch (RuntimeException ex) {
+			// OOM containment must not be swallowed as a "diverged" candidate and let the
+			// search continue into a saturated heap.
+			if (forgeOomAborted.get()) {
+				throw ex;
+			}
 			diverged = true;
 			stopReason = ex.getMessage();
 		} finally {

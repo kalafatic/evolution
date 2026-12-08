@@ -30,9 +30,15 @@ public class TaskContext {
     private File projectRoot;
     private final SelfDevProtocol protocol;
     private final Map<String, String> state = new ConcurrentHashMap<>();
-    /** Upper bound on the retained in-memory log transcript (sliding window). */
+    /** Upper bound on the retained in-memory log transcript (sliding window, by count). */
     private static final int MAX_LOG_LINES = 10_000;
+    /** Upper bound on the total retained log characters (sliding window, by size). */
+    private static final long MAX_LOG_TOTAL_CHARS = 4_000_000L;
+    /** Maximum length of a single retained log line (longer lines are safely truncated). */
+    private static final int MAX_LOG_LINE_CHARS = 2_000;
     private final List<String> logs = Collections.synchronizedList(new ArrayList<>());
+    /** Running retained character count, guarded by {@code logs}' monitor. */
+    private long retainedLogChars = 0;
     private final List<LogListener> listeners = new CopyOnWriteArrayList<>();
     private final List<ApprovalListener> approvalListeners = new CopyOnWriteArrayList<>();
     private final List<InputListener> inputListeners = new CopyOnWriteArrayList<>();
@@ -157,14 +163,29 @@ public class TaskContext {
 
     public void log(String message) {
         String formatted = "[" + sessionId + "] " + message;
-        // Bound the in-memory log transcript: a long-running run must not retain an
-        // unbounded string list (a heap-retention vector). The transcript keeps the most
-        // recent MAX_LOG_LINES entries; durable logging (Log/SessionLogger) is unaffected.
+        // Bound the in-memory log transcript by both count and total retained size: a
+        // long-running run must not retain an unbounded string list (a heap-retention vector).
+        // Each line is also length-truncated so a single huge message (e.g. a giant exception
+        // or payload dump) cannot dominate the transcript. Durable logging (Log/SessionLogger)
+        // is unaffected and still receives the untruncated message.
+        String retained = formatted.length() > MAX_LOG_LINE_CHARS
+                ? formatted.substring(0, MAX_LOG_LINE_CHARS) + "…[truncated]"
+                : formatted;
         synchronized (logs) {
-            logs.add(formatted);
+            logs.add(retained);
+            retainedLogChars += retained.length();
+            // Enforce the count bound.
             int excess = logs.size() - MAX_LOG_LINES;
             if (excess > 0) {
-                logs.subList(0, excess).clear();
+                List<String> removed = logs.subList(0, excess);
+                for (String r : removed) {
+                    retainedLogChars -= r.length();
+                }
+                removed.clear();
+            }
+            // Enforce the total-size bound (trim oldest until under budget).
+            while (retainedLogChars > MAX_LOG_TOTAL_CHARS && !logs.isEmpty()) {
+                retainedLogChars -= logs.remove(0).length();
             }
         }
         Log.log(sessionId, formatted);

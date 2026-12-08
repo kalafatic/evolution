@@ -124,6 +124,14 @@ public final class MemoryAdmissionService {
             return decision == Decision.ADMIT || decision == Decision.ADMIT_WITH_REDUCED_WORKSPACE;
         }
 
+        /** Public factory for deterministic admission fixtures (tests, diagnostics). */
+        public static Admission of(String operation, Domain domain, Decision decision,
+                                   long estimatedDemandBytes, long observedAvailabilityBytes,
+                                   long safetyMarginBytes, long reducedDemandBytes, String explanation) {
+            return new Admission(operation, domain, decision, estimatedDemandBytes,
+                    observedAvailabilityBytes, safetyMarginBytes, reducedDemandBytes, explanation);
+        }
+
         @Override
         public String toString() {
             return String.format(Locale.ROOT,
@@ -138,7 +146,11 @@ public final class MemoryAdmissionService {
         public final long heapUsed;
         public final long heapCommitted;
         public final long heapMax;
+        /** Resident Set Size (VmRSS) of the process — actual resident memory, not address space. */
         public final long processRss;
+        /** Virtual memory size (VmSize) of the process — reserved address space, can be far
+         *  larger than RSS due to memory-mapped files, thread stacks and arenas. */
+        public final long processVmSize;
         public final long systemRamTotal;
         public final long systemRamFree;
         public final long directBufferUsed;
@@ -150,7 +162,7 @@ public final class MemoryAdmissionService {
         public final boolean vramAvailable;
         public final long timestampMs;
 
-        Snapshot(long heapUsed, long heapCommitted, long heapMax, long processRss,
+        Snapshot(long heapUsed, long heapCommitted, long heapMax, long processRss, long processVmSize,
                  long systemRamTotal, long systemRamFree, long directBufferUsed,
                  long gcCount, long gcTimeMs, long vramTotal, long vramUsed, long vramFree,
                  boolean vramAvailable, long timestampMs) {
@@ -158,6 +170,7 @@ public final class MemoryAdmissionService {
             this.heapCommitted = heapCommitted;
             this.heapMax = heapMax;
             this.processRss = processRss;
+            this.processVmSize = processVmSize;
             this.systemRamTotal = systemRamTotal;
             this.systemRamFree = systemRamFree;
             this.directBufferUsed = directBufferUsed;
@@ -174,6 +187,14 @@ public final class MemoryAdmissionService {
             return heapMax > 0 ? Math.max(0, heapMax - heapUsed) : 0;
         }
 
+        /** Resident memory outside the committed JVM heap (native/direct/CUDA host). */
+        public long nativeMemoryBytes() {
+            if (processRss < 0 || heapCommitted < 0) {
+                return -1;
+            }
+            return Math.max(0, processRss - heapCommitted);
+        }
+
         /**
          * Constructs a heap-only snapshot for deterministic pressure classification and
          * admission tests (other domains are reported as unobservable). Production callers
@@ -182,7 +203,7 @@ public final class MemoryAdmissionService {
         public static Snapshot heapSnapshot(long heapUsed, long heapMax) {
             long max = Math.max(0, heapMax);
             long used = Math.max(0, heapUsed);
-            return new Snapshot(used, max, max, -1, -1, -1, -1, 0, 0, -1, -1, -1, false,
+            return new Snapshot(used, max, max, -1, -1, -1, -1, -1, 0, 0, -1, -1, -1, false,
                     System.currentTimeMillis());
         }
     }
@@ -202,6 +223,14 @@ public final class MemoryAdmissionService {
     private static final double PRESSURE_HIGH = 0.75;
     private static final double PRESSURE_CRITICAL = 0.85;
     private static final double PRESSURE_RECOVERY = 0.95;
+
+    // Hysteresis band (fraction of heap) applied when de-escalating: a state is only released
+    // after utilization drops this far below its entry threshold, preventing oscillation when
+    // utilization hovers around a threshold.
+    private static final double HYSTERESIS_MARGIN = 0.03;
+
+    /** Current pressure state (hysteresis-persistent across samples within a run). */
+    private volatile PressureState currentPressure = PressureState.NORMAL;
 
     public MemoryAdmissionService(GpuVramInspector vramInspector) {
         this(vramInspector, 0.2, 0.5);
@@ -225,6 +254,21 @@ public final class MemoryAdmissionService {
         Reservation r = new Reservation(operation, domain, bytes);
         reservations.put(operation, r);
         return r;
+    }
+
+    /**
+     * Reserves the amount actually granted by an admission decision: the reduced demand when
+     * the decision was {@link Decision#ADMIT_WITH_REDUCED_WORKSPACE}, otherwise the requested
+     * demand. This keeps the reservation in lockstep with the granted workspace instead of
+     * over-reserving the full requested amount for a reduced admission.
+     */
+    public Reservation reserveAdmitted(String operation, Domain domain, Admission admission) {
+        long bytes = 0;
+        if (admission != null) {
+            bytes = admission.decision == Decision.ADMIT_WITH_REDUCED_WORKSPACE
+                    ? admission.reducedDemandBytes : admission.estimatedDemandBytes;
+        }
+        return reserve(operation, domain, bytes);
     }
 
     /** Releases (idempotently) the reservation held under {@code operation}. */
@@ -258,12 +302,40 @@ public final class MemoryAdmissionService {
      * primary signal; a near-exhausted heap escalates to {@link PressureState#RECOVERY_REQUIRED},
      * which is the state that commands a training loop to stop, release and preserve the last
      * checkpoint rather than continue into an {@link OutOfMemoryError}.
+     *
+     * <p>Escalation is immediate; de-escalation is gated by a hysteresis band so the state does
+     * not oscillate around a threshold and trigger repeated stop/recover churn.</p>
      */
     public PressureState assessPressure(Snapshot s) {
         if (s == null || s.heapMax <= 0) {
             return PressureState.NORMAL;
         }
-        return classifyUtilization((double) s.heapUsed / (double) s.heapMax);
+        double utilization = (double) s.heapUsed / (double) s.heapMax;
+        PressureState target = classifyUtilization(utilization);
+
+        if (target.ordinal() >= currentPressure.ordinal()) {
+            // Rising or steady pressure: reflect it immediately.
+            currentPressure = target;
+        } else {
+            // Falling pressure: release the current state only once utilization has dropped
+            // clearly below the current state's entry threshold (hysteresis).
+            double entry = entryThreshold(currentPressure);
+            if (entry < 0 || utilization <= entry - HYSTERESIS_MARGIN) {
+                currentPressure = target;
+            }
+            // else hold the current (higher) state to avoid oscillation.
+        }
+        return currentPressure;
+    }
+
+    /** Returns the currently held pressure state without taking a new sample. */
+    public PressureState getCurrentPressure() {
+        return currentPressure;
+    }
+
+    /** Resets the hysteresis state to {@link PressureState#NORMAL} (e.g. at the start of a run). */
+    public void resetPressure() {
+        currentPressure = PressureState.NORMAL;
     }
 
     private static PressureState classifyUtilization(double utilization) {
@@ -280,6 +352,23 @@ public final class MemoryAdmissionService {
             return PressureState.ELEVATED;
         }
         return PressureState.NORMAL;
+    }
+
+    /** The heap-utilization fraction at which {@code state} is entered, or {@code -1} for NORMAL. */
+    private static double entryThreshold(PressureState state) {
+        switch (state) {
+            case ELEVATED:
+                return PRESSURE_ELEVATED;
+            case HIGH:
+                return PRESSURE_HIGH;
+            case CRITICAL:
+                return PRESSURE_CRITICAL;
+            case RECOVERY_REQUIRED:
+                return PRESSURE_RECOVERY;
+            case NORMAL:
+            default:
+                return -1;
+        }
     }
 
     /**
@@ -324,7 +413,7 @@ public final class MemoryAdmissionService {
         long heapUsed = heap.getUsed();
         long heapCommitted = heap.getCommitted();
         long heapMax = heap.getMax() > 0 ? heap.getMax() : heapCommitted;
-        return new Snapshot(heapUsed, heapCommitted, heapMax, -1, -1, -1, -1, 0, 0, -1, -1, -1, false,
+        return new Snapshot(heapUsed, heapCommitted, heapMax, -1, -1, -1, -1, -1, 0, 0, -1, -1, -1, false,
                 System.currentTimeMillis());
     }
 
@@ -337,12 +426,25 @@ public final class MemoryAdmissionService {
         long heapMax = heap.getMax() > 0 ? heap.getMax() : heapCommitted;
 
         long rss = -1;
+        long vmSize = -1;
         long ramTotal = -1;
         long ramFree = -1;
         long directUsed = -1;
+
+        // Linux resident/virtual memory from /proc/self/status — the authoritative source for
+        // VmRSS (actual resident memory) vs VmSize (reserved address space). The JDK's
+        // getCommittedVirtualMemorySize() reports VIRTUAL memory (VmSize), not RSS; conflating
+        // the two is what made the historical "124 GB RSS" figure look like a resident-memory
+        // explosion when it was most likely reserved address space.
+        long[] proc = ProcessMemoryProbe.read();
+        rss = proc[0];
+        vmSize = proc[1];
+
         OperatingSystemMXBean os = ManagementFactory.getOperatingSystemMXBean();
         if (os instanceof com.sun.management.OperatingSystemMXBean c) {
-            rss = c.getCommittedVirtualMemorySize();
+            if (vmSize < 0) {
+                vmSize = c.getCommittedVirtualMemorySize();
+            }
             ramTotal = c.getTotalMemorySize();
             ramFree = c.getFreeMemorySize();
         }
@@ -379,7 +481,7 @@ public final class MemoryAdmissionService {
             }
         }
 
-        return new Snapshot(heapUsed, heapCommitted, heapMax, rss, ramTotal, ramFree,
+        return new Snapshot(heapUsed, heapCommitted, heapMax, rss, vmSize, ramTotal, ramFree,
                 directUsed, gcCount, gcTime, vramTotal, vramUsed, vramFree, vramAvailable,
                 System.currentTimeMillis());
     }
@@ -473,13 +575,59 @@ public final class MemoryAdmissionService {
     /** Human-readable single-line summary for structured telemetry (bounded). */
     public String summarize(Snapshot s) {
         return String.format(Locale.ROOT,
-                "heapUsed=%d heapCommitted=%d heapMax=%d rss=%d ramFree=%d vramFree=%d gcCount=%d gcTimeMs=%d",
-                s.heapUsed, s.heapCommitted, s.heapMax, s.processRss, s.systemRamFree,
-                s.vramFree, s.gcCount, s.gcTimeMs);
+                "heapUsed=%d heapCommitted=%d heapMax=%d rss=%d vmSize=%d native=%d ramFree=%d direct=%d vramFree=%d gcCount=%d gcTimeMs=%d",
+                s.heapUsed, s.heapCommitted, s.heapMax, s.processRss, s.processVmSize,
+                s.nativeMemoryBytes(), s.systemRamFree, s.directBufferUsed, s.vramFree,
+                s.gcCount, s.gcTimeMs);
     }
 
     /** Accessor for callers that only need the observation list (e.g. tests). */
     public List<Snapshot> lastSnapshots() {
         return List.of(snapshot());
+    }
+
+    /**
+     * Reads resident (VmRSS) and virtual (VmSize) process memory from {@code /proc/self/status}
+     * (Linux). Returns {@code [rssBytes, vmSizeBytes]}, each {@code -1} when unreadable (e.g.
+     * non-Linux platforms) so callers can distinguish "unavailable" from a fabricated zero.
+     * This is the authoritative resident-memory source the JDK does not expose directly.
+     */
+    static final class ProcessMemoryProbe {
+        private ProcessMemoryProbe() {}
+
+        static long[] read() {
+            long rss = -1;
+            long vmSize = -1;
+            try (java.io.BufferedReader reader = java.nio.file.Files.newBufferedReader(
+                    java.nio.file.Path.of("/proc/self/status"))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    if (line.startsWith("VmRSS:")) {
+                        rss = parseKb(line);
+                    } else if (line.startsWith("VmSize:")) {
+                        vmSize = parseKb(line);
+                    }
+                    if (rss >= 0 && vmSize >= 0) {
+                        break;
+                    }
+                }
+            } catch (java.io.IOException | RuntimeException ignored) {
+                // /proc/self/status is unavailable (non-Linux); both values stay -1.
+            }
+            return new long[] { rss, vmSize };
+        }
+
+        private static long parseKb(String line) {
+            // Format: "VmRSS:   123456 kB" — value is in KiB, convert to bytes.
+            String[] parts = line.trim().split("\\s+");
+            if (parts.length >= 2) {
+                try {
+                    return Long.parseLong(parts[1]) * 1024L;
+                } catch (NumberFormatException ignored) {
+                    return -1;
+                }
+            }
+            return -1;
+        }
     }
 }
