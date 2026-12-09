@@ -61,6 +61,16 @@ public class GpuTrainingAdapter {
     private long transferNanos;
     private int skippedWindows;
     private final List<String> skippedWindowReasons = new ArrayList<>();
+
+    /**
+     * Reusable per-sample loss-mask scratch buffer (grown to the largest sequence length
+     * seen). The GPU training loop previously allocated a fresh {@code float[]} for every
+     * sample, producing ~915 MB of transient garbage over a 3-epoch refinement. The buffer
+     * is safe to reuse because {@code accumulate} and {@code forwardLoss} are synchronous
+     * (they copy the mask to device and synchronize before returning) and now transfer only
+     * {@code t} floats via the length-aware {@code memcpyHtoD}.
+     */
+    private float[] reusableLossMask = new float[0];
     private TrainingCheckpoint resumeCheckpoint;
     private float currentLr = initialLr;
 
@@ -450,12 +460,20 @@ public class GpuTrainingAdapter {
         }
     }
 
-    private static float[] lossMaskToFloat(boolean[] lossMask) {
-        float[] m = new float[lossMask.length];
-        for (int i = 0; i < m.length; i++) {
-            m[i] = lossMask[i] ? 1.0f : 0.0f;
+    /**
+     * Fills the reusable loss-mask scratch buffer ({@link #reusableLossMask}) with the
+     * float form of {@code lossMask[0..t-1]} and returns it. Callers pass {@code t} to the
+     * synchronous GPU call, which copies only the used prefix, so reuse across samples is
+     * safe and never leaks stale data into a later batch.
+     */
+    private float[] lossMaskScratch(int t, boolean[] lossMask) {
+        if (reusableLossMask.length < t) {
+            reusableLossMask = new float[t];
         }
-        return m;
+        for (int i = 0; i < t; i++) {
+            reusableLossMask[i] = lossMask[i] ? 1.0f : 0.0f;
+        }
+        return reusableLossMask;
     }
 
     // ------------------------------------------------------------------
@@ -642,8 +660,8 @@ public class GpuTrainingAdapter {
 
         double windowLoss = 0.0;
         for (TrainingSample s : chunk) {
-            float[] mask = lossMaskToFloat(s.lossMask);
             int t = s.inputIds.length;
+            float[] mask = lossMaskScratch(t, s.lossMask);
             timings.forwardNanos = 0;
             timings.backwardNanos = 0;
             float raw = session.accumulate(s.inputIds, s.labels, mask, t, (float) windowTokens, timings);
@@ -660,6 +678,17 @@ public class GpuTrainingAdapter {
         lastProcessedTokens = processedTokensTotal;
         epochAcc[0] += windowTokens;
         epochAcc[1] += windowLoss;
+
+        // Per-step progress notification. The streaming path previously fired only
+        // onEpochCompleted, which left the runtime heap-pressure gate (and per-step
+        // telemetry / mid-epoch checkpointing) blind to mid-epoch heap growth — the
+        // December-8 OOM root cause. totalSteps is 0 here (streaming measures, does not
+        // precompute); listeners tolerate it and the pressure gate only needs currentStep.
+        double avgWindowLoss = windowTokens > 0 ? windowLoss / windowTokens : 0.0;
+        for (EvoLlmTrainer.ProgressListener listener : progressListeners) {
+            listener.onProgressMetrics(epoch, epochs, optStep, 0,
+                    processedTokensTotal, 0L, 0.0, 0.0, 0.0, avgWindowLoss, lr);
+        }
         return optStep;
     }
 
@@ -801,8 +830,8 @@ public class GpuTrainingAdapter {
                     double windowLoss = 0.0;
                     for (int j = i; j < end; j++) {
                         TrainingSample s = epochSamples.get(j);
-                        float[] mask = lossMaskToFloat(s.lossMask);
                         int t = s.inputIds.length;
+                        float[] mask = lossMaskScratch(t, s.lossMask);
                         timings.forwardNanos = 0;
                         timings.backwardNanos = 0;
                         float raw = session.accumulate(s.inputIds, s.labels, mask, t, (float) windowTokens, timings);
@@ -1046,15 +1075,16 @@ public class GpuTrainingAdapter {
             if (s == null || s.inputIds == null || s.inputIds.length == 0) {
                 continue;
             }
-            float[] mask = lossMaskToFloat(s.lossMask);
+            int t = s.inputIds.length;
+            float[] mask = lossMaskScratch(t, s.lossMask);
             long valid = 0;
-            for (float m : mask) {
-                if (m > 0.0f) valid++;
+            for (int i = 0; i < t; i++) {
+                if (mask[i] > 0.0f) valid++;
             }
             if (valid == 0) {
                 continue;
             }
-            totalLoss += session.forwardLoss(s.inputIds, s.labels, mask, s.inputIds.length);
+            totalLoss += session.forwardLoss(s.inputIds, s.labels, mask, t);
             totalValid += valid;
         }
         return totalValid > 0 ? (totalLoss / totalValid) : Double.NaN;
