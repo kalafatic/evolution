@@ -539,7 +539,7 @@ public final class GpuTrainingEngine {
         long dMask = a(dev, T);
         dev.memcpyHtoD(dTokens, tokens);
         dev.memcpyHtoD(dLabels, labels);
-        dev.memcpyHtoD(dMask, mask);
+        dev.memcpyHtoD(dMask, mask, T);
 
         // Per-block forward activations (distinct buffers, no aliasing).
         long[] fX = new long[L + 1];          // fX[0] = embedding, fX[b+1] = block b output
@@ -955,7 +955,7 @@ public final class GpuTrainingEngine {
             long dTokens = s.apply(t), dLabels = s.apply(t), dMask = s.apply(t);
             dev.memcpyHtoD(dTokens, tokens);
             dev.memcpyHtoD(dLabels, labels);
-            dev.memcpyHtoD(dMask, mask);
+            dev.memcpyHtoD(dMask, mask, t);
 
             long[] fX = new long[L + 1];
             long[] fN1 = new long[L], fQ = new long[L], fK = new long[L], fV = new long[L], fAttnOut = new long[L];
@@ -1106,7 +1106,7 @@ public final class GpuTrainingEngine {
                 long dTokens = s.apply(t), dLabels = s.apply(t), dMask = s.apply(t);
                 dev.memcpyHtoD(dTokens, tokens);
                 dev.memcpyHtoD(dLabels, labels);
-                dev.memcpyHtoD(dMask, mask);
+                dev.memcpyHtoD(dMask, mask, t);
 
                 long[] fX = new long[L + 1];
                 long[] fN1 = new long[L], fQ = new long[L], fK = new long[L], fV = new long[L], fAttnOut = new long[L];

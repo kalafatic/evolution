@@ -249,11 +249,11 @@ public final class CudaDevice implements AutoCloseable {
     }
 
     private String errorString(int code) {
-        try {
+        try (Arena confined = Arena.ofConfined()) {
             // cuGetErrorString(CUresult error, const char **pStr): the string is written to
             // *pStr (an out-parameter), and the function returns a CUresult. The previous
             // binding treated the int return value as the string pointer, which segfaults.
-            MemorySegment pStr = arena.allocate(ADDR.byteSize());
+            MemorySegment pStr = confined.allocate(ADDR.byteSize());
             int rc = (int) invoke(cuGetErrorString, code, pStr);
             if (rc != 0) return "CUDA error " + code;
             MemorySegment strSeg = pStr.get(ADDR, 0);
@@ -289,27 +289,29 @@ public final class CudaDevice implements AutoCloseable {
     /** Free + total device memory in bytes (64-bit correct; prefers the _v2 API). */
     public long[] memGetInfo() {
         ensureContext();
-        MemorySegment free = arena.allocate(8);
-        MemorySegment total = arena.allocate(8);
-        if (cuMemGetInfo_v2 != null) {
-            MemorySegment largest = arena.allocate(8);
-            try {
-                if ((int) invoke(cuMemGetInfo_v2, deviceOrdinal, free, total, largest) == 0) {
-                    long t = total.get(I64, 0);
-                    if (t > 0) {
-                        return new long[]{free.get(I64, 0), t};
+        try (Arena confined = Arena.ofConfined()) {
+            MemorySegment free = confined.allocate(8);
+            MemorySegment total = confined.allocate(8);
+            if (cuMemGetInfo_v2 != null) {
+                MemorySegment largest = confined.allocate(8);
+                try {
+                    if ((int) invoke(cuMemGetInfo_v2, deviceOrdinal, free, total, largest) == 0) {
+                        long t = total.get(I64, 0);
+                        if (t > 0) {
+                            return new long[]{free.get(I64, 0), t};
+                        }
                     }
+                } catch (Throwable ignored) {
+                    // fall back to the legacy query below
                 }
-            } catch (Throwable ignored) {
-                // fall back to the legacy query below
             }
+            check((int) invoke(cuMemGetInfo, free, total), "cuMemGetInfo");
+            // Legacy cuMemGetInfo total is 32-bit-truncated on >4 GiB GPUs; correct it with
+            // the reliably queried total when the legacy value looks truncated.
+            long legacyTotal = total.get(I64, 0);
+            long correctedTotal = (legacyTotal == 0xFFFFFFFFL && totalMemBytes > legacyTotal) ? totalMemBytes : legacyTotal;
+            return new long[]{free.get(I64, 0), correctedTotal};
         }
-        check((int) invoke(cuMemGetInfo, free, total), "cuMemGetInfo");
-        // Legacy cuMemGetInfo total is 32-bit-truncated on >4 GiB GPUs; correct it with
-        // the reliably queried total when the legacy value looks truncated.
-        long legacyTotal = total.get(I64, 0);
-        long correctedTotal = (legacyTotal == 0xFFFFFFFFL && totalMemBytes > legacyTotal) ? totalMemBytes : legacyTotal;
-        return new long[]{free.get(I64, 0), correctedTotal};
     }
 
     /** Allocates {@code bytes} of device memory, returns the device pointer. */
@@ -325,17 +327,24 @@ public final class CudaDevice implements AutoCloseable {
                     + totalMemBytes + " bytes (" + (totalMemBytes / (1024 * 1024)) + " MiB)");
         }
         ensureContext();
-        MemorySegment ptr = arena.allocate(8);
-        try {
-            check((int) invoke(cuMemAlloc, ptr, bytes), "cuMemAlloc");
-        } catch (IllegalStateException oom) {
-            long[] mem = memGetInfo();
-            throw new IllegalStateException("cuMemAlloc failed: " + oom.getMessage()
-                    + " (requested=" + bytes + " bytes, free=" + mem[0] + " bytes, total="
-                    + mem[1] + " bytes, device=" + deviceName + ")", oom);
+        // Confined arena so the 8-byte pointer scratch segment is released immediately
+        // after the call. The previous implementation allocated it in the process-lifetime
+        // shared arena, so every cuMemAlloc retained one MemorySegment + 8 native bytes
+        // forever — ~tens of millions of allocations during a long refinement, which was the
+        // December-8 Java-heap growth root cause.
+        try (Arena confined = Arena.ofConfined()) {
+            MemorySegment ptr = confined.allocate(8);
+            try {
+                check((int) invoke(cuMemAlloc, ptr, bytes), "cuMemAlloc");
+            } catch (IllegalStateException oom) {
+                long[] mem = memGetInfo();
+                throw new IllegalStateException("cuMemAlloc failed: " + oom.getMessage()
+                        + " (requested=" + bytes + " bytes, free=" + mem[0] + " bytes, total="
+                        + mem[1] + " bytes, device=" + deviceName + ")", oom);
+            }
+            memAllocCount.incrementAndGet();
+            return ptr.get(I64, 0);
         }
-        memAllocCount.incrementAndGet();
-        return ptr.get(I64, 0);
     }
 
     public void free(long devPtr) {
@@ -368,6 +377,24 @@ public final class CudaDevice implements AutoCloseable {
         memcpyCount.incrementAndGet();
     }
 
+    /**
+     * Length-bounded host-to-device copy: transfers exactly {@code length} floats from
+     * {@code host[0..length-1]}. Enables callers to reuse a fixed-capacity scratch buffer
+     * for per-sample loss masks without copying the trailing unused region (and without
+     * overrunning the device-side destination buffer).
+     */
+    public void memcpyHtoD(long devPtr, float[] host, int length) {
+        ensureContext();
+        int n = Math.min(length, host.length);
+        if (n <= 0) return;
+        try (Arena confined = Arena.ofConfined()) {
+            MemorySegment h = confined.allocate((long) n * 4);
+            h.copyFrom(MemorySegment.ofArray(host).asSlice(0, (long) n * 4));
+            check((int) invoke(cuMemcpyHtoD, devPtr, h, (long) n * 4), "cuMemcpyHtoD");
+        }
+        memcpyCount.incrementAndGet();
+    }
+
     public void memcpyDtoH(float[] host, long devPtr) {
         ensureContext();
         try (Arena confined = Arena.ofConfined()) {
@@ -390,9 +417,11 @@ public final class CudaDevice implements AutoCloseable {
      */
     public long createEvent() {
         ensureContext();
-        MemorySegment ev = arena.allocate(8);
-        check((int) invoke(cuEventCreate, ev, 0), "cuEventCreate");
-        return ev.get(I64, 0);
+        try (Arena confined = Arena.ofConfined()) {
+            MemorySegment ev = confined.allocate(8);
+            check((int) invoke(cuEventCreate, ev, 0), "cuEventCreate");
+            return ev.get(I64, 0);
+        }
     }
 
     /** Records {@code event} on the current (default) stream. */
@@ -408,9 +437,11 @@ public final class CudaDevice implements AutoCloseable {
      */
     public float eventElapsedMs(long startEvent, long endEvent) {
         ensureContext();
-        MemorySegment ms = arena.allocate(4);
-        check((int) invoke(cuEventElapsedTime, ms, startEvent, endEvent), "cuEventElapsedTime");
-        return ms.get(ValueLayout.JAVA_FLOAT, 0);
+        try (Arena confined = Arena.ofConfined()) {
+            MemorySegment ms = confined.allocate(4);
+            check((int) invoke(cuEventElapsedTime, ms, startEvent, endEvent), "cuEventElapsedTime");
+            return ms.get(ValueLayout.JAVA_FLOAT, 0);
+        }
     }
 
     /** Destroys a CUDA event previously created by {@link #createEvent()}. */
@@ -480,29 +511,36 @@ public final class CudaDevice implements AutoCloseable {
     void launch(MemorySegment function, int gridX, int gridY, int gridZ,
                 int blockX, int blockY, int blockZ, List<Object> args) {
         ensureContext();
-        MemorySegment kparams = arena.allocate(Math.max(1, args.size()) * 8);
-        int idx = 0;
-        for (Object arg : args) {
-            if (arg instanceof Long) {          // device pointer (float*/int*)
-                MemorySegment slot = arena.allocate(8);
-                slot.set(I64, 0, (Long) arg);
-                kparams.set(ADDR, idx * 8, slot);
-            } else if (arg instanceof Integer) { // int scalar (by value)
-                MemorySegment slot = arena.allocate(4);
-                slot.set(I32, 0, (Integer) arg);
-                kparams.set(ADDR, idx * 8, slot);
-            } else if (arg instanceof Float) {   // float scalar (by value)
-                MemorySegment slot = arena.allocate(4);
-                slot.set(ValueLayout.JAVA_FLOAT, 0, (Float) arg);
-                kparams.set(ADDR, idx * 8, slot);
-            } else {
-                throw new IllegalArgumentException("Unsupported kernel arg type: " + arg.getClass());
+        // Confined arena: cuLaunchKernel copies the kernel-parameter pointer array and the
+        // pointed-to scalar/pointer values synchronously at enqueue time, so the staging
+        // segments are safe to release immediately. The previous shared-arena allocation
+        // retained every launch's parameter array + arg slots for the process lifetime
+        // (hundreds of millions of segments across a long refinement).
+        try (Arena confined = Arena.ofConfined()) {
+            MemorySegment kparams = confined.allocate(Math.max(1, args.size()) * 8);
+            int idx = 0;
+            for (Object arg : args) {
+                if (arg instanceof Long) {          // device pointer (float*/int*)
+                    MemorySegment slot = confined.allocate(8);
+                    slot.set(I64, 0, (Long) arg);
+                    kparams.set(ADDR, idx * 8, slot);
+                } else if (arg instanceof Integer) { // int scalar (by value)
+                    MemorySegment slot = confined.allocate(4);
+                    slot.set(I32, 0, (Integer) arg);
+                    kparams.set(ADDR, idx * 8, slot);
+                } else if (arg instanceof Float) {   // float scalar (by value)
+                    MemorySegment slot = confined.allocate(4);
+                    slot.set(ValueLayout.JAVA_FLOAT, 0, (Float) arg);
+                    kparams.set(ADDR, idx * 8, slot);
+                } else {
+                    throw new IllegalArgumentException("Unsupported kernel arg type: " + arg.getClass());
+                }
+                idx++;
             }
-            idx++;
+            int rc = (int) invoke(cuLaunchKernel, function, gridX, gridY, gridZ, blockX, blockY, blockZ,
+                    0, MemorySegment.NULL, kparams, MemorySegment.NULL);
+            check(rc, "cuLaunchKernel");
         }
-        int rc = (int) invoke(cuLaunchKernel, function, gridX, gridY, gridZ, blockX, blockY, blockZ,
-                0, MemorySegment.NULL, kparams, MemorySegment.NULL);
-        check(rc, "cuLaunchKernel");
         kernelLaunchCount.incrementAndGet();
     }
 
@@ -529,10 +567,16 @@ public final class CudaDevice implements AutoCloseable {
 
         public Kernel function(String name) {
             device.ensureContext();
-            MemorySegment fn = device.arena.allocate(8);
-            MemorySegment fnName = device.arena.allocateFrom(name);
-            device.check((int) device.invoke(device.cuModuleGetFunction, fn, module, fnName), "cuModuleGetFunction");
-            return new Kernel(device, fn.get(ADDR, 0), name);
+            // Confined arena: the function-handle scratch and name copy are transient; the
+            // returned Kernel holds the resolved CUfunction handle (a global-scoped segment),
+            // not the arena-owned scratch. The previous shared-arena allocation retained the
+            // scratch for every kernel-lookup call over the process lifetime.
+            try (Arena confined = Arena.ofConfined()) {
+                MemorySegment fn = confined.allocate(8);
+                MemorySegment fnName = confined.allocateFrom(name);
+                device.check((int) device.invoke(device.cuModuleGetFunction, fn, module, fnName), "cuModuleGetFunction");
+                return new Kernel(device, fn.get(ADDR, 0), name);
+            }
         }
     }
 
