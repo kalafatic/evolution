@@ -2,7 +2,7 @@ Manifest-Version: 1.0
 Bundle-ManifestVersion: 2
 Bundle-Name: Forge Controller
 Bundle-SymbolicName: eu.kalafatic.evolution.forge.controller
-Bundle-Version: 2.6.11.qualifier
+Bundle-Version: 2.6.12.qualifier
 Bundle-RequiredExecutionEnvironment: JavaSE-25
 Require-Bundle: org.eclipse.core.runtime,
  org.eclipse.ui,
@@ -23,7 +23,7 @@ Require-Bundle: org.eclipse.core.runtime,
  eu.kalafatic.evolution.forge.model,
  eu.kalafatic.evolution.forge.trainer,
  eu.kalafatic.evolution.forge.agent.api,
- eu.kalafatic.evolution.gpu;bundle-version="2.6.11"
+ eu.kalafatic.evolution.gpu;bundle-version="2.6.12"
 Import-Package: org.json
 Export-Package: eu.kalafatic.evolution.forge.controller.api,
  eu.kalafatic.evolution.forge.controller.bridge,

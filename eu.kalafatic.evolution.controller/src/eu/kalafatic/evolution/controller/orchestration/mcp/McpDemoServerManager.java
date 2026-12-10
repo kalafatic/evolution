@@ -25,6 +25,7 @@ public class McpDemoServerManager {
 
     private static McpDemoServerManager instance;
     private DemoDocumentationProvider demoServer;
+    private eu.kalafatic.evolution.controller.teip.mcp.TeipSecureMcpHandler secureHandler;
     private int port = PortRegistry.EVO_MCP.getDefaultPort();
 
     private McpDemoServerManager() {}
@@ -62,6 +63,19 @@ public class McpDemoServerManager {
 
         demoServer = new DemoDocumentationProvider(config);
         wireCognitiveServices();
+        try {
+            secureHandler = new eu.kalafatic.evolution.controller.teip.mcp
+                    .TeipSecureMcpHandler(demoServer.getController(),
+                            eu.kalafatic.evolution.controller.teip.security
+                                    .TeipSecurityConfig.fromEnvironment());
+            demoServer.setSecureHandler(secureHandler);
+        } catch (RuntimeException securityError) {
+            // Fail closed: do not start the MCP surface without its security handler when
+            // the configured mode requires it.
+            demoServer = null;
+            throw new IOException("Cannot initialize TEIP-SEC for the MCP server: "
+                    + securityError.getMessage(), securityError);
+        }
         demoServer.startServer();
     }
 
@@ -93,7 +107,24 @@ public class McpDemoServerManager {
         }
     }
 
+    /** Live TEIP-SEC status of the MCP responder (null when the server is stopped). */
+    public org.json.JSONObject getSecurityStatus() {
+        eu.kalafatic.evolution.controller.teip.mcp.TeipSecureMcpHandler handler =
+                secureHandler;
+        if (handler == null || !isRunning()) {
+            return null;
+        }
+        try {
+            return handler.security().status();
+        } catch (Exception e) {
+            org.json.JSONObject error = new org.json.JSONObject();
+            error.put("error", e.getMessage());
+            return error;
+        }
+    }
+
     public synchronized void stop() {
+        secureHandler = null;
         if (demoServer != null) {
             demoServer.stopServer();
             demoServer = null;

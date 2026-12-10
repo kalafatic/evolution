@@ -87,17 +87,47 @@ public class DemoDocumentationProvider extends NanoHTTPD {
         }
     }
 
+    /**
+     * Optional transport-level security hook. The controller bundle installs a TEIP-SEC
+     * handler here so this server stays protocol-agnostic and no dependency cycle is
+     * introduced. A null return means "not a secure path, continue normally".
+     */
+    public interface SecureHandler {
+        Response handle(IHTTPSession session);
+    }
+
+    private volatile SecureHandler secureHandler;
+
+    public void setSecureHandler(SecureHandler handler) {
+        this.secureHandler = handler;
+    }
+
     @Override
     public Response serve(IHTTPSession session) {
+        SecureHandler secure = secureHandler;
+        if (secure != null) {
+            Response secureResponse = secure.handle(session);
+            if (secureResponse != null) {
+                addIdentityHeaders(secureResponse);
+                return secureResponse;
+            }
+        }
         Response response = controller.handle(session);
+        if (response != null) {
+            addIdentityHeaders(response);
+        }
+        return response;
+    }
+
+    private void addIdentityHeaders(Response response) {
         if (response != null) {
             // Backend identity so port diagnostics / clients can distinguish this EVO
             // MCP surface from an unrelated process occupying the port.
             response.addHeader("X-EVO-Application", "evolution");
             response.addHeader("X-EVO-Component", "McpDemoDocumentationServer");
-            response.addHeader("Access-Control-Expose-Headers", "X-EVO-Application, X-EVO-Component");
+            response.addHeader("Access-Control-Expose-Headers",
+                    "X-EVO-Application, X-EVO-Component");
         }
-        return response;
     }
 
     public void startServer() throws IOException {

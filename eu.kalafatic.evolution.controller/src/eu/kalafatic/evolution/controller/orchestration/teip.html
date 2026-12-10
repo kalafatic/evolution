@@ -546,6 +546,33 @@
 
             <div class="card">
                 <div class="card-header">
+                    <div class="card-title">🔐 TEIP Security</div>
+                    <div class="card-actions">
+                        <button class="btn btn-secondary btn-sm" onclick="loadSecurity()">Refresh Security</button>
+                    </div>
+                </div>
+                <div id="security-details" style="font-size: 0.88rem; line-height: 1.6;">
+                    Loading TEIP-SEC status...
+                </div>
+                <div class="table-responsive" style="margin-top: 10px;">
+                    <table class="data-table" id="security-events-table">
+                        <thead>
+                            <tr>
+                                <th>Time</th>
+                                <th>Type</th>
+                                <th>Subject</th>
+                                <th>Detail</th>
+                            </tr>
+                        </thead>
+                        <tbody id="security-events-tbody">
+                            <tr><td colspan="4" class="empty-state">No security events recorded.</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
+            <div class="card">
+                <div class="card-header">
                     <div class="card-title">🚀 Recent TEIP Activity</div>
                 </div>
                 <div class="table-responsive">
@@ -884,6 +911,76 @@
             });
         }
 
+        async function loadSecurity() {
+            try {
+                const res = await invokeBridge('getSecurity', {});
+                renderSecurity(res.security);
+            } catch (err) {
+                document.getElementById('security-details').innerText =
+                    'Error loading TEIP security status: ' + err.message;
+            }
+        }
+
+        function renderSecurity(sec, mcp) {
+            const details = document.getElementById('security-details');
+            const tbody = document.getElementById('security-events-tbody');
+            if (!sec) {
+                details.innerText = 'TEIP security status is unavailable.';
+                return;
+            }
+            const identity = sec.identity || {};
+            const algorithms = sec.algorithms || {};
+            const revoked = (sec.revoked || []).length;
+            const protectedState = sec.protection === 'ACTIVE'
+                ? '<span style="color: var(--success); font-weight: bold;">ACTIVE</span>'
+                : '<span style="color: var(--danger); font-weight: bold;">' +
+                    escapeHtml(sec.protection || 'UNKNOWN') + '</span>';
+            details.innerHTML = `
+                <strong>Security Mode:</strong> <span class="mono">${escapeHtml(sec.mode || '')}</span><br>
+                <strong>Protection:</strong> ${protectedState}
+                    ${sec.secureTransportRequired ? ' (secure transport mandatory)' : ' (explicit migration mode)'}<br>
+                <strong>Component Identity:</strong> <span class="mono">${escapeHtml(identity.id || '')}</span>
+                    <span class="mono">[${escapeHtml(identity.component || '')}]</span><br>
+                <strong>Key Exchange:</strong> ${escapeHtml(algorithms.kem || '')} + ${escapeHtml(algorithms.keyAgreement || '')}<br>
+                <strong>Signatures / AEAD / KDF:</strong> ${escapeHtml(algorithms.signature || '')},
+                    ${escapeHtml(algorithms.aead || '')}, ${escapeHtml(algorithms.kdf || '')}<br>
+                <strong>Trusted Nodes:</strong> ${sec.trustedNodes || 0}
+                    &nbsp; <strong>Active Sessions:</strong> ${sec.activeSessions || 0}
+                    &nbsp; <strong>Revoked:</strong> ${revoked}
+                    &nbsp; <strong>Incidents:</strong> ${sec.incidents || 0}<br>
+                <strong>Remote Enrollment:</strong> ${escapeHtml(sec.enrollment || '')}
+                    &nbsp; <strong>Enrollment Tokens:</strong> ${sec.enrollmentTokens || 0}
+                    &nbsp; <strong>Root:</strong> <span class="mono">${escapeHtml((identity.rootFingerprint || '').substring(0, 16))}</span>
+                    &nbsp; <strong>Previous Root:</strong> <span class="mono">${escapeHtml((identity.previousRootFingerprint || '').substring(0, 16))}</span><br>
+                <strong>Identity Store:</strong> <span class="mono">${escapeHtml(sec.identityHome || '')}</span>
+                ${mcp ? `<br><br><strong>MCP Protection:</strong>
+                    <span style="color: var(--success); font-weight: bold;">${escapeHtml(mcp.mode || '')}</span>
+                    &nbsp; service=<span class="mono">${escapeHtml(mcp.service || 'mcp')}</span>
+                    &nbsp; identity=<span class="mono">${escapeHtml(mcp.identity || '')}</span>
+                    &nbsp; trusted peers=${mcp.trustedPeers || 0}
+                    &nbsp; sessions=${mcp.activeSessions || 0}
+                    &nbsp; suite=<span class="mono">${escapeHtml(mcp.algorithmSuite || '')}</span>` : ''}
+            `;
+            if (tbody) {
+                const events = sec.recentEvents || [];
+                if (!events.length) {
+                    tbody.innerHTML = '<tr><td colspan="4" class="empty-state">No security events recorded.</td></tr>';
+                } else {
+                    tbody.innerHTML = '';
+                    for (const ev of events) {
+                        const tr = document.createElement('tr');
+                        tr.innerHTML = `
+                            <td class="mono">${escapeHtml(ev.at || '')}</td>
+                            <td><strong>${escapeHtml(ev.type || '')}</strong></td>
+                            <td class="mono">${escapeHtml(ev.subject || '')}</td>
+                            <td>${escapeHtml(ev.detail || '')}</td>
+                        `;
+                        tbody.appendChild(tr);
+                    }
+                }
+            }
+        }
+
         async function loadOverview() {
             try {
                 const res = await invokeBridge('getOverview', {});
@@ -902,11 +999,13 @@
                     }
 
                     document.getElementById('overview-details').innerHTML = `
-                        <strong>EVO Application:</strong> ${res.health.application || 'EVOLUTION'} (v${res.health.appVersion || '2.6.11'})<br>
+                        <strong>EVO Application:</strong> ${res.health.application || 'EVOLUTION'} (v${res.health.appVersion || '2.6.12'})<br>
                         <strong>Integration Endpoint:</strong> <code>/teip/v1</code> on Port ${res.serverPort || 28080}<br>
                         <strong>TEIP Status:</strong> <span style="color: ${res.teipEnabled ? 'var(--success)' : 'var(--danger)'}; font-weight: bold;">${res.teipEnabled ? 'ENABLED' : 'DISABLED'}</span><br>
                         <strong>TRYST MCP Server:</strong> <code>${res.trystMcpUrl || 'http://localhost:3000/mcp'}</code>
                     `;
+
+                    renderSecurity(res.security, res.mcpSecurity);
 
                     const healthBadge = document.getElementById('evo-health-badge');
                     if (res.health.ready) {

@@ -2,7 +2,7 @@ Manifest-Version: 1.0
 Bundle-ManifestVersion: 2
 Bundle-Name: Forge Model
 Bundle-SymbolicName: eu.kalafatic.evolution.forge.model
-Bundle-Version: 2.6.11.qualifier
+Bundle-Version: 2.6.12.qualifier
 Bundle-RequiredExecutionEnvironment: JavaSE-25
 Require-Bundle: org.eclipse.emf.ecore,
  eu.kalafatic.evolution.forge.math,

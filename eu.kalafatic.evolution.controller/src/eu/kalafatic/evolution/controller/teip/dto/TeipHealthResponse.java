@@ -12,7 +12,7 @@ public class TeipHealthResponse {
     private String version = "1.1";
     private String status = "UP";
     private String application = "EVOLUTION";
-    private String appVersion = "2.6.11";
+    private String appVersion = "2.6.12";
     private String timestamp = java.time.Instant.now().toString();
     private boolean ready = true;
     private Map<String, Object> details = new HashMap<>();

@@ -399,6 +399,15 @@ backoff) on retryable codes and transport failures.
 1. `Authorization: Bearer <token>` is REQUIRED on every TEIP endpoint. Servers MUST enforce it.
    Development-mode opt-out (e.g., loopback-only without a token) MUST be explicit
    configuration, never a silent default.
+2. **Transport protection is mandatory in production.** TEIP-SEC 1.1
+   (`docs/security/TEIP-SEC-1.1.md`) adds an application-layer envelope with a hybrid
+   ML-KEM-768 + X25519 handshake, ML-DSA-65 peer authentication, AES-256-GCM payload
+   encryption, explicit service/context binding (TEIP and MCP), authorized root rollover
+   and short-lived enrollment tokens. Its default mode (`standard`) refuses plaintext
+   requests with `SECURITY_REQUIRED`; the only plaintext mode (`development`) requires the
+   bearer token and is always explicit. There is no silent downgrade.
+3. **MCP is protected by the same envelope.** The EVO and TRYST MCP listeners accept only
+   the TEIP-SEC `mcp` service in production; plaintext MCP is refused.
 2. Tools can only be invoked if present in the granted scopes (§7).
 3. Secret credentials, absolute filesystem paths outside designated sandboxes, and unrestricted
    shell execution are strictly disallowed.

@@ -16,6 +16,10 @@ import java.util.UUID;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import eu.kalafatic.evolution.controller.teip.security.TeipSecureClient;
+import eu.kalafatic.evolution.controller.teip.security.TeipSecurityConfig;
+import eu.kalafatic.evolution.controller.teip.security.TeipSecurityException;
+import eu.kalafatic.evolution.controller.teip.security.TeipWire;
 import eu.kalafatic.utils.log.Log;
 
 /**
@@ -43,6 +47,8 @@ public class TrystMcpClient {
     private final String authToken;
     private final HttpClient httpClient;
     private final Set<String> grantedToolScopes;
+    private final TeipSecurityConfig securityConfig = TeipSecurityConfig.fromEnvironment();
+    private volatile TeipSecureClient secureClient;
 
     public TrystMcpClient(String serverUrl) {
         this(serverUrl, null, Collections.emptyList());
@@ -145,6 +151,54 @@ public class TrystMcpClient {
         return sendRpcRequest("tools/call", params, executionId, correlationId);
     }
 
+    /**
+     * Sends the MCP JSON-RPC call through the TEIP-SEC {@code mcp} service channel. The
+     * execution/correlation context travels inside the authenticated inner request.
+     */
+    private JSONObject sendSecureRpcRequest(JSONObject req, String effectiveUrl,
+            String executionId, String correlationId) throws Exception {
+        java.net.URI uri = java.net.URI.create(effectiveUrl);
+        String origin = uri.getScheme() + "://" + uri.getAuthority();
+        TeipSecureClient client = secureClient;
+        if (client == null) {
+            synchronized (this) {
+                client = secureClient;
+                if (client == null) {
+                    client = new TeipSecureClient(origin, securityConfig,
+                            "evo-mcp-client", TeipWire.SERVICE_MCP);
+                    secureClient = client;
+                }
+            }
+        }
+        JSONObject context = new JSONObject();
+        if (executionId != null && !executionId.isBlank()) {
+            context.put("executionId", executionId.trim());
+        }
+        if (correlationId != null && !correlationId.isBlank()) {
+            context.put("correlationId", correlationId.trim());
+        }
+        TeipSecureClient.SecureResponse response;
+        try {
+            response = client.sendWithContext("POST", "/api/mcp", req.toString(),
+                    authToken, "application/json", context);
+        } catch (TeipSecurityException e) {
+            throw new RuntimeException("TEIP-SEC MCP transport failed (" + e.code()
+                    + "): " + e.getMessage(), e);
+        }
+        if (response.status() != 200) {
+            throw new RuntimeException("TRYST MCP server HTTP error: " + response.status()
+                    + " - " + response.body());
+        }
+        JSONObject rpcResponse = new JSONObject(response.body());
+        if (rpcResponse.has("error")) {
+            JSONObject errObj = rpcResponse.getJSONObject("error");
+            throw new RuntimeException("MCP RPC error: "
+                    + errObj.optString("message", errObj.toString()));
+        }
+        return rpcResponse.optJSONObject("result") != null
+                ? rpcResponse.optJSONObject("result") : new JSONObject();
+    }
+
     private JSONObject sendRpcRequest(String method, JSONObject params, String executionId, String correlationId) throws Exception {
         JSONObject req = new JSONObject();
         req.put("jsonrpc", "2.0");
@@ -155,6 +209,10 @@ public class TrystMcpClient {
         String effectiveUrl = serverUrl;
         if (!effectiveUrl.startsWith("http://") && !effectiveUrl.startsWith("https://")) {
             effectiveUrl = "http://" + effectiveUrl;
+        }
+
+        if (securityConfig.requiresSecureTransport()) {
+            return sendSecureRpcRequest(req, effectiveUrl, executionId, correlationId);
         }
 
         HttpRequest.Builder builder = HttpRequest.newBuilder()

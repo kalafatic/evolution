@@ -24,7 +24,7 @@ public class EcosystemTopologyBuilderTest {
 
     private static JSONObject fixtureState() {
         JSONObject s = new JSONObject();
-        s.put("app", new JSONObject().put("version", "2.6.11").put("port", 29080));
+        s.put("app", new JSONObject().put("version", "2.6.12").put("port", 29080));
         JSONArray projects = new JSONArray();
         projects.put(new JSONObject()
                 .put("id", "EVO").put("name", "EVO – Evolution Platform").put("type", "eclipse-tycho")

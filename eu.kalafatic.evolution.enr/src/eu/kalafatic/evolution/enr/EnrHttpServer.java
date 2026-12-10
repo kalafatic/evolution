@@ -454,9 +454,13 @@ public class EnrHttpServer extends NanoHTTPD {
                 body.toString()));
     }
 
-    /** Browser-facing CORS headers for the independent Web Control Center. */
+    /**
+     * The Web Control Center is served same-origin. No wildcard is emitted; a reverse
+     * proxy that must support a separate browser origin should add its own explicit
+     * allow-list at the proxy layer.
+     */
     private static Response cors(Response response) {
-        response.addHeader("Access-Control-Allow-Origin", "*");
+        response.addHeader("Vary", "Origin");
         response.addHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
         response.addHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
         response.addHeader("Access-Control-Max-Age", "600");

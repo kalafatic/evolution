@@ -5,6 +5,8 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import eu.kalafatic.evolution.controller.orchestration.EvolutionServer;
+import eu.kalafatic.evolution.controller.teip.security.TeipSecureServer;
+import eu.kalafatic.evolution.controller.teip.security.TeipSecurityConfig;
 import eu.kalafatic.evolution.controller.teip.service.TeipExecutionManager;
 
 /**
@@ -23,6 +25,10 @@ public class TeipLiveServerHoldTest {
         TeipExecutionManager.getInstance().setTeipEnabled(true);
         System.setProperty("evo.teip.devMode", "true");
         System.clearProperty("evo.teip.auth.token");
+        System.setProperty("evo.teip.security.mode", "development");
+        System.setProperty("evo.teip.identity.home",
+                java.nio.file.Files.createTempDirectory("teip-live-test").toString());
+        TeipSecureServer.configure(TeipSecurityConfig.fromEnvironment());
         int port = Integer.getInteger("teip.hold.port", 28081);
         server = new EvolutionServer(port);
         server.startServer();
@@ -37,6 +43,8 @@ public class TeipLiveServerHoldTest {
         TeipExecutionManager.getInstance().clearAll();
         System.clearProperty("evo.teip.devMode");
         System.clearProperty("evo.teip.auth.token");
+        System.clearProperty("evo.teip.security.mode");
+        System.clearProperty("evo.teip.identity.home");
     }
 
     @Test

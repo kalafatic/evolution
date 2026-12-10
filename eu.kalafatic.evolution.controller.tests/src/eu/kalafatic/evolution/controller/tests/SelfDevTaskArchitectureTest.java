@@ -39,7 +39,7 @@ public class SelfDevTaskArchitectureTest {
         // Create pom.xml in mock repo root
         File rootPom = new File(mockRepoRoot, "pom.xml");
         try (FileWriter fw = new FileWriter(rootPom)) {
-            fw.write("<project><modelVersion>4.0.0</modelVersion><groupId>eu.kalafatic.evolution</groupId><artifactId>eu.kalafatic.evolution.aggregator</artifactId><version>2.6.11-SNAPSHOT</version><packaging>pom</packaging></project>");
+            fw.write("<project><modelVersion>4.0.0</modelVersion><groupId>eu.kalafatic.evolution</groupId><artifactId>eu.kalafatic.evolution.aggregator</artifactId><version>2.6.12-SNAPSHOT</version><packaging>pom</packaging></project>");
         }
 
         // Create required package directories for source snapshot integrity check

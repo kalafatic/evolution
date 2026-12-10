@@ -38,7 +38,7 @@ public class EcosystemClientTest {
             h.put("status", "ok");
             h.put("app", "universal-project-manager");
             h.put("name", "Universal Project Manager");
-            h.put("version", "2.6.11");
+            h.put("version", "2.6.12");
             h.put("port", port);
             respond(ex, 200, h.toString());
         });

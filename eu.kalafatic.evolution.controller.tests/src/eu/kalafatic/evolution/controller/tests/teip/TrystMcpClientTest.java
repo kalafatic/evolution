@@ -27,12 +27,16 @@ public class TrystMcpClientTest {
 
     @Before
     public void setUp() throws Exception {
+        // Wire-level tests against a plaintext stub: use the explicit migration mode.
+        // Secure MCP is covered by TeipSecureTransportTest / the TRYST responder tests.
+        System.setProperty("evo.teip.security.mode", "development");
         mockServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         mockPort = mockServer.getAddress().getPort();
     }
 
     @After
     public void tearDown() {
+        System.clearProperty("evo.teip.security.mode");
         if (mockServer != null) {
             mockServer.stop(0);
         }

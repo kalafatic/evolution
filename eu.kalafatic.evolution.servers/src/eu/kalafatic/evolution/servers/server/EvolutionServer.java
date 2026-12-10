@@ -66,12 +66,23 @@ public class EvolutionServer extends NanoHTTPD {
         } else {
             response = handleInternal(session);
         }
-        addCorsHeaders(response);
+        addCorsHeaders(response, session);
         return response;
     }
 
-    private void addCorsHeaders(Response res) {
-        res.addHeader("Access-Control-Allow-Origin", "*");
+    private void addCorsHeaders(Response res, IHTTPSession session) {
+        String origin = session == null ? null : session.getHeaders().get("origin");
+        String configured = System.getProperty("evo.http.cors.origins", "");
+        if (origin != null && !configured.isBlank()) {
+            for (String candidate : configured.split(",")) {
+                String value = candidate.trim();
+                if ("*".equals(value) || value.equals(origin)) {
+                    res.addHeader("Access-Control-Allow-Origin", origin);
+                    res.addHeader("Vary", "Origin");
+                    break;
+                }
+            }
+        }
         res.addHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, PUT, OPTIONS");
         res.addHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, x-evo-runtime");
         res.addHeader("Access-Control-Expose-Headers", "X-EVO-Application, X-EVO-Component");

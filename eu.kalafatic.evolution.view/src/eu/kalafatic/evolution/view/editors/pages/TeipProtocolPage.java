@@ -33,7 +33,9 @@ import eu.kalafatic.evolution.controller.teip.dto.TeipExecutionResult;
 import eu.kalafatic.evolution.controller.teip.dto.TeipExecutionStatusResponse;
 import eu.kalafatic.evolution.controller.teip.dto.TeipHealthResponse;
 import eu.kalafatic.evolution.controller.teip.dto.TeipJsonConverter;
+import eu.kalafatic.evolution.controller.orchestration.mcp.McpDemoServerManager;
 import eu.kalafatic.evolution.controller.teip.mcp.TrystMcpClient;
+import eu.kalafatic.evolution.controller.teip.security.TeipSecureServer;
 import eu.kalafatic.evolution.controller.teip.service.TeipExecutionManager;
 import eu.kalafatic.evolution.controller.teip.store.TeipEventStore;
 import eu.kalafatic.evolution.model.orchestration.Orchestrator;
@@ -183,6 +185,23 @@ public class TeipProtocolPage extends AEvoPage {
                         }
                     }
                     res.put("recentEvents", recentEvents);
+
+                    // TEIP-SEC status is part of the overview so an administrator can
+                    // verify that communication is genuinely protected.
+                    try {
+                        res.put("security", TeipSecureServer.instance().status());
+                    } catch (Exception securityError) {
+                        res.put("securityError", securityError.getMessage());
+                    }
+                    res.put("mcpSecurity", McpDemoServerManager.getInstance()
+                            .getSecurityStatus());
+                    break;
+                }
+
+                case "getSecurity": {
+                    res.put("security", TeipSecureServer.instance().status());
+                    res.put("mcpSecurity", McpDemoServerManager.getInstance()
+                            .getSecurityStatus());
                     break;
                 }
 

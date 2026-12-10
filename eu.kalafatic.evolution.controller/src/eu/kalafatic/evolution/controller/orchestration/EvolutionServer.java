@@ -179,12 +179,16 @@ public class EvolutionServer extends NanoHTTPD {
         } else {
             response = handleInternal(session);
         }
-        addCorsHeaders(response);
+        addCorsHeaders(response, session);
         return response;
     }
 
-    private void addCorsHeaders(Response res) {
-        res.addHeader("Access-Control-Allow-Origin", "*");
+    private void addCorsHeaders(Response res, IHTTPSession session) {
+        String origin = session == null ? null : session.getHeaders().get("origin");
+        if (origin != null && isAllowedCorsOrigin(origin)) {
+            res.addHeader("Access-Control-Allow-Origin", origin);
+            res.addHeader("Vary", "Origin");
+        }
         res.addHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, PUT, OPTIONS");
         res.addHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, x-evo-runtime");
         // Cross-origin pages (file:// SWT pages) can only read headers explicitly exposed.
@@ -193,6 +197,27 @@ public class EvolutionServer extends NanoHTTPD {
         // process that happens to occupy the same port and answers with HTTP 200.
         res.addHeader("X-EVO-Application", "evolution");
         res.addHeader("X-EVO-Component", "EvolutionServer");
+    }
+
+    /**
+     * Explicit allow-list. Empty (the default) means same-origin only; `*` is only honoured
+     * when an operator literally configures it, which is recorded as a security warning.
+     */
+    public static boolean isAllowedCorsOrigin(String origin) {
+        String configured = System.getProperty("evo.http.cors.origins", "");
+        if (configured == null || configured.isBlank()) {
+            return false;
+        }
+        for (String candidate : configured.split(",")) {
+            String value = candidate.trim();
+            if (value.isEmpty()) {
+                continue;
+            }
+            if ("*".equals(value) || value.equals(origin)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private Response handleInternal(IHTTPSession session) {

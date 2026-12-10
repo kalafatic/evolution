@@ -147,6 +147,24 @@ public class DemoDocumentController {
         return jsonResponse(info);
     }
 
+    /**
+     * Dispatches a JSON-RPC MCP request that arrived through a secure transport. The
+     * transport has already authenticated the peer and decrypted the envelope; this method
+     * preserves the exact MCP semantics and error envelopes of the HTTP path.
+     */
+    public String handleJsonRpc(String postData, McpExecutionContext context)
+            throws Exception {
+        if (mcpDispatcher == null) {
+            throw new IllegalStateException("MCP Dispatcher not initialized");
+        }
+        eu.kalafatic.evolution.servers.mcp.protocol.McpRequest request =
+                objectMapper.readValue(postData,
+                        eu.kalafatic.evolution.servers.mcp.protocol.McpRequest.class);
+        eu.kalafatic.evolution.servers.mcp.protocol.McpResponse response =
+                mcpDispatcher.dispatch(request, context);
+        return objectMapper.writeValueAsString(response);
+    }
+
     private Response handleMcp(IHTTPSession session) throws Exception {
         if (mcpDispatcher == null) {
             return errorResponse(Response.Status.INTERNAL_ERROR, "MCP Dispatcher not initialized");

@@ -7,6 +7,8 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.stream.Collectors;
 
 import org.json.JSONObject;
@@ -15,6 +17,8 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import eu.kalafatic.evolution.controller.orchestration.EvolutionServer;
+import eu.kalafatic.evolution.controller.teip.security.TeipSecureServer;
+import eu.kalafatic.evolution.controller.teip.security.TeipSecurityConfig;
 import eu.kalafatic.evolution.controller.teip.service.TeipExecutionManager;
 
 /**
@@ -26,6 +30,7 @@ import eu.kalafatic.evolution.controller.teip.service.TeipExecutionManager;
 public class TeipApiEndpointTest {
 
     private static EvolutionServer server;
+    private static Path identityHome;
     private static final int PORT = 28989;
     private static final String BASE_URL = "http://localhost:" + PORT;
 
@@ -35,6 +40,12 @@ public class TeipApiEndpointTest {
         TeipExecutionManager.getInstance().setTeipEnabled(true);
         System.setProperty("evo.teip.devMode", "true");
         System.clearProperty("evo.teip.auth.token");
+        // These tests exercise the TEIP 1.1 wire contract over authenticated plaintext;
+        // the production default (standard) is covered by the TEIP-SEC tests.
+        System.setProperty("evo.teip.security.mode", "development");
+        identityHome = Files.createTempDirectory("teip-plaintext-test");
+        System.setProperty("evo.teip.identity.home", identityHome.toString());
+        TeipSecureServer.configure(TeipSecurityConfig.fromEnvironment());
         server = new EvolutionServer(PORT);
         server.startServer();
     }
@@ -47,6 +58,26 @@ public class TeipApiEndpointTest {
         TeipExecutionManager.getInstance().clearAll();
         System.clearProperty("evo.teip.devMode");
         System.clearProperty("evo.teip.auth.token");
+        System.clearProperty("evo.teip.security.mode");
+        System.clearProperty("evo.teip.identity.home");
+        deleteRecursively(identityHome);
+    }
+
+    private static void deleteRecursively(Path path) {
+        if (path == null || !Files.exists(path)) {
+            return;
+        }
+        try (var stream = Files.walk(path)) {
+            stream.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                try {
+                    Files.deleteIfExists(p);
+                } catch (Exception ignored) {
+                    // test cleanup only
+                }
+            });
+        } catch (Exception ignored) {
+            // test cleanup only
+        }
     }
 
     @Test
