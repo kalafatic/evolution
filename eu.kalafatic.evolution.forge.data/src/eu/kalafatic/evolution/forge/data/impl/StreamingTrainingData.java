@@ -89,6 +89,65 @@ public final class StreamingTrainingData implements Iterable<TrainingSample> {
         return new long[]{records, tokens};
     }
 
+    /**
+     * Counts the actual token POSITIONS the sliding-window iterator will process, without
+     * materializing samples. The iterator advances by {@code seqLen/2} per window (overlap),
+     * so the raw document token count is not the training workload: each token appears in
+     * ~2 windows and the true workload is ~1.6–1.75× the raw count depending on document
+     * length distribution. The December-9 run estimated 14283 steps but actually executed
+     * 33474 because the ETA/step estimate used the raw count instead of this value.
+     */
+    public long countWindowTokens() throws Exception {
+        long total = 0;
+        try (ZipInputStream zis = new ZipInputStream(new FileInputStream(archiveFile), StandardCharsets.UTF_8)) {
+            ZipEntry entry;
+            while ((entry = zis.getNextEntry()) != null) {
+                if (entryName.equals(new java.io.File(entry.getName()).getName())) {
+                    BufferedReader r = new BufferedReader(new InputStreamReader(zis, StandardCharsets.UTF_8));
+                    String line;
+                    while ((line = r.readLine()) != null) {
+                        if (line.trim().isEmpty()) continue;
+                        try {
+                            NormalizedSample s = parseLine(line, archiveFile.getName());
+                            // Mirror ArrayDequeLike.loadDocument: instruction records use the
+                            // templated instruction text; others use the full text.
+                            String text = (s.getType() == TrainingSampleType.INSTRUCTION)
+                                    ? instructionText(s) : s.toFullText();
+                            if (text != null && !text.trim().isEmpty()) {
+                                java.util.List<Integer> ids = tokenizer.encode(text);
+                                if (!ids.isEmpty()) {
+                                    total += windowTokensForDocument(ids.size() + 1); // +1 EOS
+                                }
+                            }
+                        } catch (Exception ignored) {
+                            // malformed line contributes no tokens
+                        }
+                    }
+                    break;
+                }
+                zis.closeEntry();
+            }
+        }
+        return total;
+    }
+
+    /** Mirrors {@code ArrayDequeLike.nextWindow()} to sum the emitted window lengths. */
+    private int windowTokensForDocument(int n) {
+        int stride = Math.max(1, seqLen / 2);
+        int count = 0;
+        int pos = 0;
+        while (pos < n) {
+            int end = Math.min(pos + seqLen, n);
+            int len = end - pos;
+            if (len < 2) {
+                break;
+            }
+            count += len;
+            pos += stride;
+        }
+        return count;
+    }
+
     private final class SequenceIterator implements Iterator<TrainingSample> {
         private ZipInputStream zis;
         private BufferedReader reader;

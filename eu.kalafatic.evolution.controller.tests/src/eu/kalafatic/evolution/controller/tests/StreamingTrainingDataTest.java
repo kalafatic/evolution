@@ -111,6 +111,32 @@ public class StreamingTrainingDataTest {
     }
 
     @Test
+    public void testCountWindowTokensMatchesIterator() throws Exception {
+        // Documents longer than seqLen trigger the sliding-window overlap (stride seqLen/2),
+        // so the true workload exceeds the raw token count. countWindowTokens must equal the
+        // actual iterator's emitted positions (this was the December-9 ETA bug: the estimate
+        // used the raw count and under-reported steps by ~2.3x).
+        int docCount = 50;
+        File evodata = buildEvodata(docCount, 300);
+        SimpleBPETokenizer tok = tokenizer(256);
+        StreamingTrainingData data = new StreamingTrainingData(evodata, "data.jsonl", tok, 64);
+
+        long actualPositions = 0;
+        for (TrainingSample s : data) {
+            actualPositions += s.inputIds.length;
+        }
+        assertTrue("iterator must yield window positions", actualPositions > 0);
+
+        long windowTokens = data.countWindowTokens();
+        assertEquals("countWindowTokens must match the actual iterator positions",
+                actualPositions, windowTokens);
+
+        long rawTokens = data.countRecordsAndTokens()[1];
+        assertTrue("window tokens (" + windowTokens + ") must exceed raw tokens (" + rawTokens
+                + ") due to sliding-window overlap", windowTokens > rawTokens);
+    }
+
+    @Test
     public void testValidationEntryIsSeparateFromTraining() throws Exception {
         // Build with a validation split so val_data.jsonl is non-empty; verify the training
         // stream only reads data.jsonl and never the validation entry.

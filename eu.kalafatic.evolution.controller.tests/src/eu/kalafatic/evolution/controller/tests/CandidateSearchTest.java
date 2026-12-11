@@ -41,6 +41,24 @@ public class CandidateSearchTest {
     }
 
     @Test
+    public void testCandidateGenerationVariesArchitectureNotJustHyperparameters() {
+        List<CandidateConfig> candidates = CandidateConfig.generate(base(), 4);
+        Set<Integer> dModels = new HashSet<>();
+        Set<Integer> blocks = new HashSet<>();
+        for (CandidateConfig c : candidates) {
+            dModels.add(c.dModel);
+            blocks.add(c.numBlocks);
+        }
+        assertTrue("candidates must vary dModel (got " + dModels + ")",
+                dModels.size() >= 2 || blocks.size() >= 2);
+
+        // The first candidate is the baseline architecture (always retained).
+        ForgeAutoConfigurator.Config b = base();
+        assertEquals("first candidate must be the baseline dModel", b.dModel, candidates.get(0).dModel);
+        assertEquals("first candidate must be the baseline block count", b.numBlocks, candidates.get(0).numBlocks);
+    }
+
+    @Test
     public void testSuccessiveHalvingPromotesAndSelectsBest() {
         List<CandidateConfig> candidates = CandidateConfig.generate(base(), 6);
 

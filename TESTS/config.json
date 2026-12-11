@@ -1,0 +1,48 @@
+{
+  "experiment": "Forge minimal language-learning acceptance test",
+  "pipeline": "EvoLlmTrainer + SimpleBPETokenizer + ReferenceEvoInferenceEngine (production Forge causal-LM path)",
+  "model": {
+    "vocabSize": 256,
+    "dModel": 64,
+    "numHeads": 2,
+    "numBlocks": 2,
+    "dff": 256,
+    "maxSeqLen": 32,
+    "positionalEncoding": "rope",
+    "tiedEmbeddings": false
+  },
+  "training": {
+    "epochs": 40,
+    "learningRate": 0.01,
+    "microBatchSize": 8,
+    "accumulationSteps": 1,
+    "warmupSteps": 5,
+    "profile": "EVO_FAST",
+    "optimizer": "EmbeddedAdamW",
+    "windowSeqLen": 32,
+    "windowStride": 16,
+    "randomInit": true
+  },
+  "tokenizer": {
+    "type": "SimpleBPETokenizer",
+    "targetVocabSize": 256,
+    "fittedOn": "train.txt (all 55 facts)"
+  },
+  "decoding": {
+    "temperature": 0.0,
+    "topP": 1.0,
+    "topK": 0,
+    "repeatPenalty": 1.0,
+    "maxTokens": 16
+  },
+  "results": {
+    "trainLoss": 0.0145,
+    "uniformBaseline_ln_vocab": 5.5452,
+    "facts": 55,
+    "words": 328,
+    "tokens": 1024,
+    "memorizationCorrect": "36/55",
+    "generalizationCorrect": "1/20",
+    "durationSeconds": 18
+  }
+}

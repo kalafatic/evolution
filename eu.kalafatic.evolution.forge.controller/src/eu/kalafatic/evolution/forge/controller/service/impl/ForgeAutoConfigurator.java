@@ -68,6 +68,19 @@ public final class ForgeAutoConfigurator {
             return String.format("vocab=%d dModel=%d heads=%d blocks=%d dff=%d seqLen=%d epochs=%d params=%d",
                     vocabSize, dModel, numHeads, numBlocks, dff, maxSeqLen, epochs, paramCount);
         }
+
+        /**
+         * Converts a {@code TrainingConfiguration} (the AUTO sizing authority's output) into
+         * this legacy {@link Config} shape so existing downstream consumers can receive the
+         * AUTO-selected architecture without change. The configuration identity is preserved
+         * in the rationale for provenance.
+         */
+        public static Config fromTrainingConfiguration(
+                eu.kalafatic.evolution.forge.controller.service.sizing.TrainingConfiguration tc) {
+            return new Config(tc.vocabSize, tc.dModel, tc.numHeads, tc.numBlocks, tc.dff,
+                    tc.maxSeqLen, tc.epochs, tc.paramCount,
+                    tc.rationale + " [cfg=" + tc.configurationId() + "]");
+        }
     }
 
     /**

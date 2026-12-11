@@ -71,6 +71,11 @@ import eu.kalafatic.evolution.forge.controller.service.gpu.FallbackGpuVramInspec
 import eu.kalafatic.evolution.forge.controller.service.gpu.TrainingMemoryRequest;
 import eu.kalafatic.evolution.forge.controller.service.impl.ForgeAutoConfigurator;
 import eu.kalafatic.evolution.forge.controller.service.memory.MemoryAdmissionService;
+import eu.kalafatic.evolution.forge.controller.service.sizing.AutoSizingService;
+import eu.kalafatic.evolution.forge.controller.service.sizing.DatasetProfile;
+import eu.kalafatic.evolution.forge.controller.service.sizing.DatasetProfiler;
+import eu.kalafatic.evolution.forge.controller.service.sizing.HardwareProfile;
+import eu.kalafatic.evolution.forge.controller.service.sizing.TrainingConfiguration;
 import eu.kalafatic.evolution.forge.controller.service.impl.CandidateConfig;
 import eu.kalafatic.evolution.forge.controller.service.impl.SuccessiveHalvingSearch;
 import eu.kalafatic.evolution.forge.controller.service.impl.ForgeExperimentStore;
@@ -280,7 +285,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 	 * they dominate the output). Such output is evidence of a collapsed/broken model
 	 * and must fail validation.
 	 */
-	private static boolean isDegenerateOutput(String response) {
+	public static boolean isDegenerateOutput(String response) {
 		if (response == null || response.trim().isEmpty()) {
 			return true;
 		}
@@ -288,7 +293,10 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		if (t.length() >= 4 && isSingleRepeatedChar(t)) {
 			return true;
 		}
-		return isRepetitiveTokenSalad(t);
+		if (isRepetitiveTokenSalad(t)) {
+			return true;
+		}
+		return isStopwordSoup(t);
 	}
 
 	private static boolean isSingleRepeatedChar(String t) {
@@ -353,6 +361,52 @@ public class LLMDarwinEngine extends ADarwinEngine {
 	}
 
 	/**
+	 * Common English function words. A collapsed or severely under-trained model often
+	 * emits only these high-frequency tokens ("the the a be the ..."), which the existing
+	 * single-token-dominance check misses because no ONE token exceeds 50% — the soup is
+	 * spread across several function words.
+	 */
+	private static final java.util.Set<String> STOPWORDS = java.util.Set.of(
+			"the", "a", "an", "be", "is", "are", "was", "were", "been", "being",
+			"am", "do", "does", "did", "have", "has", "had", "will", "would", "shall",
+			"should", "can", "could", "may", "might", "must", "and", "or", "but", "not",
+			"no", "yes", "of", "to", "in", "on", "at", "for", "with", "by", "from",
+			"as", "it", "its", "this", "that", "these", "those", "there", "here",
+			"we", "us", "you", "your", "they", "them", "he", "she", "his", "her",
+			"i", "me", "my", "if", "then", "than", "so", "such", "what", "which",
+			"who", "whom", "when", "where", "why", "how", "all", "any", "some", "each");
+
+	private static int stopwordFraction(String t) {
+		String[] words = t.split("\\s+");
+		if (words.length == 0) {
+			return 0;
+		}
+		int stopwords = 0;
+		for (String w : words) {
+			String n = w.toLowerCase(java.util.Locale.ROOT).replaceAll("[^a-z]", "");
+			if (!n.isEmpty() && STOPWORDS.contains(n)) {
+				stopwords++;
+			}
+		}
+		return (int) Math.round(100.0 * stopwords / words.length);
+	}
+
+	/**
+	 * Detects "stopword soup": a non-trivial response dominated by function words with no
+	 * meaningful content words. This is the signature of a model that has collapsed onto
+	 * token-frequency prediction (loss above ~4 nats on English text) rather than a
+	 * functioning language model. Requires at least 8 whitespace-delimited tokens and
+	 * &gt;75% function words, which a legitimate sentence never meets.
+	 */
+	public static boolean isStopwordSoup(String t) {
+		String[] words = t.split("\\s+");
+		if (words.length < 8) {
+			return false;
+		}
+		return stopwordFraction(t) > 75;
+	}
+
+	/**
 	 * Structural assessment of a generated response. This is <em>structural</em>
 	 * validation only: it detects empty output, control characters, invalid Unicode
 	 * (unpaired surrogates), collapsed single-character output and repetitive
@@ -407,6 +461,10 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		}
 		if (isRepetitiveTokenSalad(t)) {
 			return new OutputAssessment(false, "repetitive token salad (" + mostFrequentWord(t) + ")");
+		}
+		if (isStopwordSoup(t)) {
+			return new OutputAssessment(false,
+					"stopword soup (" + stopwordFraction(t) + "% function words) — model predicts only common tokens");
 		}
 		return new OutputAssessment(true, "non-degenerate response");
 	}
@@ -807,7 +865,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		ModelSizePreset.Size selectedPreset = null;
 
 		if (!explicitModelSize) {
-			autoConfig = ForgeAutoConfigurator.suggest(estimatedTokens, memoryBudgetBytes);
+			autoConfig = resolveAutoConfiguration(estimatedTokens, memoryBudgetBytes, cleanCorpus, cleanCorpusChars);
 			context.log("[FORGE][AUTO] Autonomous configuration derived from dataset (tokens=" + estimatedTokens
 					+ "): " + autoConfig.rationale);
 		} else {
@@ -1483,6 +1541,19 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				context.log("[FORGE] Streaming training token count failed: " + e.getMessage());
 			}
 		}
+		// The trainer consumes sliding windows with a seqLen/2 stride, so the actual
+		// workload (optimizer steps, ETA) is ~1.6–1.75× the raw token count. Measure the
+		// window token positions directly; the raw count remains the unigram-baseline input.
+		long refineWindowTokens = 0L;
+		if (refineTrainSource != null) {
+			try {
+				refineWindowTokens = refineTrainSource.countWindowTokens();
+			} catch (Exception e) {
+				context.log("[FORGE] Streaming window-token count failed: " + e.getMessage());
+			}
+		}
+		// Effective tokens/positions actually processed (window count when measurable).
+		long refineEffectiveTokens = refineWindowTokens > 0 ? refineWindowTokens : refineTrainTokens;
 
 		// Bounded representative sample of the training partition, used ONLY to fit the
 		// unigram baseline (a heuristic whose frequencies are stable on a sample). The
@@ -1499,7 +1570,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		}
 
 		int finalEpochs = forceSolution ? 1 : (hasGpu ? overallWinner.config.epochs : Math.min(3, Math.max(1, overallWinner.config.epochs)));
-		long finalEstimatedTokens = refineTrainTokens * finalEpochs;
+		long finalEstimatedTokens = refineEffectiveTokens * finalEpochs;
 		// In AUTO mode the effective batch size is derived from sequence length and VRAM
 		// (shorter sequences allow a larger batch); an explicit preset uses the fixed 16.
 		int effectiveBatch;
@@ -1519,7 +1590,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		}
 		// The .evodata partition is authoritative: the trainers must NOT re-split (0).
 		float refineValRatio = 0.0f;
-		int refineTrainCount = (int) Math.max(1, refineTrainTokens / Math.max(1, finalSeqLen));
+		int refineTrainCount = (int) Math.max(1, refineEffectiveTokens / Math.max(1, finalSeqLen));
 		// Validation is streamed; count records without materializing the val list.
 		int refineValCount = 0;
 		if (refineValSource != null) {
@@ -1683,7 +1754,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				fsm.registerActiveGpuTrainer(context.getSessionId(), gpu, false);
 				try {
 					logCalibrationEta(gpu, refineDevice, finalSeqLen, effectiveBatch, accumulationSteps,
-							refineTrainTokens, refineParamCount, "final-refinement");
+							finalEstimatedTokens, refineParamCount, "final-refinement");
 					gpu.addProgressListener(new EvoLlmTrainer.ProgressListener() {
 						@Override
 						public void onProgress(int epoch, int totalEpochs, int sampleIndex, int totalSamples, double currentLoss) {}
@@ -1779,7 +1850,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager.getInstance().registerActiveTrainer(context.getSessionId(), trainer);
 			try {
 				logCalibrationEta(null, refineDevice, finalSeqLen, effectiveBatch, accumulationSteps,
-						refineTrainTokens, refineParamCount, "final-refinement");
+						finalEstimatedTokens, refineParamCount, "final-refinement");
 				// NOTE: the trainer only invokes onProgressMetrics (per optimizer
 				// step); the legacy onProgress callback is a bridge that is never
 				// fired by the training loop, so progress must be consumed here.
@@ -2608,6 +2679,39 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				+ (long) numBlocks * (4L * dModel * dModel + 3L * dModel * dff + 2L * dModel)
 				+ dModel
 				+ (long) dModel * vocabSize;
+	}
+
+	/**
+	 * Resolves the AUTO architecture via the authoritative {@link AutoSizingService}: build a
+	 * preliminary {@link DatasetProfile} from the measured corpus, obtain the current
+	 * {@link HardwareProfile} from the admission authority, and select the best resource-
+	 * feasible {@link TrainingConfiguration}. Falls back to the legacy
+	 * {@link ForgeAutoConfigurator#suggest} only when the intelligent path yields no feasible
+	 * candidate (or fails), so the verified baseline is never lost.
+	 */
+	private ForgeAutoConfigurator.Config resolveAutoConfiguration(long estimatedTokens, long memoryBudgetBytes,
+			String cleanCorpus, long cleanCorpusChars) {
+		try {
+			DatasetProfile profile = DatasetProfiler.profileCorpus(
+					cleanCorpus, estimatedTokens, 0L, cleanCorpusChars, 200_000);
+			MemoryAdmissionService.Snapshot snap = memoryAdmission.snapshot();
+			boolean gpu = snap.vramAvailable;
+			long vram = snap.vramTotal > 0 ? snap.vramTotal : (gpu ? 16L << 30 : 0);
+			long ram = snap.systemRamTotal > 0 ? snap.systemRamTotal : memoryBudgetBytes;
+			double throughput = gpu ? 3000.0 : 2000.0;
+			HardwareProfile hw = new HardwareProfile(gpu, vram, ram, throughput, 0);
+			TrainingConfiguration tc = AutoSizingService.selectBest(profile, hw);
+			if (tc != null) {
+				context.log("[FORGE][AUTO] Intelligent sizing selected cfg=" + tc.configurationId()
+						+ " (" + tc + ") profile=" + profile.profileId
+						+ " effectiveTokens=" + profile.effectiveTokens);
+				return ForgeAutoConfigurator.Config.fromTrainingConfiguration(tc);
+			}
+			context.log("[FORGE][AUTO] Intelligent sizing found no feasible candidate; falling back to legacy formula.");
+		} catch (Exception ex) {
+			context.log("[FORGE][AUTO] Intelligent sizing failed (" + ex.getMessage() + "); falling back to legacy formula.");
+		}
+		return ForgeAutoConfigurator.suggest(estimatedTokens, memoryBudgetBytes);
 	}
 
 	/** Formats a loss metric, rendering non-finite or non-measured (<= 0) values as "N/A" (never "NaN" or "0.0000"). */

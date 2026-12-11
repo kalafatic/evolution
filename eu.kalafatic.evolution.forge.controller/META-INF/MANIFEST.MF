@@ -34,7 +34,8 @@ Export-Package: eu.kalafatic.evolution.forge.controller.api,
  eu.kalafatic.evolution.forge.controller.service.impl,
  eu.kalafatic.evolution.forge.controller.service.impl.agents,
  eu.kalafatic.evolution.forge.controller.service.gpu,
- eu.kalafatic.evolution.forge.controller.service.memory
+ eu.kalafatic.evolution.forge.controller.service.memory,
+ eu.kalafatic.evolution.forge.controller.service.sizing
 Bundle-ClassPath: .,
  lib/slf4j-api-1.7.36.jar,
  lib/slf4j-nop-1.7.36.jar

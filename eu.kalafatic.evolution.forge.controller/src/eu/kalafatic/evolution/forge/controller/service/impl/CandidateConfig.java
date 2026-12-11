@@ -52,38 +52,66 @@ public final class CandidateConfig {
     }
 
     /**
-     * Generates a bounded set of meaningful candidate configurations around the given
-     * AUTO-derived base configuration, varying learning rate, batch size and accumulation.
-     * Candidates are de-duplicated and hardware-feasibility filtered.
+     * Generates a bounded set of genuinely different architecture candidates around the
+     * AUTO-derived base configuration: it varies embedding dimension (dModel), transformer
+     * block count, and learning rate. Candidates are de-duplicated; the first candidate is
+     * the base architecture so the search always retains a baseline. Vocabulary, sequence
+     * length and epoch count are shared (vocabulary is a shared search dimension; sequence
+     * length and epochs are fixed by the AUTO base). Feasibility filtering is performed by
+     * the search/admission layer, not here.
      *
      * @param base          the authoritative AUTO configuration
      * @param maxCandidates upper bound on the number of generated candidates
      */
     public static List<CandidateConfig> generate(ForgeAutoConfigurator.Config base, int maxCandidates) {
-        // LR multipliers explored around the AUTO-derived learning rate.
-        float baseLr = ForgeAutoConfigurator.suggestLearningRate(base.paramCount);
-        int baseBatch = ForgeAutoConfigurator.suggestBatchSize(base.maxSeqLen, Long.MAX_VALUE);
-        float[] lrMultipliers = {0.5f, 1.0f, 2.0f};
-        int[] batches = {baseBatch, Math.max(8, baseBatch / 2)};
+        // Architecture variants: width (dModel) and depth (blocks). dff = 4*dModel and
+        // heads = dModel/64 (head dim 64) keep every candidate mathematically valid.
+        int[] dModelVariants = { base.dModel, roundUp(base.dModel * 2, 64) };
+        int[] blockVariants = { base.numBlocks, Math.max(1, base.numBlocks - 1), base.numBlocks + 1 };
+        float[] lrMultipliers = { 1.0f, 0.5f };
 
         Set<String> seen = new LinkedHashSet<>();
         List<CandidateConfig> out = new ArrayList<>();
-        for (float lm : lrMultipliers) {
-            for (int b : batches) {
-                CandidateConfig c = new CandidateConfig(
-                        base.vocabSize, base.dModel, base.numHeads, base.numBlocks, base.dff,
-                        base.maxSeqLen, base.epochs, baseLr * lm, b,
-                        Math.min(4, b), 0.01f, 4.0f,
-                        String.format("lr x%.1f, batch %d", lm, b));
-                if (seen.add(c.signature())) {
-                    out.add(c);
+
+        // First: the base architecture (baseline), with its AUTO-derived learning rate.
+        CandidateConfig baseline = new CandidateConfig(
+                base.vocabSize, base.dModel, base.numHeads, base.numBlocks, base.dff,
+                base.maxSeqLen, base.epochs,
+                ForgeAutoConfigurator.suggestLearningRate(base.paramCount),
+                ForgeAutoConfigurator.suggestBatchSize(base.maxSeqLen, Long.MAX_VALUE),
+                4, 0.01f, 4.0f, "baseline " + base.dModel + "/" + base.numBlocks);
+        seen.add(baseline.signature());
+        out.add(baseline);
+
+        for (int dModel : dModelVariants) {
+            int heads = Math.max(1, dModel / 64);
+            int dff = 4 * dModel;
+            for (int blocks : blockVariants) {
+                for (float lm : lrMultipliers) {
+                    if (out.size() >= maxCandidates) break;
+                    long params = ForgeAutoConfigurator.countParameters(base.vocabSize, dModel, heads, blocks, dff);
+                    float lr = ForgeAutoConfigurator.suggestLearningRate(params) * lm;
+                    int batch = ForgeAutoConfigurator.suggestBatchSize(base.maxSeqLen, Long.MAX_VALUE);
+                    CandidateConfig c = new CandidateConfig(
+                            base.vocabSize, dModel, heads, blocks, dff,
+                            base.maxSeqLen, base.epochs, lr, batch,
+                            Math.min(4, batch), 0.01f, 4.0f,
+                            String.format("dModel=%d blocks=%d lr=%.1e", dModel, blocks, lr));
+                    if (seen.add(c.signature())) {
+                        out.add(c);
+                    }
                 }
             }
         }
-        // Cap to maxCandidates, preserving the base LR/batch candidate first.
         if (out.size() > maxCandidates) {
             out = new ArrayList<>(out.subList(0, maxCandidates));
         }
         return out;
+    }
+
+    private static int roundUp(int v, int multiple) {
+        if (multiple <= 0) return v;
+        int rem = v % multiple;
+        return rem == 0 ? v : v + (multiple - rem);
     }
 }
