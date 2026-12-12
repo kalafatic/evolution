@@ -26,6 +26,14 @@ import org.osgi.framework.Bundle;
 import org.osgi.framework.BundleContext;
 import org.osgi.framework.FrameworkUtil;
 
+import eu.kalafatic.evolution.controller.adaptation.data.AdaptationDatasetInfo;
+import eu.kalafatic.evolution.controller.adaptation.data.AdaptationDatasetReader;
+import eu.kalafatic.evolution.controller.adaptation.detect.DetectionResult;
+import eu.kalafatic.evolution.controller.adaptation.detect.ModelCompatibilityReport;
+import eu.kalafatic.evolution.controller.adaptation.detect.PretrainedModelInspector;
+import eu.kalafatic.evolution.controller.adaptation.detect.TrainingMode;
+import eu.kalafatic.evolution.controller.adaptation.orchestration.AdaptationJob;
+import eu.kalafatic.evolution.controller.adaptation.orchestration.AdaptationOrchestrator;
 import eu.kalafatic.evolution.controller.manager.OllamaManager;
 import eu.kalafatic.evolution.controller.manager.OllamaModel;
 import eu.kalafatic.evolution.controller.manager.OllamaService;
@@ -99,6 +107,7 @@ public class EvolutionServer extends NanoHTTPD {
     private TrainingController trainingController;
     private SnapshotController snapshotController;
     private SelfEvoForgingService selfEvoService = new SelfEvoForgingServiceImpl();
+    private final AdaptationOrchestrator adaptationOrchestrator = AdaptationOrchestrator.getInstance();
 
     public EvolutionServer(int port) {
         this(null, port);
@@ -286,7 +295,7 @@ public class EvolutionServer extends NanoHTTPD {
         try {
             if (!isAuthorized(session)) {
                 // For API calls, return 401.
-                if (uri.startsWith("/server/") || uri.startsWith("/task") || uri.startsWith("/forge/") || uri.startsWith("/develop") || uri.startsWith("/mutation") || uri.startsWith("/api/")) {
+                if (uri.startsWith("/server/") || uri.startsWith("/task") || uri.startsWith("/forge/") || uri.startsWith("/develop") || uri.startsWith("/mutation") || uri.startsWith("/adaptation") || uri.startsWith("/api/")) {
                     return newFixedLengthResponse(Response.Status.UNAUTHORIZED, "application/json",
                         new JSONObject().put("error", "Unauthorized").toString());
                 }
@@ -310,6 +319,13 @@ public class EvolutionServer extends NanoHTTPD {
         // 4.0 Help page (Family UX Standard v1.0) — controller bundle resource
         if (Method.GET.equals(method) && "/help.html".equals(uri)) {
             return handleGetResource("help.html", "text/html");
+        }
+        if (Method.GET.equals(method) && ("/adaptation.html".equals(uri) || "/experimental/adaptation.html".equals(uri))) {
+            return handleGetResource("adaptation.html", "text/html");
+        }
+        if (uri.startsWith("/adaptation/")) {
+            Response adaptationResponse = handleAdaptationRoute(uri, method, session);
+            if (adaptationResponse != null) return adaptationResponse;
         }
 
         // 4.1 TEIP 1.0 API Endpoints
@@ -3310,6 +3326,216 @@ public class EvolutionServer extends NanoHTTPD {
         }
 
         return newFixedLengthResponse(Response.Status.OK, "application/json", res.toString());
+    }
+
+    private Response handleAdaptationRoute(String uri, Method method, IHTTPSession session) {
+        try {
+            if (Method.GET.equals(method) && "/adaptation/health".equals(uri)) {
+                JSONObject o = new JSONObject();
+                o.put("status", "ok");
+                o.put("backendAvailable", eu.kalafatic.evolution.controller.adaptation.backend.AdaptationBackendLocator.python() != null);
+                o.put("python", eu.kalafatic.evolution.controller.adaptation.backend.AdaptationBackendLocator.python() != null
+                        ? eu.kalafatic.evolution.controller.adaptation.backend.AdaptationBackendLocator.python().toString() : "");
+                o.put("worker", eu.kalafatic.evolution.controller.adaptation.backend.AdaptationBackendLocator.worker() != null
+                        ? eu.kalafatic.evolution.controller.adaptation.backend.AdaptationBackendLocator.worker().toString() : "");
+                o.put("jobs", adaptationOrchestrator.list().size());
+                return json(o);
+            }
+            if (Method.GET.equals(method) && "/adaptation/capabilities".equals(uri)) {
+                eu.kalafatic.evolution.controller.adaptation.backend.ProcessAdaptationBackend b =
+                        new eu.kalafatic.evolution.controller.adaptation.backend.ProcessAdaptationBackend();
+                return json(b.capabilities().toJson());
+            }
+            if (Method.POST.equals(method) && "/adaptation/detect".equals(uri)) {
+                JSONObject req = readPostJson(session);
+                TrainingMode requested;
+                try { requested = TrainingMode.valueOf(req.optString("mode", "AUTO").toUpperCase()); }
+                catch (Exception e) { requested = TrainingMode.AUTO; }
+                DetectionResult d = adaptationOrchestrator.detect(req.optString("modelPath", ""), req.optString("datasetPath", ""), requested);
+                return json(d.toJson());
+            }
+            if (Method.POST.equals(method) && "/adaptation/inspect".equals(uri)) {
+                JSONObject req = readPostJson(session);
+                ModelCompatibilityReport report = adaptationOrchestrator.inspector().inspect(
+                        req.optString("modelPath", "").isBlank() ? null : java.nio.file.Path.of(req.optString("modelPath")));
+                return json(report.toJson());
+            }
+            if (Method.POST.equals(method) && "/adaptation/datasets/inspect".equals(uri)) {
+                JSONObject req = readPostJson(session);
+                AdaptationDatasetInfo info = adaptationOrchestrator.datasetReader().inspect(new File(req.optString("datasetPath", "")));
+                return json(info.toJson());
+            }
+            if (Method.POST.equals(method) && "/adaptation/datasets/prepare".equals(uri)) {
+                JSONObject req = readPostJson(session);
+                String src = req.optString("sourcePath", "").trim();
+                String outDir = req.optString("outputDir", "").trim();
+                if (src.isBlank()) return error(400, "sourcePath is required");
+                java.io.File source = new java.io.File(src);
+                if (!source.exists()) return error(400, "Source path does not exist: " + src);
+                java.io.File output = outDir.isBlank()
+                        ? new java.io.File(System.getProperty("user.home"), "workspace/datasets") : new java.io.File(outDir);
+                output.mkdirs();
+                String stamp = new java.text.SimpleDateFormat("yyyyMMdd_HHmmss").format(new java.util.Date());
+                java.io.File target = new java.io.File(output, "adaptation_" + stamp + ".evodata");
+                eu.kalafatic.evolution.forge.data.api.source.DatasetItem item =
+                        new eu.kalafatic.evolution.forge.data.api.source.DatasetItem(true, src, source.isDirectory() ? "FOLDER" : "FILE");
+                eu.kalafatic.evolution.forge.data.api.source.DatasetPreparationContext ctx =
+                        new eu.kalafatic.evolution.forge.data.api.source.DatasetPreparationContext(0, msg -> {});
+                ctx.setTargetOutputFile(target);
+                JSONObject adaptation = new JSONObject();
+                adaptation.put("datasetType", req.optString("datasetType", "MIXED"));
+                adaptation.put("objective", req.optString("objective", "CPT"));
+                adaptation.put("createdBy", "FORGE_ADAPTATION");
+                adaptation.put("createdAt", java.time.Instant.now().toString());
+                JSONObject at = new JSONObject();
+                at.put("type", req.optString("tokenizerType", "unknown"));
+                at.put("vocabSize", req.optInt("tokenizerVocabSize", 0));
+                at.put("chatTemplatePresent", req.optBoolean("chatTemplatePresent", false));
+                adaptation.put("tokenizer", at);
+                adaptation.put("sourcePath", src);
+                ctx.setAdaptationMetadata(adaptation);
+                eu.kalafatic.evolution.forge.data.api.service.DatasetPreparationResult prep =
+                        new eu.kalafatic.evolution.forge.data.impl.service.DatasetPreparationService()
+                                .prepareDatasets(java.util.List.of(item), ctx, output);
+                JSONObject o = new JSONObject();
+                o.put("status", prep.getStatus() != null ? prep.getStatus().name() : "UNKNOWN");
+                o.put("outputPath", prep.getOutputPath() != null ? prep.getOutputPath() : target.getAbsolutePath());
+                o.put("recordsAccepted", prep.getRecordsAccepted());
+                o.put("recordsRejected", prep.getRecordsRejected());
+                o.put("acceptedBytes", prep.getAcceptedBytes());
+                o.put("errors", new JSONArray(prep.getErrors()));
+                o.put("warnings", new JSONArray(prep.getWarnings()));
+                return json(o);
+            }
+            if (Method.POST.equals(method) && "/adaptation/datasets/preview".equals(uri)) {
+                JSONObject req = readPostJson(session);
+                int max = Math.max(1, Math.min(100, req.optInt("max", 20)));
+                JSONArray arr = new JSONArray();
+                for (eu.kalafatic.evolution.forge.data.api.NormalizedSample s :
+                        adaptationOrchestrator.datasetReader().preview(new File(req.optString("datasetPath", "")), max)) {
+                    JSONObject o = new JSONObject();
+                    o.put("type", s.getType() != null ? s.getType().name() : "TEXT");
+                    o.put("conversationId", s.getConversationId() != null ? s.getConversationId() : "");
+                    o.put("text", s.toFullText());
+                    o.put("instruction", s.getInstruction() != null ? s.getInstruction() : "");
+                    o.put("response", s.getResponse() != null ? s.getResponse() : "");
+                    JSONArray msgs = new JSONArray();
+                    if (s.getConversationMessages() != null) {
+                        for (eu.kalafatic.evolution.forge.data.api.NormalizedMessage m : s.getConversationMessages()) {
+                            JSONObject mo = new JSONObject();
+                            mo.put("role", m.getRole() != null ? m.getRole() : "");
+                            mo.put("text", m.getText() != null ? m.getText() : "");
+                            msgs.put(mo);
+                        }
+                    }
+                    o.put("messages", msgs);
+                    o.put("metadata", new JSONObject(s.getMetadata()));
+                    arr.put(o);
+                }
+                return json(new JSONObject().put("samples", arr));
+            }
+            if (Method.GET.equals(method) && "/adaptation/jobs".equals(uri)) {
+                JSONArray arr = new JSONArray();
+                for (AdaptationJob j : adaptationOrchestrator.list()) arr.put(j.toJson());
+                return json(new JSONObject().put("jobs", arr));
+            }
+            if (Method.POST.equals(method) && "/adaptation/jobs".equals(uri)) {
+                AdaptationJob job = adaptationOrchestrator.create(readPostJson(session));
+                return json(job.toJson());
+            }
+            if (Method.GET.equals(method) && "/adaptation/deployment".equals(uri)) {
+                return json(adaptationOrchestrator.deploymentStatus());
+            }
+            if (Method.POST.equals(method) && "/adaptation/deployment/rollback".equals(uri)) {
+                JSONObject req = readPostJson(session);
+                return json(adaptationOrchestrator.rollback(
+                        req.optString("actor", "user"), req.optString("reason", "")));
+            }
+            if (uri.startsWith("/adaptation/jobs/")) {
+                String rest = uri.substring("/adaptation/jobs/".length());
+                String[] parts = rest.split("/");
+                String id = parts.length > 0 ? parts[0] : "";
+                if (id.isBlank()) return error(400, "Missing job id");
+                if (Method.GET.equals(method) && parts.length == 1) {
+                    return json(adaptationOrchestrator.status(id).toJson());
+                }
+                if (Method.GET.equals(method) && parts.length > 1 && "events".equals(parts[1])) {
+                    AdaptationJob job = adaptationOrchestrator.status(id);
+                    JSONArray arr = new JSONArray();
+                    if (job.jobDir != null && !job.jobDir.isBlank()) {
+                        java.nio.file.Path p = java.nio.file.Path.of(job.jobDir).resolve("events.jsonl");
+                        if (Files.isRegularFile(p)) {
+                            for (String line : Files.readAllLines(p)) {
+                                if (line.isBlank()) continue;
+                                try { arr.put(new JSONObject(line)); } catch (Exception ignored) {}
+                            }
+                        }
+                    }
+                    return json(new JSONObject().put("events", arr));
+                }
+                if (Method.GET.equals(method) && parts.length > 1 && "comparison".equals(parts[1])) {
+                    AdaptationJob job = adaptationOrchestrator.status(id);
+                    if (job.comparisonPath == null || job.comparisonPath.isBlank() || !Files.isRegularFile(java.nio.file.Path.of(job.comparisonPath))) {
+                        return error(404, "No comparison available");
+                    }
+                    return newFixedLengthResponse(Response.Status.OK, "application/json",
+                            Files.readString(java.nio.file.Path.of(job.comparisonPath)));
+                }
+                if (Method.POST.equals(method) && parts.length > 1) {
+                    String action = parts[1];
+                    switch (action) {
+                        case "start" -> { adaptationOrchestrator.start(id); return json(adaptationOrchestrator.status(id).toJson()); }
+                        case "pause" -> { adaptationOrchestrator.pause(id); return json(adaptationOrchestrator.status(id).toJson()); }
+                        case "resume" -> { adaptationOrchestrator.resume(id); return json(adaptationOrchestrator.status(id).toJson()); }
+                        case "cancel" -> { adaptationOrchestrator.cancel(id); return json(adaptationOrchestrator.status(id).toJson()); }
+                        case "evaluate" -> { adaptationOrchestrator.evaluate(id); return json(adaptationOrchestrator.status(id).toJson()); }
+                        case "export" -> { adaptationOrchestrator.export(id); return json(adaptationOrchestrator.status(id).toJson()); }
+                        case "promote" -> {
+                            JSONObject req = readPostJson(session);
+                            AdaptationJob j = adaptationOrchestrator.promote(id,
+                                    req.optString("decision", "DEFER"), req.optString("actor", "user"), req.optString("reason", ""));
+                            return json(j.toJson());
+                        }
+                        case "register" -> {
+                            AdaptationJob j = adaptationOrchestrator.register(id);
+                            return json(j.toJson());
+                        }
+                        case "activate" -> {
+                            JSONObject req = readPostJson(session);
+                            AdaptationJob j = adaptationOrchestrator.activate(id,
+                                    req.optString("actor", "user"), req.optString("reason", ""));
+                            return json(j.toJson());
+                        }
+                        default -> { return error(404, "Unknown adaptation action: " + action); }
+                    }
+                }
+            }
+            return error(404, "Unknown adaptation route: " + uri);
+        } catch (IllegalArgumentException e) {
+            return error(400, e.getMessage());
+        } catch (Exception e) {
+            return error(500, e.getClass().getSimpleName() + ": " + e.getMessage());
+        }
+    }
+
+    private JSONObject readPostJson(IHTTPSession session) throws IOException, ResponseException {
+        Map<String, String> files = new HashMap<>();
+        session.parseBody(files);
+        String postData = files.get("postData");
+        if (postData == null || postData.trim().isEmpty()) postData = session.getQueryParameterString();
+        if (postData == null || postData.trim().isEmpty()) return new JSONObject();
+        return new JSONObject(postData);
+    }
+
+    private Response json(JSONObject o) {
+        return newFixedLengthResponse(Response.Status.OK, "application/json", o.toString());
+    }
+
+    private Response error(int status, String message) {
+        Response.Status s = status == 400 ? Response.Status.BAD_REQUEST
+                : status == 404 ? Response.Status.NOT_FOUND
+                : Response.Status.INTERNAL_ERROR;
+        return newFixedLengthResponse(s, "application/json", new JSONObject().put("error", message).toString());
     }
 
     private Response handleGetResource(String name, String mimeType) {

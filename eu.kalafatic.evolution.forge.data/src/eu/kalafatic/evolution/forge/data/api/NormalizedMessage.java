@@ -11,6 +11,12 @@ public class NormalizedMessage {
     private String text;
     private String messageId;
     private String parentMessageId;
+    /** Optional tool/function name for role=tool or assistant tool calls. */
+    private String name;
+    /** Optional provider tool-call identifier for role=tool. */
+    private String toolCallId;
+    /** Optional raw JSON array of assistant tool calls. */
+    private String toolCallsJson;
 
     public NormalizedMessage() {}
 
@@ -81,6 +87,15 @@ public class NormalizedMessage {
         this.parentMessageId = parentMessageId;
     }
 
+    public String getName() { return name; }
+    public void setName(String name) { this.name = name; }
+
+    public String getToolCallId() { return toolCallId; }
+    public void setToolCallId(String toolCallId) { this.toolCallId = toolCallId; }
+
+    public String getToolCallsJson() { return toolCallsJson; }
+    public void setToolCallsJson(String toolCallsJson) { this.toolCallsJson = toolCallsJson; }
+
     @Override
     public boolean equals(Object o) {
         if (this == o) return true;
@@ -89,12 +104,15 @@ public class NormalizedMessage {
         return Objects.equals(role, message.role) &&
                Objects.equals(text, message.text) &&
                Objects.equals(messageId, message.messageId) &&
-               Objects.equals(parentMessageId, message.parentMessageId);
+               Objects.equals(parentMessageId, message.parentMessageId) &&
+               Objects.equals(name, message.name) &&
+               Objects.equals(toolCallId, message.toolCallId) &&
+               Objects.equals(toolCallsJson, message.toolCallsJson);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(role, text, messageId, parentMessageId);
+        return Objects.hash(role, text, messageId, parentMessageId, name, toolCallId, toolCallsJson);
     }
 
     @Override

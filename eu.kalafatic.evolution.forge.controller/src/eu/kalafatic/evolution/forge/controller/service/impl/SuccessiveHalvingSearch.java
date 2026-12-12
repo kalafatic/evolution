@@ -36,9 +36,17 @@ public final class SuccessiveHalvingSearch {
         public final boolean diverged;
         public final boolean overfit;
         public final String stopReason;
+        /** Wall-clock duration of this candidate's training run (0 when not measured). */
+        public final long durationMs;
 
         public CandidateMetrics(double trainLoss, double valLoss, int epochs, long steps,
                                 long tokens, boolean diverged, boolean overfit, String stopReason) {
+            this(trainLoss, valLoss, epochs, steps, tokens, diverged, overfit, stopReason, 0L);
+        }
+
+        public CandidateMetrics(double trainLoss, double valLoss, int epochs, long steps,
+                                long tokens, boolean diverged, boolean overfit, String stopReason,
+                                long durationMs) {
             this.trainLoss = trainLoss;
             this.valLoss = valLoss;
             this.epochs = epochs;
@@ -47,6 +55,7 @@ public final class SuccessiveHalvingSearch {
             this.diverged = diverged;
             this.overfit = overfit;
             this.stopReason = stopReason;
+            this.durationMs = durationMs;
         }
 
         /** Ranking criterion: validation loss when finite, otherwise training loss. */

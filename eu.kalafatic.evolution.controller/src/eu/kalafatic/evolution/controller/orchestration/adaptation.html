@@ -1,0 +1,597 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>EVO Forge — Adaptation Studio</title>
+<style>
+:root{
+  --bg:#f4f6f9; --surface:#ffffff; --surface-alt:#eef2f7; --border:#c9d3df;
+  --text:#1d2733; --muted:#5a6878; --primary:#2f6bd8; --primary-light:#e4edff;
+  --success:#1f7a3d; --warn:#9a6200; --danger:#b42318; --radius:6px;
+}
+*{box-sizing:border-box}
+body{margin:0;font:13px/1.45 "Segoe UI",Tahoma,Arial,sans-serif;background:var(--bg);color:var(--text)}
+header{background:var(--surface);border-bottom:1px solid var(--border);padding:10px 16px;display:flex;align-items:center;gap:16px;position:sticky;top:0;z-index:5}
+header h1{font-size:17px;margin:0;font-weight:600}
+header .meta{color:var(--muted);font-size:12px}
+header .spacer{flex:1}
+button{font:inherit;border:1px solid var(--border);background:var(--surface);color:var(--text);padding:5px 10px;border-radius:4px;cursor:pointer}
+button:hover{border-color:var(--primary);color:var(--primary)}
+button.primary{background:var(--primary);border-color:var(--primary);color:#fff}
+button.primary:hover{background:#2458b8;color:#fff}
+button.danger{color:var(--danger);border-color:#e1b4b0}
+button:disabled{opacity:.5;cursor:not-allowed}
+nav{display:flex;gap:2px;background:var(--surface);border-bottom:1px solid var(--border);padding:0 12px;position:sticky;top:52px;z-index:4;overflow-x:auto}
+nav button{border:0;border-bottom:3px solid transparent;border-radius:0;background:transparent;padding:10px 14px;white-space:nowrap}
+nav button.active{border-bottom-color:var(--primary);color:var(--primary);font-weight:600}
+main{padding:14px;max-width:1500px;margin:0 auto}
+.tab{display:none}.tab.active{display:block}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:12px}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:12px}
+.card h2{font-size:14px;margin:0 0 10px;font-weight:600}
+.card h3{font-size:12px;margin:12px 0 6px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+.row{display:flex;gap:8px;align-items:center;margin:6px 0;flex-wrap:wrap}
+.row label{min-width:160px;color:var(--muted)}
+input,select,textarea{font:inherit;border:1px solid var(--border);border-radius:4px;padding:5px 7px;background:#fff;color:var(--text);min-width:0}
+input.wide{flex:1;min-width:240px}
+table{width:100%;border-collapse:collapse;font-size:12px}
+th,td{border-bottom:1px solid var(--border);padding:5px 6px;text-align:left;vertical-align:top}
+th{background:var(--surface-alt);font-weight:600}
+.badge{display:inline-block;padding:2px 7px;border-radius:10px;font-size:11px;background:var(--surface-alt);border:1px solid var(--border)}
+.badge.ok{background:#e7f6ec;border-color:#b7dfc4;color:var(--success)}
+.badge.warn{background:#fff4dc;border-color:#eed39a;color:var(--warn)}
+.badge.bad{background:#fdecea;border-color:#f0b8b2;color:var(--danger)}
+.mono{font-family:ui-monospace,Consolas,monospace;font-size:12px}
+.muted{color:var(--muted)}
+.pre{white-space:pre-wrap;word-break:break-word;background:var(--surface-alt);border:1px solid var(--border);border-radius:4px;padding:8px;max-height:260px;overflow:auto}
+.progress{height:10px;background:var(--surface-alt);border:1px solid var(--border);border-radius:6px;overflow:hidden}
+.progress > div{height:100%;background:var(--primary);width:0%}
+.metric{display:flex;justify-content:space-between;border-bottom:1px dashed var(--border);padding:3px 0}
+.metric span:last-child{font-weight:600}
+.alert{border-left:4px solid var(--warn);background:#fffaf0;padding:8px;margin:8px 0}
+.alert.bad{border-left-color:var(--danger);background:#fff5f4}
+.alert.ok{border-left-color:var(--success);background:#f3fbf6}
+.log{background:#111820;color:#d6e0ea;border-radius:4px;padding:8px;height:180px;overflow:auto;font:12px/1.4 ui-monospace,Consolas,monospace}
+footer{color:var(--muted);font-size:11px;padding:20px;text-align:center}
+</style>
+</head>
+<body>
+<header>
+  <h1>EVO Forge — Adaptation Studio</h1>
+  <span class="meta" id="sessionBadge">session: —</span>
+  <span class="badge" id="backendBadge">backend: checking</span>
+  <span class="spacer"></span>
+  <button onclick="window.location.href='forge.html'">← Forge</button>
+  <button onclick="refreshAll()">Refresh</button>
+</header>
+<nav>
+  <button class="active" data-tab="model" onclick="showTab('model')">Model</button>
+  <button data-tab="dataset" onclick="showTab('dataset')">Dataset</button>
+  <button data-tab="strategy" onclick="showTab('strategy')">Strategy Studio</button>
+  <button data-tab="training" onclick="showTab('training')">Training Control</button>
+  <button data-tab="evaluation" onclick="showTab('evaluation')">Evaluation</button>
+  <button data-tab="decisions" onclick="showTab('decisions')">Decisions</button>
+  <button data-tab="deployment" onclick="showTab('deployment')">Deployment</button>
+</nav>
+<main>
+  <div id="globalAlert"></div>
+
+  <section class="tab active" id="tab-model">
+    <div class="grid">
+      <div class="card">
+        <h2>Pretrained Model</h2>
+        <div class="row"><label>Model directory</label>
+          <input class="wide mono" id="modelPath" value="/home/petr/workspace/forge-input/deepseek-coder-6.7b-base">
+          <button onclick="browseDir('modelPath')">Browse…</button>
+        </div>
+        <div class="row">
+          <button class="primary" onclick="inspectModel()">Inspect model</button>
+          <button onclick="detectMode()">Detect mode</button>
+        </div>
+        <div class="muted">Inspection reads config.json, safetensors headers, tokenizer files and license. It never executes model-supplied Python.</div>
+        <div id="modelSummary" class="pre">No inspection yet.</div>
+      </div>
+      <div class="card">
+        <h2>Compatibility</h2>
+        <div id="compatibility"></div>
+      </div>
+    </div>
+    <div class="card" style="margin-top:12px">
+      <h2>Verified facts and limitations</h2>
+      <div id="modelDetails" class="grid"></div>
+    </div>
+  </section>
+
+  <section class="tab" id="tab-dataset">
+    <div class="grid">
+      <div class="card">
+        <h2>Dataset Artifact</h2>
+        <div class="row"><label>.evodata path</label>
+          <input class="wide mono" id="datasetPath" placeholder="/home/petr/workspace/datasets/....evodata">
+          <button onclick="browseFile('datasetPath')">Browse…</button>
+        </div>
+        <div class="row">
+          <label>Declared type</label>
+          <select id="datasetType">
+            <option>MIXED</option><option>CAUSAL_TEXT</option><option>SOURCE_CODE</option>
+            <option>CHAT_CONVERSATION</option><option>INSTRUCTION_RESPONSE</option>
+            <option>QUESTION_ANSWER</option><option>TOOL_INTERACTION</option>
+          </select>
+        </div>
+        <div class="row">
+          <button class="primary" onclick="inspectDataset()">Inspect dataset</button>
+          <button onclick="previewDataset()">Preview records</button>
+        </div>
+        <div id="datasetSummary" class="pre">No dataset inspected.</div>
+      </div>
+      <div class="card">
+        <h2>Preparation</h2>
+        <div class="muted">Use the existing shared Forge preparation service. This UI does not reimplement ingestion, normalization or deduplication.</div>
+        <div class="row"><label>Source path</label>
+          <input class="wide mono" id="prepareSource" placeholder="folder or file">
+          <button onclick="browseDir('prepareSource')">Browse…</button>
+        </div>
+        <div class="row"><label>Output directory</label>
+          <input class="wide mono" id="prepareOutput" value="/home/petr/workspace/datasets">
+        </div>
+        <div class="row"><button onclick="prepareDataset()">Prepare .evodata</button></div>
+        <div id="prepareResult" class="pre">No preparation run.</div>
+      </div>
+    </div>
+    <div class="card" style="margin-top:12px">
+      <h2>Record preview (roles, tools and loss-relevant structure)</h2>
+      <div id="datasetPreview" class="pre">No preview.</div>
+    </div>
+  </section>
+
+  <section class="tab" id="tab-strategy">
+    <div class="grid">
+      <div class="card">
+        <h2>Objective and Method</h2>
+        <div class="row"><label>Objective</label>
+          <select id="objective"><option>CPT</option><option>SFT</option><option>CPT_AND_SFT</option></select></div>
+        <div class="row"><label>Method</label>
+          <select id="method"><option>LORA</option><option>QLORA</option><option>FULL_FINE_TUNE</option></select></div>
+        <div class="row"><label>Training format</label>
+          <select id="trainingFormat">
+            <option value="plain_completion">plain_completion (explicit instruction/response)</option>
+            <option value="deepseek_chat">deepseek_chat (requires tokenizer chat template)</option>
+            <option value="">REQUIRES_CONFIGURATION</option>
+          </select></div>
+        <div class="row"><label>Precision</label><select id="precision"><option>bf16</option><option>fp16</option></select></div>
+      </div>
+      <div class="card">
+        <h2>Training parameters</h2>
+        <div class="row"><label>Max sequence length</label><input id="maxSeqLen" type="number" value="512"></div>
+        <div class="row"><label>Batch size</label><input id="batchSize" type="number" value="1"></div>
+        <div class="row"><label>Gradient accumulation</label><input id="gradientAccumulation" type="number" value="8"></div>
+        <div class="row"><label>Epochs</label><input id="epochs" type="number" value="1"></div>
+        <div class="row"><label>Max optimizer steps</label><input id="maxSteps" type="number" value="20"></div>
+        <div class="row"><label>Learning rate</label><input id="learningRate" type="number" step="0.00001" value="0.0002"></div>
+        <div class="row"><label>Checkpoint interval</label><input id="checkpointInterval" type="number" value="10"></div>
+      </div>
+      <div class="card">
+        <h2>LoRA</h2>
+        <div class="row"><label>Rank</label><input id="loraRank" type="number" value="16"></div>
+        <div class="row"><label>Alpha</label><input id="loraAlpha" type="number" value="32"></div>
+        <div class="row"><label>Dropout</label><input id="loraDropout" type="number" step="0.01" value="0.05"></div>
+        <div class="row"><label>Target modules</label><input class="wide mono" id="targetModules" placeholder="auto (Llama linear modules)"></div>
+        <div class="muted">QLoRA is only offered when the backend capability probe reports bitsandbytes + sm_120 support. Full fine-tuning is not assumed feasible on 16 GB VRAM.</div>
+      </div>
+    </div>
+    <div class="card" style="margin-top:12px">
+      <h2>Create adaptation job</h2>
+      <div class="row"><label>Job name</label><input class="wide" id="jobName" value="DeepSeek 6.7B adaptation"></div>
+      <div class="row"><label>Session id</label><input class="wide mono" id="sessionId"></div>
+      <div class="row"><button class="primary" onclick="createJob()">Create job</button><span id="createResult" class="muted"></span></div>
+    </div>
+  </section>
+
+  <section class="tab" id="tab-training">
+    <div class="grid">
+      <div class="card">
+        <h2>Job</h2>
+        <div class="row"><label>Job</label><select id="jobSelect" onchange="selectJob(this.value)"></select><button onclick="refreshJobs()">Reload</button></div>
+        <div class="row">
+          <button class="primary" onclick="jobAction('start')">Start</button>
+          <button onclick="jobAction('pause')">Pause</button>
+          <button onclick="jobAction('resume')">Resume</button>
+          <button class="danger" onclick="jobAction('cancel')">Cancel</button>
+          <button onclick="jobAction('evaluate')">Evaluate</button>
+          <button onclick="jobAction('export')">Export</button>
+        </div>
+        <div id="jobState" class="pre">No job selected.</div>
+      </div>
+      <div class="card">
+        <h2>Live metrics</h2>
+        <div class="progress"><div id="progressBar"></div></div>
+        <div id="metrics" class="pre">No metrics.</div>
+        <div class="muted">Metrics come from the worker status file. No simulated values.</div>
+      </div>
+    </div>
+    <div class="card" style="margin-top:12px">
+      <h2>Events / logs</h2>
+      <div class="row"><button onclick="loadEvents()">Load events</button><button onclick="loadJob()">Refresh job</button></div>
+      <div class="log" id="eventLog"></div>
+    </div>
+  </section>
+
+  <section class="tab" id="tab-evaluation">
+    <div class="card">
+      <h2>Original vs adapted</h2>
+      <div class="row"><button onclick="loadComparison()">Load comparison</button><span id="comparisonSummary" class="muted"></span></div>
+      <div id="comparison" class="pre">No comparison loaded.</div>
+    </div>
+  </section>
+
+  <section class="tab" id="tab-decisions">
+    <div class="grid">
+      <div class="card">
+        <h2>Findings</h2>
+        <div id="decisions" class="pre">No job selected.</div>
+      </div>
+      <div class="card">
+        <h2>Promotion decision</h2>
+        <div class="muted">Promotion is never automatic. The original model remains available.</div>
+        <div class="row"><label>Decision</label><select id="promotionDecision"><option>DEFER</option><option>APPROVE</option><option>REJECT</option></select></div>
+        <div class="row"><label>Actor</label><input id="promotionActor" value="user"></div>
+        <div class="row"><label>Reason</label><input class="wide" id="promotionReason" placeholder="Evidence-based reason"></div>
+        <div class="row"><button class="primary" onclick="promoteJob()">Record decision</button></div>
+        <div id="promotionResult" class="pre"></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="tab" id="tab-deployment">
+    <div class="grid">
+      <div class="card">
+        <h2>Export</h2>
+        <div id="exportInfo" class="pre">No export.</div>
+        <div class="row"><button onclick="jobAction('export')">Export adapter / merged</button><button onclick="registerJob()">Register GGUF</button></div>
+        <div id="deploymentResult" class="pre"></div>
+      </div>
+      <div class="card">
+        <h2>Deployment constraints</h2>
+        <div class="muted">
+          Adapter-only checkpoints are not directly loadable by ENR. A merged model must be converted to GGUF
+          with llama.cpp and smoke-tested with real inference before it can be registered and promoted.
+          Registration is not proof of quality.
+        </div>
+      </div>
+      <div class="card">
+        <h2>Activation and rollback</h2>
+        <div id="deploymentStatus" class="pre">No deployment loaded.</div>
+        <div class="row"><label>Reason</label><input class="wide" id="deploymentReason" placeholder="Evidence-based activation/rollback reason"></div>
+        <div class="row">
+          <button class="primary" onclick="activateJob()">Activate (health + smoke test)</button>
+          <button onclick="rollbackDeployment()">Rollback to previous</button>
+          <button onclick="loadDeployment()">Refresh</button>
+        </div>
+        <div class="muted">Activation requires an APPROVE promotion decision and a registered model. The model must pass a real inference smoke test; a failure leaves the active deployment unchanged.</div>
+      </div>
+    </div>
+  </section>
+</main>
+<footer>EVO Forge Adaptation Studio. All displayed state comes from the Forge backend; unsupported operations are reported, not simulated.</footer>
+<script>
+const qs = new URLSearchParams(location.search);
+let serverPort = qs.get('port') || localStorage.getItem('evo.forge.port') || '28080';
+let currentJobId = '';
+let currentModel = null;
+let currentDataset = null;
+let pollTimer = null;
+
+function base(){ return 'http://localhost:' + serverPort; }
+function esc(s){ return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function showTab(id){
+  document.querySelectorAll('nav button').forEach(b => b.classList.toggle('active', b.dataset.tab === id));
+  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.id === 'tab-' + id));
+  if (id === 'deployment') loadDeployment();
+}
+function alertBox(msg, kind){
+  const el = document.getElementById('globalAlert');
+  el.innerHTML = msg ? `<div class="alert ${kind||''}">${esc(msg)}</div>` : '';
+}
+async function api(path, method='GET', body=null){
+  const opts = {method, headers:{'Content-Type':'application/json'}};
+  if (body !== null) opts.body = JSON.stringify(body);
+  const r = await fetch(base() + path, opts);
+  const text = await r.text();
+  let data = {};
+  try { data = text ? JSON.parse(text) : {}; } catch(e) { data = {raw:text}; }
+  if (!r.ok) throw new Error(data.error || text || ('HTTP ' + r.status));
+  return data;
+}
+function browseDir(target){
+  if (window.browseDirectory) { const v = browseDirectory(); if (v) document.getElementById(target).value = v; }
+  else alertBox('Directory picker is available only inside the EVO Forge page.', 'warn');
+}
+function browseFile(target){
+  if (window.browseFile) { const v = browseFile(); if (v) document.getElementById(target).value = v; }
+  else alertBox('File picker is available only inside the EVO Forge page.', 'warn');
+}
+async function health(){
+  try {
+    const h = await api('/adaptation/health');
+    const b = document.getElementById('backendBadge');
+    b.textContent = h.backendAvailable ? 'backend: checking capabilities' : 'backend: unavailable';
+    b.className = 'badge ' + (h.backendAvailable ? 'warn' : 'bad');
+    b.title = h.python + (h.worker ? ' | ' + h.worker : '');
+    if (h.backendAvailable) {
+      try {
+        const c = await api('/adaptation/capabilities');
+        b.textContent = c.available ? ('backend: torch ' + (c.torch||'?') + ' / sm_' + c.computeCapabilityMajor + c.computeCapabilityMinor) : 'backend: unavailable';
+        b.className = 'badge ' + (c.available ? 'ok' : 'bad');
+        b.title = JSON.stringify(c, null, 2);
+        const q = document.querySelector('#method option[value="QLORA"]');
+        if (q) {
+          q.disabled = !c.qlora;
+          q.textContent = c.qlora ? 'QLORA (verified)' : 'QLORA (unavailable on this backend)';
+        }
+      } catch (ce) {
+        b.textContent = 'backend: capability probe failed'; b.className='badge bad'; b.title = ce.message;
+      }
+    }
+  } catch(e) {
+    const b = document.getElementById('backendBadge'); b.textContent = 'backend: unreachable'; b.className='badge bad';
+  }
+}
+function renderModel(report){
+  currentModel = report;
+  document.getElementById('modelSummary').textContent = JSON.stringify(report, null, 2);
+  const c = report.overallCompatibility || 'UNKNOWN';
+  const cls = c === 'COMPATIBLE' ? 'ok' : c === 'PARTIALLY_COMPATIBLE' ? 'warn' : 'bad';
+  let h = `<div class="alert ${cls === 'ok' ? 'ok' : cls === 'warn' ? '' : 'bad'}"><b>${esc(c)}</b> — ${esc(report.summary||'')}</div>`;
+  h += `<table><tr><th>Capability</th><th>Status</th></tr>`;
+  const objs = report.objectives || {};
+  for (const k of Object.keys(objs)) h += `<tr><td>${esc(k)}</td><td><span class="badge ${objs[k]==='SUPPORTED'?'ok':objs[k]==='UNSUPPORTED'?'bad':'warn'}">${esc(objs[k])}</span></td></tr>`;
+  h += `</table>`;
+  document.getElementById('compatibility').innerHTML = h;
+  const facts = [
+    ['Model ID', report.modelId], ['Family', report.modelFamily], ['Architecture', report.architecture],
+    ['Architecture type', report.architectureType], ['Format', report.modelFormat],
+    ['Parameters', report.parameterCount], ['Precision', report.precision],
+    ['Tokenizer', (report.tokenizer||{}).type], ['Tokenizer vocab', (report.tokenizer||{}).vocabSize],
+    ['Chat template', (report.tokenizer||{}).chatTemplatePresent ? 'present' : 'absent'],
+    ['Config hash', report.configHash], ['License', report.license],
+    ['Remote code', report.remoteCodeRequired ? 'required' : 'not required'],
+    ['VRAM free', (report.hardware||{}).availableVramBytes > 0 ? ((report.hardware.availableVramBytes/1073741824).toFixed(2)+' GB') : 'unknown'],
+    ['Recommended strategy', (report.hardware||{}).recommendedStrategy]
+  ];
+  let f = '<div class="card"><table>';
+  for (const [k,v] of facts) f += `<tr><th>${esc(k)}</th><td class="mono">${esc(v??'')}</td></tr>`;
+  f += '</table></div>';
+  const warns = (report.securityWarnings||[]).concat(report.limitations||[]);
+  f += `<div class="card"><h3>Warnings / limitations</h3>${warns.length?warns.map(w=>`<div class="alert">${esc(w)}</div>`).join(''):'<div class="muted">None reported.</div>'}</div>`;
+  document.getElementById('modelDetails').innerHTML = f;
+}
+async function inspectModel(){
+  try{
+    alertBox('');
+    const p = document.getElementById('modelPath').value.trim();
+    const r = await api('/adaptation/inspect', 'POST', {modelPath:p});
+    renderModel(r);
+  }catch(e){ alertBox(e.message, 'bad'); }
+}
+async function detectMode(){
+  try{
+    const p = document.getElementById('modelPath').value.trim();
+    const d = document.getElementById('datasetPath').value.trim();
+    const r = await api('/adaptation/detect', 'POST', {modelPath:p, datasetPath:d, mode:'AUTO'});
+    alertBox(`Resolved mode: ${r.resolved}. ${r.reason}`, r.confirmationRequired ? 'warn' : 'ok');
+    if (r.report) renderModel(r.report);
+  }catch(e){ alertBox(e.message, 'bad'); }
+}
+async function inspectDataset(){
+  try{
+    const p = document.getElementById('datasetPath').value.trim();
+    const r = await api('/adaptation/datasets/inspect', 'POST', {datasetPath:p});
+    currentDataset = r;
+    document.getElementById('datasetSummary').textContent = JSON.stringify(r, null, 2);
+    alertBox(r.trainRecords ? `Dataset has ${r.trainRecords} training and ${r.validationRecords} validation records.` : 'Dataset contains no training records.', r.trainRecords ? 'ok' : 'bad');
+  }catch(e){ alertBox(e.message, 'bad'); }
+}
+async function previewDataset(){
+  try{
+    const p = document.getElementById('datasetPath').value.trim();
+    const r = await api('/adaptation/datasets/preview', 'POST', {datasetPath:p, max:20});
+    document.getElementById('datasetPreview').textContent = JSON.stringify(r.samples, null, 2);
+  }catch(e){ alertBox(e.message, 'bad'); }
+}
+async function prepareDataset(){
+  try{
+    const src = document.getElementById('prepareSource').value.trim();
+    const out = document.getElementById('prepareOutput').value.trim();
+    if (!src) throw new Error('Source path is required');
+    const r = await api('/adaptation/datasets/prepare', 'POST', {
+      sourcePath:src, outputDir:out,
+      datasetType:document.getElementById('datasetType').value,
+      objective:document.getElementById('objective').value,
+      tokenizerType:(currentModel && currentModel.tokenizer) ? currentModel.tokenizer.type : 'unknown',
+      tokenizerVocabSize:(currentModel && currentModel.tokenizer) ? currentModel.tokenizer.vocabSize : 0,
+      chatTemplatePresent:(currentModel && currentModel.tokenizer) ? !!currentModel.tokenizer.chatTemplatePresent : false
+    });
+    document.getElementById('prepareResult').textContent = JSON.stringify(r, null, 2);
+    if (r.outputPath) document.getElementById('datasetPath').value = r.outputPath;
+    alertBox(r.status === 'SUCCESS' ? 'Dataset prepared.' : ('Preparation status: ' + r.status), r.status === 'SUCCESS' ? 'ok' : 'warn');
+  }catch(e){ alertBox(e.message, 'bad'); }
+}
+function collectStrategy(){
+  return {
+    modelPath: document.getElementById('modelPath').value.trim(),
+    datasetPath: document.getElementById('datasetPath').value.trim(),
+    datasetType: document.getElementById('datasetType').value,
+    name: document.getElementById('jobName').value.trim(),
+    sessionId: document.getElementById('sessionId').value.trim(),
+    objective: document.getElementById('objective').value,
+    method: document.getElementById('method').value,
+    trainingFormat: document.getElementById('trainingFormat').value,
+    precision: document.getElementById('precision').value,
+    maxSeqLen: +document.getElementById('maxSeqLen').value,
+    batchSize: +document.getElementById('batchSize').value,
+    gradientAccumulation: +document.getElementById('gradientAccumulation').value,
+    epochs: +document.getElementById('epochs').value,
+    maxSteps: +document.getElementById('maxSteps').value,
+    learningRate: +document.getElementById('learningRate').value,
+    loraRank: +document.getElementById('loraRank').value,
+    loraAlpha: +document.getElementById('loraAlpha').value,
+    loraDropout: +document.getElementById('loraDropout').value,
+    targetModules: document.getElementById('targetModules').value.trim(),
+    checkpointInterval: +document.getElementById('checkpointInterval').value,
+    remoteCodeApproved: false
+  };
+}
+async function createJob(){
+  try{
+    const req = collectStrategy();
+    if (!req.modelPath) throw new Error('Model path is required');
+    if (!req.datasetPath) throw new Error('Dataset path is required');
+    const r = await api('/adaptation/jobs', 'POST', req);
+    currentJobId = r.jobId;
+    document.getElementById('createResult').textContent = 'Created ' + r.jobId + ' (' + r.state + ')';
+    await refreshJobs();
+    selectJob(r.jobId);
+    showTab('training');
+    alertBox('Job created. Review the state and start it when ready.', 'ok');
+  }catch(e){ alertBox(e.message, 'bad'); }
+}
+async function refreshJobs(){
+  try{
+    const r = await api('/adaptation/jobs');
+    const sel = document.getElementById('jobSelect');
+    sel.innerHTML = '';
+    for (const j of (r.jobs||[])) {
+      const o = document.createElement('option');
+      o.value = j.jobId; o.textContent = `${j.name||j.jobId} — ${j.state} (${j.progressPercent||0}%)`;
+      sel.appendChild(o);
+    }
+    if (currentJobId) sel.value = currentJobId;
+    else if (sel.options.length) { currentJobId = sel.options[0].value; sel.value = currentJobId; }
+    if (currentJobId) await loadJob();
+  }catch(e){ alertBox(e.message, 'bad'); }
+}
+function selectJob(id){ currentJobId = id; loadJob(); }
+async function loadJob(){
+  if (!currentJobId) return;
+  try{
+    const j = await api('/adaptation/jobs/' + encodeURIComponent(currentJobId));
+    renderJob(j);
+  }catch(e){ alertBox(e.message, 'bad'); }
+}
+function fmtBytes(b){ return b > 0 ? (b/1073741824).toFixed(2) + ' GB' : '—'; }
+function renderJob(j){
+  document.getElementById('jobState').textContent = JSON.stringify(j, null, 2);
+  document.getElementById('progressBar').style.width = (j.progressPercent||0) + '%';
+  const m = [
+    ['State', j.state], ['Phase', j.phase], ['Message', j.message],
+    ['Step', (j.step||0) + ' / ' + (j.totalSteps||0)], ['Epoch', j.epoch],
+    ['Loss', j.loss >= 0 ? j.loss.toFixed(4) : '—'],
+    ['Val loss', j.valLoss >= 0 ? j.valLoss.toFixed(4) : '—'],
+    ['Learning rate', j.learningRateCurrent >= 0 ? j.learningRateCurrent : '—'],
+    ['Gradient norm', j.gradNorm >= 0 ? j.gradNorm.toFixed(3) : '—'],
+    ['Tokens/sec', j.tokensPerSec >= 0 ? j.tokensPerSec.toFixed(1) : '—'],
+    ['VRAM', fmtBytes(j.vramUsedBytes)], ['RAM', fmtBytes(j.ramUsedBytes)],
+    ['Checkpoint', j.latestCheckpoint || '—'], ['Worker PID', j.workerPid || '—'],
+    ['Backend', j.torchVersion || '—'], ['CUDA', j.cudaVersion || '—']
+  ];
+  document.getElementById('metrics').innerHTML = m.map(([k,v]) => `<div class="metric"><span>${esc(k)}</span><span class="mono">${esc(v)}</span></div>`).join('');
+  const d = [];
+  if (j.errors && j.errors.length) d.push('<div class="alert bad"><b>Errors</b><br>' + j.errors.map(esc).join('<br>') + '</div>');
+  if (j.warnings && j.warnings.length) d.push('<div class="alert"><b>Warnings</b><br>' + j.warnings.map(esc).join('<br>') + '</div>');
+  if (j.securityWarnings && j.securityWarnings.length) d.push('<div class="alert bad"><b>Security</b><br>' + j.securityWarnings.map(esc).join('<br>') + '</div>');
+  document.getElementById('decisions').innerHTML = d.length ? d.join('') : 'No findings.';
+  document.getElementById('exportInfo').textContent = JSON.stringify({adapterPath:j.adapterPath, mergedPath:j.mergedPath, exportPath:j.exportPath, deploymentStatus:j.deploymentStatus, promotionDecision:j.promotionDecision}, null, 2);
+}
+async function jobAction(action){
+  if (!currentJobId) { alertBox('No job selected.', 'warn'); return; }
+  try{
+    const r = await api('/adaptation/jobs/' + encodeURIComponent(currentJobId) + '/' + action, 'POST', {});
+    renderJob(r);
+    alertBox('Action accepted: ' + action, 'ok');
+    if (action === 'start' || action === 'resume') startPolling();
+  }catch(e){ alertBox(e.message, 'bad'); }
+}
+async function promoteJob(){
+  if (!currentJobId) return;
+  try{
+    const body = {decision:document.getElementById('promotionDecision').value,
+      actor:document.getElementById('promotionActor').value,
+      reason:document.getElementById('promotionReason').value};
+    const r = await api('/adaptation/jobs/' + encodeURIComponent(currentJobId) + '/promote', 'POST', body);
+    document.getElementById('promotionResult').textContent = JSON.stringify(r, null, 2);
+    alertBox('Promotion decision recorded: ' + r.promotionDecision, 'ok');
+  }catch(e){ alertBox(e.message, 'bad'); }
+}
+async function registerJob(){
+  if (!currentJobId) return;
+  try{
+    const r = await api('/adaptation/jobs/' + encodeURIComponent(currentJobId) + '/register', 'POST', {});
+    document.getElementById('deploymentResult').textContent = JSON.stringify(r, null, 2);
+    alertBox(r.deploymentStatus || r.message, (r.deploymentStatus||'').startsWith('REGISTERED') ? 'ok' : 'warn');
+  }catch(e){ alertBox(e.message, 'bad'); }
+}
+async function loadEvents(){
+  if (!currentJobId) return;
+  try{
+    const r = await api('/adaptation/jobs/' + encodeURIComponent(currentJobId) + '/events');
+    const el = document.getElementById('eventLog');
+    el.textContent = (r.events||[]).map(e => `${new Date(e.ts||Date.now()).toLocaleTimeString()} [${e.type||'event'}] ${e.message||JSON.stringify(e)}`).join('\n');
+    el.scrollTop = el.scrollHeight;
+  }catch(e){ alertBox(e.message, 'bad'); }
+}
+async function loadComparison(){
+  if (!currentJobId) return;
+  try{
+    const r = await api('/adaptation/jobs/' + encodeURIComponent(currentJobId) + '/comparison');
+    document.getElementById('comparison').textContent = JSON.stringify(r, null, 2);
+    document.getElementById('comparisonSummary').textContent = r.criticalRegression ? 'Critical regression detected' : 'No critical regression flagged';
+  }catch(e){ alertBox(e.message, 'bad'); }
+}
+async function loadDeployment(){
+  try{
+    const r = await api('/adaptation/deployment');
+    const cur = r.current, prev = r.previous;
+    const fmt = x => x ? `${x.kind||''} ${x.modelName||x.modelPath||''}${x.activatedAt?(' since '+new Date(x.activatedAt).toLocaleString()):''}` : 'none';
+    const hist = (r.history||[]).slice(-10).map(h => `${new Date(h.at||0).toLocaleTimeString()} [${h.event}] ${h.modelName||h.modelPath||''}${h.error?(' ERROR: '+h.error):''}`).join('\n');
+    document.getElementById('deploymentStatus').textContent =
+      'current: '+fmt(cur)+'\nprevious: '+fmt(prev)+'\n\nrecent history:\n'+(hist||'(none)');
+  }catch(e){ document.getElementById('deploymentStatus').textContent = 'Deployment status unavailable: '+e.message; }
+}
+async function activateJob(){
+  if(!currentJobId){ alertBox('No job selected.','warn'); return; }
+  if(!confirm('Activate the registered model for this job? The active deployment changes only after a real inference smoke test.')) return;
+  try{
+    const r = await api('/adaptation/jobs/'+encodeURIComponent(currentJobId)+'/activate','POST',
+      {actor:'user',reason:document.getElementById('deploymentReason').value});
+    const ok = (r.deploymentStatus||'').startsWith('ACTIVE');
+    alertBox(r.deploymentStatus||r.message||'Activation requested', ok?'ok':'warn');
+    document.getElementById('deploymentResult').textContent = JSON.stringify(r, null, 2);
+    await loadDeployment();
+  }catch(e){ alertBox(e.message,'bad'); }
+}
+async function rollbackDeployment(){
+  if(!confirm('Roll back to the previous active deployment after re-verification?')) return;
+  try{
+    const r = await api('/adaptation/deployment/rollback','POST',
+      {actor:'user',reason:document.getElementById('deploymentReason').value});
+    alertBox(r.rolledBack?'Rolled back to the previous deployment':'Rollback refused: '+(r.error||'target failed verification'), r.rolledBack?'ok':'warn');
+    document.getElementById('deploymentResult').textContent = JSON.stringify(r, null, 2);
+    await loadDeployment();
+  }catch(e){ alertBox(e.message,'bad'); }
+}
+function startPolling(){
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = setInterval(() => {
+    if (!currentJobId) return;
+    loadJob().then(() => loadEvents()).catch(()=>{});
+  }, 2500);
+}
+async function refreshAll(){ await health(); await refreshJobs(); await loadDeployment(); }
+document.getElementById('sessionId').value = localStorage.getItem('evo.forge.session') || '';
+const savedSession = localStorage.getItem('evo.forge.session');
+if (savedSession) document.getElementById('sessionId').value = savedSession;
+refreshAll();
+setInterval(health, 10000);
+</script>
+</body>
+</html>

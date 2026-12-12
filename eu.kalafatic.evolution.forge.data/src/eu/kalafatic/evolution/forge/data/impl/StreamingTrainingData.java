@@ -1,10 +1,12 @@
 package eu.kalafatic.evolution.forge.data.impl;
 
+import eu.kalafatic.evolution.forge.data.api.NormalizedMessage;
 import eu.kalafatic.evolution.forge.data.api.NormalizedSample;
 import eu.kalafatic.evolution.forge.data.api.TrainingSample;
 import eu.kalafatic.evolution.forge.data.api.TrainingSampleType;
 import eu.kalafatic.evolution.forge.tokenizer.impl.SimpleBPETokenizer;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
@@ -143,6 +145,61 @@ public final class StreamingTrainingData implements Iterable<TrainingSample> {
                 break;
             }
             count += len;
+            pos += stride;
+        }
+        return count;
+    }
+
+    /**
+     * Counts the exact number of sliding windows the iterator will emit, without
+     * materializing samples. The refinement planner previously estimated steps as
+     * {@code tokens / seqLen}, which ignored the overlapping window stride and under-counted
+     * the real workload by ~3x (a 3-epoch run reported EstTotalSteps=15132 but executed
+     * 45822 optimizer steps).
+     */
+    public long countWindows() throws Exception {
+        long total = 0;
+        try (ZipInputStream zis = new ZipInputStream(new FileInputStream(archiveFile), StandardCharsets.UTF_8)) {
+            ZipEntry entry;
+            while ((entry = zis.getNextEntry()) != null) {
+                if (entryName.equals(new java.io.File(entry.getName()).getName())) {
+                    BufferedReader r = new BufferedReader(new InputStreamReader(zis, StandardCharsets.UTF_8));
+                    String line;
+                    while ((line = r.readLine()) != null) {
+                        if (line.trim().isEmpty()) continue;
+                        try {
+                            NormalizedSample s = parseLine(line, archiveFile.getName());
+                            String text = (s.getType() == TrainingSampleType.INSTRUCTION)
+                                    ? instructionText(s) : s.toFullText();
+                            if (text != null && !text.trim().isEmpty()) {
+                                java.util.List<Integer> ids = tokenizer.encode(text);
+                                if (!ids.isEmpty()) {
+                                    total += windowCountForDocument(ids.size() + 1); // +1 EOS
+                                }
+                            }
+                        } catch (Exception ignored) {
+                            // malformed line contributes no windows
+                        }
+                    }
+                    break;
+                }
+                zis.closeEntry();
+            }
+        }
+        return total;
+    }
+
+    /** Number of windows emitted for a document with {@code n} token positions. */
+    private int windowCountForDocument(int n) {
+        int stride = Math.max(1, seqLen / 2);
+        int count = 0;
+        int pos = 0;
+        while (pos < n) {
+            int end = Math.min(pos + seqLen, n);
+            if (end - pos < 2) {
+                break;
+            }
+            count++;
             pos += stride;
         }
         return count;
@@ -298,7 +355,43 @@ public final class StreamingTrainingData implements Iterable<TrainingSample> {
         } else {
             sample.setText(json.optString("text", ""));
         }
+        if (json.has("conversationId") && !json.isNull("conversationId")) {
+            sample.setConversationId(json.optString("conversationId"));
+        }
+        JSONArray msgArray = json.optJSONArray("messages");
+        if (msgArray == null) msgArray = json.optJSONArray("conversationMessages");
+        if (msgArray != null && msgArray.length() > 0) {
+            List<NormalizedMessage> msgs = new ArrayList<>();
+            for (int i = 0; i < msgArray.length(); i++) {
+                JSONObject m = msgArray.optJSONObject(i);
+                if (m == null) continue;
+                String role = m.optString("role", m.optString("from", "user"));
+                String text = m.optString("text", m.optString("content", m.optString("value", "")));
+                String mid = m.has("messageId") && !m.isNull("messageId") ? m.optString("messageId") : null;
+                String pid = m.has("parentMessageId") && !m.isNull("parentMessageId") ? m.optString("parentMessageId") : null;
+                NormalizedMessage nm = new NormalizedMessage(role, text, mid, pid);
+                if (m.has("name") && !m.isNull("name")) nm.setName(m.optString("name"));
+                if (m.has("tool_call_id") && !m.isNull("tool_call_id")) nm.setToolCallId(m.optString("tool_call_id"));
+                if (m.has("tool_calls") && !m.isNull("tool_calls")) nm.setToolCallsJson(m.opt("tool_calls").toString());
+                msgs.add(nm);
+            }
+            if (!msgs.isEmpty()) {
+                sample.setConversationMessages(msgs);
+                // Keep the structured form authoritative; toFullText() renders the same
+                // role-delimited text the archive previously stored flattened.
+                if (sample.getText() == null || sample.getText().isBlank()) {
+                    sample.setText(sample.toFullText());
+                }
+            }
+        }
+        if (json.has("language")) sample.setLanguage(json.optString("language", "en"));
+        if (json.has("category")) sample.setCategory(json.optString("category", ""));
+        JSONObject meta = json.optJSONObject("metadata");
+        if (meta != null) {
+            for (Object k : meta.keySet()) sample.getMetadata().put(String.valueOf(k), meta.opt(String.valueOf(k)));
+        }
         sample.setSource(json.optString("source", sourceName));
+        sample.recalculateCountsAndHash();
         return sample;
     }
 }

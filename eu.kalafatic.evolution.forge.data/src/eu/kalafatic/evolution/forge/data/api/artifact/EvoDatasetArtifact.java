@@ -61,6 +61,11 @@ public class EvoDatasetArtifact {
     private String valSha256 = null;
     private final List<String> tokenizerSpecialTokens = new ArrayList<>();
     private String loadDiagnostics = "";
+    /**
+     * Optional adaptation metadata. It is written as a top-level "adaptation" object.
+     * Existing scratch code ignores it; old artifacts simply have no such object.
+     */
+    private JSONObject adaptationMetadata = null;
 
     public EvoDatasetArtifact(File artifactFile) {
         this.artifactFile = artifactFile;
@@ -83,6 +88,14 @@ public class EvoDatasetArtifact {
     public String getTokenizerVersion() { return tokenizerVersion; }
     public int getTokenizerVocabSize() { return tokenizerVocabSize; }
     public List<String> getTokenizerSpecialTokens() { return new ArrayList<>(tokenizerSpecialTokens); }
+
+    public JSONObject getAdaptationMetadata() {
+        return adaptationMetadata != null ? new JSONObject(adaptationMetadata.toString()) : new JSONObject();
+    }
+
+    public void setAdaptationMetadata(JSONObject metadata) {
+        this.adaptationMetadata = metadata != null ? new JSONObject(metadata.toString()) : null;
+    }
 
     /**
      * Non-empty when loading produced integrity/format warnings or the artifact
@@ -507,6 +520,10 @@ public class EvoDatasetArtifact {
                         }
                     }
                 }
+                JSONObject adaptationObj = metaJson.optJSONObject("adaptation");
+                if (adaptationObj != null) {
+                    artifact.adaptationMetadata = new JSONObject(adaptationObj.toString());
+                }
 
                 artifact.stats = new DatasetSourceStats();
                 JSONObject statsObj = metaJson.optJSONObject("statistics");
@@ -624,6 +641,9 @@ public class EvoDatasetArtifact {
                                                 m.setText(mObj.optString("text", mObj.optString("content", "")));
                                                 m.setMessageId(mObj.has("messageId") && !mObj.isNull("messageId") ? mObj.optString("messageId") : null);
                                                 m.setParentMessageId(mObj.has("parentMessageId") && !mObj.isNull("parentMessageId") ? mObj.optString("parentMessageId") : null);
+                                                if (mObj.has("name") && !mObj.isNull("name")) m.setName(mObj.optString("name"));
+                                                if (mObj.has("tool_call_id") && !mObj.isNull("tool_call_id")) m.setToolCallId(mObj.optString("tool_call_id"));
+                                                if (mObj.has("tool_calls") && !mObj.isNull("tool_calls")) m.setToolCallsJson(mObj.opt("tool_calls").toString());
                                                 normMsgs.add(m);
                                             }
                                         }
@@ -730,6 +750,11 @@ public class EvoDatasetArtifact {
             sb.append("]\n");
             sb.append("  },\n");
         }
+        if (adaptationMetadata != null && adaptationMetadata.length() > 0) {
+            // Optional, backward-compatible adaptation block. Existing scratch code
+            // ignores it; old artifacts simply do not contain it.
+            sb.append("  \"adaptation\": ").append(indentJson(adaptationMetadata.toString(2), "  ")).append(",\n");
+        }
         sb.append("  \"statistics\": {\n");
         sb.append("    \"totalSamples\": ").append(trainSamples.size() + valSamples.size()).append(",\n");
         sb.append("    \"trainSamples\": ").append(trainSamples.size()).append(",\n");
@@ -776,6 +801,11 @@ public class EvoDatasetArtifact {
         sb.append("  \"valTokens\": ").append(totalValTokens).append("\n");
         sb.append("}\n");
         return sb.toString();
+    }
+
+    private static String indentJson(String json, String prefix) {
+        if (json == null || json.isEmpty()) return "{}";
+        return json.replace("\n", "\n" + prefix);
     }
 
     public String buildReportText() {

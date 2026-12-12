@@ -1,0 +1,22 @@
+# EVO Forge adaptation worker dependencies.
+# Install into a dedicated venv (do not use the system Python or the existing ai_env):
+#   uv venv ~/.evo/forge-adaptation/venv --python /usr/bin/python3.12
+#   uv pip install --python ~/.evo/forge-adaptation/venv/bin/python \
+#       --index-url https://download.pytorch.org/whl/cu128 torch==2.9.1
+#   uv pip install --python ~/.evo/forge-adaptation/venv/bin/python \
+#       -r requirements-adaptation.txt
+#
+# torch must be a CUDA 12.8-or-newer build with sm_120 kernels for the RTX 5070 Ti.
+torch==2.9.1
+transformers==4.52.4
+accelerate==1.8.1
+datasets==3.6.0
+safetensors==0.5.3
+sentencepiece==0.2.0
+tokenizers==0.21.2
+huggingface_hub==0.33.1
+peft==0.16.0
+trl==0.19.1
+psutil
+# Optional; only enable QLoRA when the capability probe confirms it works on sm_120.
+bitsandbytes==0.47.0

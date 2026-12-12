@@ -503,9 +503,17 @@ public class EvoLlmTrainer {
         double lastValLoss = resumeCheckpoint != null ? resumeCheckpoint.getLastValLoss() : -1.0;
         long processedTokens = resumeCheckpoint != null ? resumeCheckpoint.getProcessedTokens() : 0L;
         boolean trained = false;
+        // Streaming sources cannot report an up-front horizon. Calibrate the schedule after
+        // the first epoch (steps/epoch * epochs) instead of using the degenerate
+        // computeScheduledLr(step, step, 0) form, which pinned every optimizer step to
+        // minLr and never used the configured initial learning rate.
+        int streamingTotalSteps = 0;
+        long streamingTotalTokens = 0L;
+        long epochStartTokens = lastProcessedTokens;
 
         try {
             for (int epoch = startEpoch; epoch < epochs; epoch++) {
+                int epochStartStep = optStep;
                 if (Thread.currentThread().isInterrupted() || abortRequested || pauseRequested || stopRequested) {
                     result.setTerminationStatus(TrainingTerminationStatus.TRAINING_STOPPED);
                     result.setTerminationReason(TerminationReason.USER_STOP_REQUEST);
@@ -538,9 +546,9 @@ public class EvoLlmTrainer {
                         microBuffer.clear();
                         if (window.size() == accumulationSteps) {
                             optStep = processStreamWindow(window, optStep, controller, paramGroups,
-                                    optimizer, epochAcc);
+                                    optimizer, epochAcc, streamingTotalSteps);
                             window.clear();
-                            notifyStreamMetrics(epoch, epochs, optStep, epochAcc);
+                            notifyStreamMetrics(epoch, epochs, optStep, epochAcc, streamingTotalSteps, streamingTotalTokens);
                         }
                     }
                 }
@@ -553,9 +561,23 @@ public class EvoLlmTrainer {
                 // Final partial accumulation window (must never be dropped).
                 if (!window.isEmpty()) {
                     optStep = processStreamWindow(window, optStep, controller, paramGroups,
-                            optimizer, epochAcc);
+                            optimizer, epochAcc, streamingTotalSteps);
                     window.clear();
-                    notifyStreamMetrics(epoch, epochs, optStep, epochAcc);
+                    notifyStreamMetrics(epoch, epochs, optStep, epochAcc, streamingTotalSteps, streamingTotalTokens);
+                }
+
+                // Calibrate the step and token horizons from the first epoch so later
+                // epochs follow a real cosine decay and the monitor can report honest
+                // progress/ETA. Reporting optStep/lastProcessedTokens as the totals made
+                // the UI show "Step 196/196" and "Tokens X/X" (a false 100%).
+                if (streamingTotalSteps <= 0 && optStep > epochStartStep) {
+                    int remainingEpochs = Math.max(1, epochs - epoch);
+                    streamingTotalSteps = (optStep - epochStartStep) * remainingEpochs;
+                    long tokensThisEpoch = lastProcessedTokens - epochStartTokens;
+                    if (tokensThisEpoch > 0) {
+                        streamingTotalTokens = tokensThisEpoch * remainingEpochs;
+                    }
+                    epochStartTokens = lastProcessedTokens;
                 }
                 long epochValidTokens = (long) epochAcc[0];
                 double epochTotalLoss = epochAcc[1];
@@ -586,7 +608,12 @@ public class EvoLlmTrainer {
                 for (ProgressListener listener : progressListeners) {
                     listener.onEpochCompleted(epoch + 1, epochs, avgTrainLoss, avgValLoss, epochDuration);
                 }
-                TrainingController.Action action = controller.observe(epoch + 1, avgTrainLoss, avgValLoss);
+                // The -1.0 validation sentinel means "not measured". It must not be fed to
+                // the controller as a real loss: a finite -1 becomes the best criterion and
+                // makes every later epoch look like a divergence spike (-1 > -1*factor),
+                // collapsing the LR multiplier to its floor on a run without a val split.
+                double observedValLoss = avgValLoss < 0.0 ? Double.NaN : avgValLoss;
+                TrainingController.Action action = controller.observe(epoch + 1, avgTrainLoss, observedValLoss);
                 if (action == TrainingController.Action.STOP_OVERFIT
                         || action == TrainingController.Action.STOP_STAGNATED) {
                     break;
@@ -619,7 +646,7 @@ public class EvoLlmTrainer {
     /** Processes one gradient-accumulation window, updating the epoch accumulators in place. */
     private int processStreamWindow(List<TrainingBatch> window, int optStep, TrainingController controller,
                                     ModelParameterGroups paramGroups, EmbeddedAdamW optimizer,
-                                    double[] epochAcc) {
+                                    double[] epochAcc, int streamingTotalSteps) {
         long wTok = 0L;
         for (TrainingBatch wb : window) {
             for (float[] mr : wb.lossMask) {
@@ -632,7 +659,13 @@ public class EvoLlmTrainer {
             return optStep; // all-masked window: no gradient, skip
         }
         optStep++;
-        float lr = computeScheduledLr(optStep, Math.max(1, optStep), 0) * controller.getLrMultiplier();
+        // Before the horizon is calibrated (first epoch) use the configured initial LR;
+        // afterwards decay over the calibrated horizon. The old form (step, step, 0)
+        // always produced progress=1.0 and therefore pinned every step to minLr.
+        float baseLr = streamingTotalSteps > 0
+                ? computeScheduledLr(optStep, streamingTotalSteps, 0)
+                : initialLr;
+        float lr = baseLr * controller.getLrMultiplier();
         optimizer.setLr(lr);
         paramGroups.zeroGradAll();
         double wLoss = 0.0;
@@ -648,15 +681,18 @@ public class EvoLlmTrainer {
     }
 
     /** Fires per-optimizer-step progress metrics for the streaming overload (bounded). */
-    private void notifyStreamMetrics(int epoch, int epochs, int optStep, double[] epochAcc) {
+    private void notifyStreamMetrics(int epoch, int epochs, int optStep, double[] epochAcc,
+                                     int plannedTotalSteps, long plannedTotalTokens) {
         if (progressListeners.isEmpty()) {
             return;
         }
         long validTokens = (long) epochAcc[0];
         double loss = validTokens > 0 ? epochAcc[1] / validTokens : 0.0;
         for (ProgressListener listener : progressListeners) {
-            listener.onProgressMetrics(epoch, epochs, optStep, optStep,
-                    lastProcessedTokens, lastProcessedTokens, 0.0, 0.0, 0.0, loss, 0.0f);
+            // Totals are 0 until the first epoch calibrates them; the UI treats 0 as
+            // "unknown" instead of showing a false 100%.
+            listener.onProgressMetrics(epoch, epochs, optStep, plannedTotalSteps,
+                    lastProcessedTokens, plannedTotalTokens, 0.0, 0.0, 0.0, loss, 0.0f);
         }
     }
 
@@ -825,7 +861,16 @@ public class EvoLlmTrainer {
 
         long epochTokenCount = 0;
         for (TrainingSample sample : trainSamples) {
-            epochTokenCount += sample.inputIds.length;
+            // Count trainable target tokens, matching the processed-token counter. Using
+            // input length would overstate the total for SFT (masked prompt) and progress
+            // could never reach 100%.
+            if (sample.lossMask == null || sample.lossMask.length == 0) {
+                epochTokenCount += sample.inputIds.length;
+            } else {
+                for (boolean eligible : sample.lossMask) {
+                    if (eligible) epochTokenCount++;
+                }
+            }
         }
         long totalTokensToTrain = epochTokenCount * (long) epochs;
         // On resume, prefer the exact processed-token counter persisted in the
@@ -1106,7 +1151,10 @@ public class EvoLlmTrainer {
                 // run with no validation split (avgValLoss == -1 sentinel) must not record a
                 // "best-validation" checkpoint, since there is no validation criterion to
                 // select a best epoch against.
-                TrainingController.Action action = controller.observe(epoch + 1, avgTrainLoss, avgValLoss);
+                // See the streaming path: the -1.0 sentinel means "validation not measured"
+                // and must be presented to the controller as NaN, not as a real loss.
+                double observedValLoss = avgValLoss < 0.0 ? Double.NaN : avgValLoss;
+                TrainingController.Action action = controller.observe(epoch + 1, avgTrainLoss, observedValLoss);
                 if (action == TrainingController.Action.IMPROVED && avgValLoss > 0.0) {
                     captureBestCheckpoint();
                 } else if (action == TrainingController.Action.RECOVER_DIVERGED && avgValLoss > 0.0) {
@@ -1131,6 +1179,17 @@ public class EvoLlmTrainer {
                 result.setLastLoss(avgTrainLoss);
                 result.setValLoss(avgValLoss);
                 applyValidationResult(result, valSamples, avgValLoss);
+
+                // Explicit target-loss termination. This is intentionally evaluated
+                // after a completed epoch so completedEpochs/step/checkpoint state is
+                // consistent and a resumed run cannot double-count a partial epoch.
+                if (earlyStoppingEnabled && avgTrainLoss <= targetLossThreshold) {
+                    System.out.printf("[EVO Trainer] Target loss %.6f reached after epoch %d (train=%.6f). Stopping.%n",
+                            targetLossThreshold, epoch + 1, avgTrainLoss);
+                    result.setTerminationStatus(TrainingTerminationStatus.TRAINING_STOPPED);
+                    result.setTerminationReason(TerminationReason.EARLY_STOPPING_CRITERIA);
+                    break;
+                }
 
                 // Track the best validation loss for reporting/restoration.
                 if (avgValLoss > 0 && avgValLoss < bestValLoss) {

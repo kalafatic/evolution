@@ -71,6 +71,21 @@ public class StreamingTrainingDataTest {
     }
 
     @Test
+    public void testCountWindowsMatchesIteration() throws Exception {
+        File evodata = buildEvodata(25, 240);
+        SimpleBPETokenizer tok = tokenizer(256);
+        StreamingTrainingData data = new StreamingTrainingData(evodata, "data.jsonl", tok, 64);
+
+        long estimated = data.countWindows();
+        long actual = 0;
+        for (TrainingSample ignored : data) {
+            actual++;
+        }
+        assertTrue("window count must be positive", estimated > 0);
+        assertEquals("countWindows must match the iterator exactly", estimated, actual);
+    }
+
+    @Test
     public void testStreamingExhaustsAndReIterates() throws Exception {
         int docCount = 200;
         File evodata = buildEvodata(docCount, 300);

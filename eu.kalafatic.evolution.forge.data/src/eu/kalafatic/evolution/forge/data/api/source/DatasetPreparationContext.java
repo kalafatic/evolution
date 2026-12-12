@@ -18,6 +18,7 @@ public class DatasetPreparationContext {
     private DatasetSourceConfig sourceConfig;
     private DatasetSourceStats stats = new DatasetSourceStats();
     private File targetOutputFile;
+    private org.json.JSONObject adaptationMetadata;
 
     public DatasetPreparationContext() {}
 
@@ -88,6 +89,14 @@ public class DatasetPreparationContext {
         if (stats != null) {
             this.stats = stats;
         }
+    }
+
+    public org.json.JSONObject getAdaptationMetadata() {
+        return adaptationMetadata;
+    }
+
+    public void setAdaptationMetadata(org.json.JSONObject adaptationMetadata) {
+        this.adaptationMetadata = adaptationMetadata;
     }
 
     public File getTargetOutputFile() {

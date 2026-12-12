@@ -320,6 +320,11 @@ public class GpuTrainingAdapter {
     public TrainingCheckpoint captureCheckpoint(String runId, String modelName, int completedEpochs,
                                                 float lastTrainLoss, float lastValLoss,
                                                 String datasetFingerprint, Map<String, Integer> vocab) {
+        // A checkpoint captured mid-run must contain the CURRENT optimizer moments and step
+        // counter. Previously these were only downloaded at the very end of train(), so
+        // every mid-epoch/epoch checkpoint reported steps=0 and zero AdamW moments, which
+        // made resume from those checkpoints lose optimizer state.
+        refreshCheckpointState();
         List<Tensor> params = model.parameters();
         Map<String, float[]> mMap = new HashMap<>();
         Map<String, float[]> vMap = new HashMap<>();
@@ -346,6 +351,29 @@ public class GpuTrainingAdapter {
     private float[] lastMomentsM;
     private float[] lastMomentsV;
     private long processedTokensTotal = 0;
+    // The session is alive only while train() runs. Checkpoint capture happens on the
+    // training thread, so refreshing from it here is safe and yields current state.
+    private GpuTrainingEngine.Session activeSession;
+
+    private void refreshCheckpointState() {
+        if (!captureCheckpointEnabled || activeSession == null) {
+            return;
+        }
+        try {
+            List<Tensor> params = model.parameters();
+            int total = 0;
+            for (Tensor p : params) total += p.getData().length;
+            if (lastMomentsM == null || lastMomentsM.length != total) {
+                lastMomentsM = new float[total];
+                lastMomentsV = new float[total];
+            }
+            activeSession.downloadMoments(lastMomentsM, lastMomentsV);
+            stepCountSnapshot = activeSession.getStepCount();
+            lastProcessedTokens = processedTokensTotal;
+        } catch (Exception e) {
+            // Keep the last valid snapshot rather than fabricating a step count.
+        }
+    }
 
     public void setProgressListener(EvoLlmTrainer.ProgressListener listener) {
         this.progressListeners.clear();
@@ -505,6 +533,7 @@ public class GpuTrainingAdapter {
         int warmupSteps = Math.max(1, 1); // streaming: step count is measured, not precomputed
 
         try (GpuTrainingEngine.Session session = new GpuTrainingEngine(gpuCfg).openSession(gpuCfg)) {
+            activeSession = session;
             long tTransfer = System.nanoTime();
             float[] flat = flattenWeights();
 
@@ -630,7 +659,9 @@ public class GpuTrainingAdapter {
             if (bestWeights != null) {
                 session.loadWeights(bestWeights);
             }
+            activeSession = null;
         } catch (RuntimeException e) {
+            activeSession = null;
             lastFailureReason = e.getMessage();
             lastFailureWasOom = e.getMessage() != null && e.getMessage().toLowerCase().contains("memory");
             // The CUDA path must surface failure to the caller for CPU fallback; do not
@@ -739,6 +770,7 @@ public class GpuTrainingAdapter {
         int warmupSteps = Math.max(1, (int) (totalSteps * 0.03f));
 
         try (GpuTrainingEngine.Session session = new GpuTrainingEngine(gpuCfg).openSession(gpuCfg)) {
+            activeSession = session;
             long tTransfer = System.nanoTime();
             float[] flat = flattenWeights();
 
@@ -962,7 +994,9 @@ public class GpuTrainingAdapter {
             }
             lastProcessedTokens = processedTokensTotal;
             transferNanos += (System.nanoTime() - tDownload);
+            activeSession = null;
         } catch (Throwable t) {
+            activeSession = null;
             lastFailureReason = t.toString();
             lastFailureWasOom = isOomError(t);
             throw new RuntimeException("EVO-CUDA training failed: " + t.getMessage(), t);

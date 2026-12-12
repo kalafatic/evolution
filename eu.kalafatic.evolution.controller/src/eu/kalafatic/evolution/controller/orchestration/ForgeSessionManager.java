@@ -107,8 +107,10 @@ public class ForgeSessionManager {
 
     /** Puts {@code v} (or {@code fallback} when non-finite) into a JSON object. */
     private static void putFiniteOr(org.json.JSONObject json, String key, double v, double fallback) {
-        double out = Double.isFinite(v) ? v : fallback;
-        json.put(key, Math.round(out * 10000.0) / 10000.0);
+        // Keep the measured full-precision value. The previous 4-decimal rounding
+        // truncated small learning rates (e.g. 0.00123 -> 0.0012) and made telemetry
+        // history inconsistent with the live value.
+        json.put(key, Double.isFinite(v) ? v : fallback);
     }
 
     public static class TrainingTelemetry {
@@ -394,15 +396,19 @@ public class ForgeSessionManager {
     }
 
     public String getActiveTrainingSessionId() {
+        // An active trainer registration is authoritative even when the session is a
+        // diagnostic/test id that has no persisted ForgeSession yet. Requiring the
+        // ForgeSession lookup here made an actually-running trainer invisible and
+        // allowed GPU verification to run concurrently with training.
         for (java.util.Map.Entry<String, eu.kalafatic.evolution.forge.trainer.impl.llm.EvoLlmTrainer> entry : activeTrainers.entrySet()) {
-            if (entry.getValue() != null && findSessionById(entry.getKey()) != null) {
+            if (entry.getValue() != null) {
                 return entry.getKey();
             }
         }
         // GPU (EVO-CUDA) trainers are tracked in a separate map; they are equally
         // authoritative for "is training active" resolution.
         for (java.util.Map.Entry<String, eu.kalafatic.evolution.forge.trainer.device.GpuTrainingAdapter> entry : activeGpuTrainers.entrySet()) {
-            if (entry.getValue() != null && findSessionById(entry.getKey()) != null) {
+            if (entry.getValue() != null) {
                 return entry.getKey();
             }
         }

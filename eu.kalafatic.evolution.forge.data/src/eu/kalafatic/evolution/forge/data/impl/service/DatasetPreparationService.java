@@ -24,6 +24,7 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -78,6 +79,22 @@ public class DatasetPreparationService {
             return result;
         }
 
+        // Reject model directories BEFORE the cache-key walk. The cache key hashes every
+        // source file, and walking a 59 GB model directory as data is both wrong and slow.
+        for (java.util.Iterator<DatasetItem> it = checkedItems.iterator(); it.hasNext(); ) {
+            DatasetItem item = it.next();
+            if (isPretrainedModelDirectory(item.getPath())) {
+                context.log(String.format("[FORGE-SOURCE] source=%s status=REJECTED reason=pretrained-model-directory", item.getPath()));
+                result.getFailedSources().add(item.getPath());
+                result.getErrors().add("Pretrained model directory cannot be used as a training-data source: " + item.getPath());
+                it.remove();
+            }
+        }
+        if (checkedItems.isEmpty()) {
+            result.setStatus(DatasetPreparationResult.Status.FAILED);
+            return result;
+        }
+
         // Generate canonical output evodata file (custom named file if specified, else timestamped)
         File evodataFile;
         if (context.getTargetOutputFile() != null) {
@@ -92,6 +109,9 @@ public class DatasetPreparationService {
         }
 
         String cacheKey = computeCacheKey(checkedItems, context.getTargetUsableBytes(), context.getValidationSplitRatio(), context.getMinQualityScore());
+        if (context.getAdaptationMetadata() != null) {
+            cacheKey = cacheKey + "_" + Integer.toHexString(context.getAdaptationMetadata().toString().hashCode());
+        }
         File cacheFile = new File(outputDir, "prepared_" + cacheKey + ".evodata");
 
         // Re-use cached evodata artifact if exact sources & configuration match
@@ -140,6 +160,13 @@ public class DatasetPreparationService {
                 context.log("[FORGE-PROCESS] Dataset preparation cancelled.");
                 result.setStatus(DatasetPreparationResult.Status.CANCELLED);
                 return result;
+            }
+
+            if (isPretrainedModelDirectory(item.getPath())) {
+                context.log(String.format("[FORGE-SOURCE] source=%s status=REJECTED reason=pretrained-model-directory", item.getPath()));
+                result.getFailedSources().add(item.getPath());
+                result.getErrors().add("Pretrained model directory cannot be used as a training-data source: " + item.getPath());
+                continue;
             }
 
             DatasetSourceAdapter adapter = registry.findAdapter(item);
@@ -301,10 +328,16 @@ public class DatasetPreparationService {
         stats.setEstimatedTokens(totalTokens);
 
         EvoDatasetArtifact artifact = new EvoDatasetArtifact(evodataFile);
+        if (context.getAdaptationMetadata() != null) {
+            artifact.setAdaptationMetadata(context.getAdaptationMetadata());
+        }
         artifact.save(deduplicatedSamples, sourceConfig, stats, context.getValidationSplitRatio());
 
         // Also update cache file for fast re-use
         EvoDatasetArtifact cacheArtifact = new EvoDatasetArtifact(cacheFile);
+        if (context.getAdaptationMetadata() != null) {
+            cacheArtifact.setAdaptationMetadata(context.getAdaptationMetadata());
+        }
         cacheArtifact.save(deduplicatedSamples, sourceConfig, stats, context.getValidationSplitRatio());
 
         result.setArtifact(artifact);
@@ -339,6 +372,27 @@ public class DatasetPreparationService {
 
         logFinalSummary(context, result, evodataFile.getAbsolutePath());
         return result;
+    }
+
+    /**
+     * A Hugging Face model directory must never be ingested as ordinary text data. The
+     * model path belongs to the adaptation model selector, not the dataset table.
+     */
+    private static boolean isPretrainedModelDirectory(String path) {
+        if (path == null || path.isBlank()) return false;
+        File f = new File(path);
+        if (!f.isDirectory()) return false;
+        if (!new File(f, "config.json").isFile()) return false;
+        File[] files = f.listFiles();
+        if (files == null) return false;
+        for (File c : files) {
+            String n = c.getName().toLowerCase(Locale.ROOT);
+            if (n.endsWith(".safetensors") || n.equals("model.safetensors.index.json")
+                    || n.equals("pytorch_model.bin.index.json")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void populateResultMetrics(DatasetPreparationResult result, List<NormalizedSample> samples, int sourcesCount) {

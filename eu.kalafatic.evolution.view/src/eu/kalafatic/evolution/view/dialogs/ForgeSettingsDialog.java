@@ -314,6 +314,10 @@ public class ForgeSettingsDialog extends Dialog {
     // for a manual edit (which would immediately mark the selection as Custom).
     private boolean applyingPreset = false;
     private int selectedEpochs = 4;
+    // True when the user explicitly chose an epoch count. AUTO derives epochs from the
+    // dataset, but an explicit choice must win; otherwise the Settings UI shows N epochs
+    // while the run uses a derived value (the "10 configured, 1/1 shown" defect).
+    private boolean epochsExplicitlySet = false;
     private int selectedBatchSize = 16;
     private double selectedLearningRate = 0.01;
     private int selectedGenerations = 1;
@@ -918,6 +922,7 @@ public class ForgeSettingsDialog extends Dialog {
         if (PRESET_QUICK_TEST.equals(preset)) {
             selectedModelSize = "NANO";
             selectedEpochs = 1;
+            epochsExplicitlySet = true;
             selectedBatchSize = 16;
             selectedLearningRate = 0.01;
             selectedGenerations = 1;
@@ -925,6 +930,7 @@ public class ForgeSettingsDialog extends Dialog {
         } else if (PRESET_SMALL_CHAT.equals(preset)) {
             selectedModelSize = "SMALL";
             selectedEpochs = 16;
+            epochsExplicitlySet = true;
             selectedBatchSize = 16;
             selectedLearningRate = 0.001;
             selectedGenerations = 1;
@@ -1082,10 +1088,10 @@ public class ForgeSettingsDialog extends Dialog {
         });
 
         Label epochLabel = GUIFactory.INSTANCE.createLabel(settingsGroup, "Epoch Count:");
-        epochLabel.setToolTipText("Epochs: How many full passes the trainer makes through the training dataset for one model.");
+        epochLabel.setToolTipText("Epochs: How many full passes the trainer makes through the training dataset for one model. In Model-Auto this value is honored whenever you set it; otherwise AUTO derives it from the dataset.");
         epochCombo = new Combo(settingsGroup, SWT.DROP_DOWN);
         epochCombo.setLayoutData(new GridData(SWT.FILL, SWT.CENTER, true, false));
-        epochCombo.setToolTipText("Epochs: How many full passes the trainer makes through the training dataset for one model.");
+        epochCombo.setToolTipText("Epochs: How many full passes the trainer makes through the training dataset for one model. In Model-Auto this value is honored whenever you set it; otherwise AUTO derives it from the dataset.");
         for (String opt : EPOCH_OPTIONS) {
             epochCombo.add(opt);
         }
@@ -1093,6 +1099,9 @@ public class ForgeSettingsDialog extends Dialog {
         epochCombo.addSelectionListener(autoRefreshSelectionAdapter);
         epochCombo.addModifyListener(autoRefreshModifyAdapter);
         epochCombo.addModifyListener(e -> markQuickPresetOnManualEdit());
+        Label epochHint = GUIFactory.INSTANCE.createLabel(settingsGroup,
+                "Model-Auto derives epochs from the dataset; editing this value overrides it.");
+        epochHint.setLayoutData(new GridData(SWT.FILL, SWT.CENTER, true, false, 2, 1));
 
         GUIFactory.INSTANCE.createLabel(settingsGroup, "Batch Size:");
         batchSizeCombo = new Combo(settingsGroup, SWT.DROP_DOWN);
@@ -3662,6 +3671,9 @@ public class ForgeSettingsDialog extends Dialog {
         json.put("modelSize", selectedModelSize);
         json.put("quickPreset", selectedQuickPreset != null ? selectedQuickPreset : PRESET_MODEL_AUTO);
         json.put("epochs", selectedEpochs);
+        // An explicit epoch choice (anything other than the dialog default of 4) must be
+        // forwarded so AUTO cannot silently override it.
+        json.put("epochsExplicitlySet", epochsExplicitlySet || selectedEpochs != 4);
         json.put("batchSize", selectedBatchSize);
         json.put("learningRate", selectedLearningRate);
         json.put("generations", selectedGenerations);

@@ -230,6 +230,15 @@ public class NormalizedSample {
                 } else {
                     sb.append("\"parentMessageId\":null");
                 }
+                if (m.getName() != null) {
+                    sb.append(",\"name\":\"").append(escapeJson(m.getName())).append("\"");
+                }
+                if (m.getToolCallId() != null) {
+                    sb.append(",\"tool_call_id\":\"").append(escapeJson(m.getToolCallId())).append("\"");
+                }
+                if (m.getToolCallsJson() != null && !m.getToolCallsJson().isBlank()) {
+                    sb.append(",\"tool_calls\":").append(m.getToolCallsJson());
+                }
                 sb.append("}");
             }
             sb.append("],");
@@ -257,6 +266,19 @@ public class NormalizedSample {
             sb.append("\"source\":\"").append(escapeJson(source)).append("\",");
         }
         sb.append("\"qualityScore\":").append(qualityScore).append(",");
+        if (language != null && !language.isBlank()) {
+            sb.append("\"language\":\"").append(escapeJson(language)).append("\",");
+        }
+        if (category != null && !category.isBlank()) {
+            sb.append("\"category\":\"").append(escapeJson(category)).append("\",");
+        }
+        if (metadata != null && !metadata.isEmpty()) {
+            try {
+                sb.append("\"metadata\":").append(new org.json.JSONObject(metadata).toString()).append(",");
+            } catch (Exception ignored) {
+                // metadata is optional; never corrupt the line because of a non-JSON value
+            }
+        }
         sb.append("\"tokenCount\":").append(tokenCount).append(",");
         sb.append("\"hash\":\"").append(hash != null ? hash : "").append("\"");
         sb.append("}");

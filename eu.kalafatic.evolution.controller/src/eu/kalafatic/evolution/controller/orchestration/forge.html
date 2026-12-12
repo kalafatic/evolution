@@ -1412,6 +1412,7 @@
                 </div>
                 <div class="toolbar-spacer"></div>
                 <div class="toolbar-group">
+                    <button class="btn btn-sm btn-primary" id="adaptation-studio-btn" onclick="window.location.href='adaptation.html?port='+serverPort" title="Open the pretrained-model Adaptation Studio">Adaptation Studio</button>
                     <button class="btn btn-sm" id="json-editor-btn" onclick="toggleJsonEditor()" data-guidance="Switch to manual JSON editing mode for direct structural modifications.">JSON Editor</button>
                     <button class="btn btn-sm" id="save-all-btn" onclick="saveAllSessions()" title="Persist all sessions to disk" data-guidance="Save all open Forge sessions and their current states to the permanent repository.">💾 Save All</button>
                     <button class="btn btn-sm" id="clone-btn" onclick="cloneActiveSession()" data-guidance="Duplicate the current session to experiment with architectural variations without affecting the original.">Clone</button>
@@ -1787,6 +1788,8 @@
 
         window.initializeForge = function(port, activeAi, aiList) {
             serverPort = port;
+            try { localStorage.setItem('evo.forge.port', String(port)); } catch (e) {}
+            try { if (activeAi) localStorage.setItem('evo.forge.session', activeAi); } catch (e) {}
             if (activeAi) activeAiSession = activeAi;
             if (aiList && Array.isArray(aiList)) aiSessionList = aiList;
 

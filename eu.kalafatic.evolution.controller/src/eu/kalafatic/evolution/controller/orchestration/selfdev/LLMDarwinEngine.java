@@ -44,7 +44,7 @@ import eu.kalafatic.evolution.controller.orchestration.ExecutionMetrics;
 import eu.kalafatic.evolution.controller.orchestration.FileChangeTracker;
 import eu.kalafatic.evolution.controller.orchestration.FileReference;
 import eu.kalafatic.evolution.controller.orchestration.util.FileFilterUtil;
-import eu.kalafatic.evolution.controller.orchestration.selfdev.GitManager;
+// GitManager intentionally not imported: Forge no longer stages Git automatically.
 import eu.kalafatic.evolution.model.orchestration.ChatSession;
 
 import eu.kalafatic.evolution.forge.data.impl.DatasetBuilder;
@@ -921,12 +921,20 @@ public class LLMDarwinEngine extends ADarwinEngine {
 
 		int pEpochs = defaultProfileEpochs;
 		boolean userEpochOverride = false;
-		// A fixed epoch count is a manual training-duration override. In AUTO mode the
-		// configurator derives the epoch count from the dataset, so persisted/prompt
-		// epoch overrides are ignored; they apply only to explicit fixed presets.
-		if (autoConfig == null && uiState.has("epochs") && uiState.optInt("epochs", -1) > 0) {
+		// An explicitly user-set epoch count always wins. The Settings UI presents the epoch
+		// count as a user-controlled hyperparameter ("Model-Auto controls the architecture
+		// only"); silently ignoring it made the monitor show "EPOCH 1 / 1" for a 10-epoch
+		// configuration. AUTO still derives epochs when the user did not override it.
+		int resolvedEpochs = resolveEffectiveEpochs(defaultProfileEpochs, autoConfig != null, uiState);
+		if (resolvedEpochs != pEpochs) {
+			pEpochs = resolvedEpochs;
+			userEpochOverride = true;
+		}
+		if (autoConfig == null && uiState.has("epochs") && uiState.optInt("epochs", -1) > 0
+				&& !userEpochOverride) {
+			// Legacy non-AUTO behavior: 64 is the "unconfigured" sentinel.
 			int configuredEpochs = uiState.optInt("epochs");
-			if (configuredEpochs != 64 || uiState.optBoolean("epochsExplicitlySet", false)) {
+			if (configuredEpochs != 64) {
 				pEpochs = configuredEpochs;
 				userEpochOverride = true;
 			}
@@ -1590,7 +1598,20 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		}
 		// The .evodata partition is authoritative: the trainers must NOT re-split (0).
 		float refineValRatio = 0.0f;
-		int refineTrainCount = (int) Math.max(1, refineEffectiveTokens / Math.max(1, finalSeqLen));
+		// Count the ACTUAL windows the streaming source will emit. The old estimate
+		// (tokens / seqLen) ignored the stride overlap and under-counted the workload,
+		// so the monitor reported 15,132 total steps while 45,822 were executed.
+		long refineWindowCount = 0L;
+		try {
+			if (refineTrainSource != null) {
+				refineWindowCount = refineTrainSource.countWindows();
+			}
+		} catch (Exception e) {
+			context.log("[FORGE] Streaming window count failed: " + e.getMessage());
+		}
+		int refineTrainCount = refineWindowCount > 0
+				? (int) Math.min(Integer.MAX_VALUE, refineWindowCount)
+				: (int) Math.max(1, refineEffectiveTokens / Math.max(1, finalSeqLen));
 		// Validation is streamed; count records without materializing the val list.
 		int refineValCount = 0;
 		if (refineValSource != null) {
@@ -1607,8 +1628,8 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		long refineEstTotalSteps = (long) refineEstStepsPerEpoch * finalEpochs;
 
 		context.log(String.format(
-				"[FORGE-WORKLOAD-REPORT] Final Refinement Phase -> Streaming (Train tokens: %d, Val samples: %d) | SeqLen: %d | Epochs: %d | BatchSize: %d | EstStepsPerEpoch: %d | EstTotalSteps: %d | EstTokenPositions: %d",
-				refineTrainTokens, refineValCount,
+				"[FORGE-WORKLOAD-REPORT] Final Refinement Phase -> Streaming (Train tokens: %d, Windows: %d, Val samples: %d) | SeqLen: %d | Epochs: %d | BatchSize: %d | EstStepsPerEpoch: %d | EstTotalSteps: %d | EstTokenPositions: %d",
+				refineTrainTokens, refineTrainCount, refineValCount,
 				finalSeqLen, finalEpochs, effectiveBatch, refineEstStepsPerEpoch, refineEstTotalSteps, finalEstimatedTokens));
 
 		// Build final model and save configuration & tokenizer
@@ -2196,7 +2217,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				}
 				if (generationPass) {
 					validationVerdict = "PASS";
-					context.log("[FORGE][VALIDATION] PASS — numerical and generation validation both passed.");
+					context.log("[FORGE][VALIDATION] PASS — numerical gate passed; generation structural check passed (semantic quality NOT VERIFIED).");
 				} else {
 					validationVerdict = "FAILED";
 					context.log("[FORGE][VALIDATION] FAILED — " + validationFailureReasons
@@ -2292,20 +2313,16 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		recordCreatedFile(evoFilePath.toFile());
 		recordCreatedFile(forgeOutputDir);
 
-		// Stage created files in Git if in a Git repository
-		try {
-			GitManager gitManager = iterationManager.getGitManager();
-			if (gitManager != null && gitManager.isGitRepository()) {
-				gitManager.getGitTool().execute("add .", context.getProjectRoot(), context);
-			}
-		} catch (Exception e) {
-			context.log("[FORGE] Warning staging generated files in git: " + e.getMessage());
-		}
+		// Git staging is intentionally NOT performed here. The repository policy is that
+		// Git is controlled exclusively by the user (Eclipse EGit); a Forge run must never
+		// stage or commit unrelated working-tree changes. Earlier builds ran `git add .`
+		// automatically, which staged the entire repository on every forged run.
+		context.log("[FORGE] Git staging skipped: generated artifacts are left for explicit user review.");
 
 		// Prepare Final Markdown Summary
 		StringBuilder summaryBuilder = new StringBuilder();
 		if ("PASS".equals(validationVerdict)) {
-			summaryBuilder.append("# Generation completed successfully!\n\n");
+			summaryBuilder.append("# Generation completed — numerical validation PASS; semantic quality not assessed.\n\n");
 		} else {
 			summaryBuilder.append("# Generation completed — model VALIDATION " + validationVerdict + "\n\n");
 		}
@@ -2323,13 +2340,16 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		summaryBuilder.append(String.format("- **Unigram Baseline:** %s\n",
 				Double.isFinite(unigramBaseline) ? String.format("%.4f", unigramBaseline) : "N/A"));
 		summaryBuilder.append(String.format("- **Validation:** %s\n", validationVerdict));
+		if ("PASS".equals(validationVerdict)) {
+			summaryBuilder.append("- **Semantic Quality:** NOT_VERIFIED (structural generation check only)\n");
+		}
 		if (!validationFailureReasons.isEmpty()) {
 			summaryBuilder.append(String.format("- **Validation Failure:** %s\n", validationFailureReasons));
 		}
 		summaryBuilder.append(String.format("- **Parameter Count:** %d\n", overallWinner.paramCount));
 		summaryBuilder.append(String.format("- **Winning Candidate Training Duration:** %d ms\n", overallWinner.durationMs));
 		summaryBuilder.append(String.format("- **Total Time Spent on Forging:** %s\n", eu.kalafatic.utils.time.DateUtils.formatDuration(totalForgingDurationMs)));
-		summaryBuilder.append(String.format("- **Fitness Score:** %.4f\n\n", overallWinner.fitness));
+		summaryBuilder.append(String.format("- **Screening Fitness Score:** %.4f (candidate-search subset; see Final Loss for the refined model)\n\n", overallWinner.fitness));
 
 		summaryBuilder.append("### Generated Artifacts & Export Location:\n");
 		String uriPrefix = "file:///" + forgeOutputDir.getAbsolutePath().replace("\\", "/");
@@ -2689,6 +2709,35 @@ public class LLMDarwinEngine extends ADarwinEngine {
 	 * {@link ForgeAutoConfigurator#suggest} only when the intelligent path yields no feasible
 	 * candidate (or fails), so the verified baseline is never lost.
 	 */
+	/**
+	 * Resolves the effective epoch count for a Forge run.
+	 *
+	 * <p>AUTO derives epochs from the dataset, but an explicitly user-set epoch count always
+	 * wins: the Settings UI presents the epoch count as user-controlled. Before this fix the
+	 * engine ignored the UI value in AUTO mode, so a configuration showing 10 epochs ran 1.
+	 * A non-AUTO run keeps the legacy behavior where 64 is the "unconfigured" sentinel.</p>
+	 *
+	 * @param derivedEpochs  epochs derived by the AUTO configurator or the profile default
+	 * @param autoConfigured whether AUTO sizing was used
+	 * @param uiState        session UI state
+	 */
+	public static int resolveEffectiveEpochs(int derivedEpochs, boolean autoConfigured, org.json.JSONObject uiState) {
+		int base = clampEpochs(derivedEpochs);
+		if (uiState == null) return base;
+		int uiEpochs = uiState.optInt("epochs", -1);
+		if (uiState.optBoolean("epochsExplicitlySet", false) && uiEpochs > 0) {
+			return clampEpochs(uiEpochs);
+		}
+		if (!autoConfigured && uiState.has("epochs") && uiEpochs > 0 && uiEpochs != 64) {
+			return clampEpochs(uiEpochs);
+		}
+		return base;
+	}
+
+	private static int clampEpochs(int epochs) {
+		return Math.max(1, Math.min(100, epochs));
+	}
+
 	private ForgeAutoConfigurator.Config resolveAutoConfiguration(long estimatedTokens, long memoryBudgetBytes,
 			String cleanCorpus, long cleanCorpusChars) {
 		try {
@@ -3215,7 +3264,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				result.winnerMetrics.criterion(),
 				ForgeAutoConfigurator.countParameters(result.winner.vocabSize, result.winner.dModel,
 						result.winner.numHeads, result.winner.numBlocks, result.winner.dff),
-				0L, result.winnerMetrics.criterion(), false, null, winnerWeights);
+				result.winnerMetrics.durationMs, result.winnerMetrics.criterion(), false, null, winnerWeights);
 	}
 
 	/** Resolves the durable experiments root under the workspace forge-output directory. */
@@ -3239,6 +3288,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			ForgeModelSource modelSource, Map<String, List<float[]>> weightSnapshots,
 			Map<String, TrainingCheckpoint> candidateCheckpoints,
 			ForgeExperimentStore store, String experimentId) {
+		long candidateStartMs = System.currentTimeMillis();
 		SimpleBPETokenizer tokenizer = getOrCreateCachedTokenizer(cleanCorpus, config.vocabSize, modelSource);
 		int seqLen = Math.min(256, config.maxSeqLen);
 		int maxSamples = 500;
@@ -3466,7 +3516,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 
 		for (eu.kalafatic.evolution.forge.data.api.TrainingSample s : trainSamples) tokens += s.inputIds.length;
 		return new SuccessiveHalvingSearch.CandidateMetrics(trainLoss, valLoss, epochs, steps, tokens,
-				diverged, overfit, stopReason);
+				diverged, overfit, stopReason, Math.max(0L, System.currentTimeMillis() - candidateStartMs));
 	}
 
 	/**

@@ -97,10 +97,14 @@ public final class TrainingController {
         if (Double.isFinite(valLoss)) {
             bestValLoss = Math.min(bestValLoss, valLoss);
         }
+        // "Still falling" must be measured against the PREVIOUS best train loss. Updating
+        // bestTrainLoss first makes `trainLoss < bestTrainLoss - minDelta` unsatisfiable
+        // (bestTrainLoss <= trainLoss by construction), so overfitting could never fire.
+        boolean trainStillFalling = trainLoss < bestTrainLoss - minDelta;
         bestTrainLoss = Math.min(bestTrainLoss, trainLoss);
         boolean overfitting = Double.isFinite(valLoss) && bestValLoss > 0.0
                 && valLoss > bestValLoss * (1.0 + overfitRatio)
-                && trainLoss < bestTrainLoss - minDelta;
+                && trainStillFalling;
         overfitEpochs = overfitting ? overfitEpochs + 1 : 0;
         if (earlyStoppingEnabled && overfitEpochs >= overfitPatience) {
             lastReason = "overfitting";

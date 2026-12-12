@@ -38,6 +38,12 @@ Import-Package: java.sql,
 Automatic-Module-Name: eu.kalafatic.evolution.controller
 Bundle-RequiredExecutionEnvironment: JavaSE-25
 Export-Package: eu.kalafatic.evolution.controller,
+ eu.kalafatic.evolution.controller.adaptation.backend,
+ eu.kalafatic.evolution.controller.adaptation.data,
+ eu.kalafatic.evolution.controller.adaptation.detect,
+ eu.kalafatic.evolution.controller.adaptation.evaluation,
+ eu.kalafatic.evolution.controller.adaptation.orchestration,
+ eu.kalafatic.evolution.controller.adaptation.registry,
  eu.kalafatic.evolution.controller.contextual,
  eu.kalafatic.evolution.controller.memory,
  eu.kalafatic.evolution.controller.resource,
