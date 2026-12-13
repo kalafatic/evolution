@@ -111,4 +111,88 @@ public class SupervisorClient {
             return TaskResult.failure("supervisor_command", "HTTP request exception: " + e.getMessage(), e);
         }
     }
+
+    /**
+     * Transfers lifecycle control for a SELF-DEV objective to the Supervisor.
+     *
+     * <p>EVO starts the Supervisor and then submits the objective here. The
+     * Supervisor owns cloning, baseline verification, TEIP delivery, acceptance,
+     * commit and rollback. EVO never receives the acceptance decision.</p>
+     *
+     * @param objective        development objective / prompt
+     * @param sourceRepository explicit source repository, or {@code null} to use
+     *                         the Supervisor's configured default
+     */
+    public TaskResult submitSelfDevTask(String objective, String sourceRepository) {
+        long startTime = System.currentTimeMillis();
+        if (objective == null || objective.trim().isEmpty()) {
+            return TaskResult.failure("submit_selfdev_task",
+                    "SELF-DEV objective is empty; nothing to transfer to the Supervisor", null);
+        }
+        try {
+            org.json.JSONObject body = new org.json.JSONObject();
+            body.put("objective", objective.trim());
+            if (sourceRepository != null && !sourceRepository.trim().isEmpty()) {
+                body.put("sourceRepository", sourceRepository.trim());
+            }
+            byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
+
+            URL url = new URL(baseUrl + "/selfdev/task");
+            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(5000);
+            conn.setReadTimeout(15000);
+            conn.setInstanceFollowRedirects(false);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            conn.setFixedLengthStreamingMode(payload.length);
+            try (java.io.OutputStream out = conn.getOutputStream()) {
+                out.write(payload);
+            }
+
+            int responseCode = conn.getResponseCode();
+            StringBuilder responseBuffer = new StringBuilder();
+            java.io.InputStream stream = responseCode >= 200 && responseCode < 300
+                    ? conn.getInputStream()
+                    : conn.getErrorStream();
+            if (stream != null) {
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        responseBuffer.append(line).append("\n");
+                    }
+                }
+            }
+
+            long duration = System.currentTimeMillis() - startTime;
+            String response = responseBuffer.toString().trim();
+            if (responseCode == 200 || responseCode == 202) {
+                String taskId = null;
+                try {
+                    taskId = new org.json.JSONObject(response).optString("taskId", null);
+                } catch (Exception ignored) {
+                }
+                return new TaskResult.Builder("submit_selfdev_task")
+                        .status(TaskStatus.SUCCESS)
+                        .message("SELF-DEV objective transferred to the Supervisor"
+                                + (taskId != null ? " (taskId=" + taskId + ")" : ""))
+                        .duration(duration)
+                        .exitCode(responseCode)
+                        .diagnostic("response", response)
+                        .diagnostic("taskId", taskId)
+                        .build();
+            }
+            return new TaskResult.Builder("submit_selfdev_task")
+                    .status(TaskStatus.FAILED)
+                    .message("Supervisor rejected the SELF-DEV objective (HTTP " + responseCode + "): " + response)
+                    .duration(duration)
+                    .exitCode(responseCode)
+                    .diagnostic("response", response)
+                    .build();
+        } catch (Exception e) {
+            long duration = System.currentTimeMillis() - startTime;
+            return TaskResult.failure("submit_selfdev_task",
+                    "Could not transfer the SELF-DEV objective to the Supervisor: " + e.getMessage(), e);
+        }
+    }
 }

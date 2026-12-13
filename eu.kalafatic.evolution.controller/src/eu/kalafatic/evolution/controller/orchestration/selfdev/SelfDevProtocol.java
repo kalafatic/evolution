@@ -18,13 +18,20 @@ public class SelfDevProtocol {
 
     public SelfDevProtocol(File projectRoot) {
         this.runDir = new File(projectRoot, "self-dev-run");
+        // The state directory is created lazily on the first write. Creating it in the
+        // constructor polluted every TaskContext project root (including disposable
+        // SELF-DEV workspaces) before any state was actually produced.
+    }
+
+    private void ensureRunDir() throws IOException {
         if (!runDir.exists()) {
-            runDir.mkdirs();
+            Files.createDirectories(runDir.toPath());
         }
     }
 
     public void updateState(int iteration, String phase, String status, String message, double progress) {
         try {
+            ensureRunDir();
             JSONObject state = new JSONObject();
             state.put("iteration", iteration);
             state.put("phase", phase);
@@ -39,6 +46,7 @@ public class SelfDevProtocol {
 
     public void writeCommand(String action, int iteration) {
         try {
+            ensureRunDir();
             JSONObject command = new JSONObject();
             command.put("action", action);
             command.put("iteration", iteration);
@@ -55,6 +63,7 @@ public class SelfDevProtocol {
 
     public void writePatch(int iteration, List<String> files, String diff, String summary) {
         try {
+            ensureRunDir();
             JSONObject patch = new JSONObject();
             patch.put("iteration", iteration);
             patch.put("files", new JSONArray(files));

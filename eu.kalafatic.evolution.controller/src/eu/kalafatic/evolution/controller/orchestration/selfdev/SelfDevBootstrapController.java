@@ -34,6 +34,45 @@ public class SelfDevBootstrapController {
         orchestrator.startBootstrap();
     }
 
+    /**
+     * Starts the Supervisor and transfers lifecycle control of a SELF-DEV
+     * objective to it. The Supervisor creates the disposable workspace, runs the
+     * baseline, delivers the task through TEIP, verifies and commits or rolls back.
+     */
+    public TaskResult startDevelopment(String objective) {
+        TaskResult start = orchestrator.startSupervisor();
+        if (start == null || !start.isSuccess()) {
+            return start != null ? start
+                    : TaskResult.failure("start_development", "Supervisor start failed", null);
+        }
+        return submitDevelopmentTask(objective);
+    }
+
+    /**
+     * Submits an objective to an already-running Supervisor. Polls the Supervisor
+     * briefly because process startup and HTTP binding are asynchronous.
+     */
+    public TaskResult submitDevelopmentTask(String objective) {
+        if (objective == null || objective.trim().isEmpty()) {
+            return TaskResult.failure("submit_development",
+                    "SELF-DEV objective is empty; nothing to transfer", null);
+        }
+        SupervisorClient client = new SupervisorClient(orchestrator.getContext());
+        for (int attempt = 0; attempt < 6; attempt++) {
+            if (client.ping()) {
+                break;
+            }
+            try {
+                Thread.sleep(500);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        String configuredSource = System.getProperty("evo.selfdev.repository");
+        return client.submitSelfDevTask(objective, configuredSource);
+    }
+
     public void stopBootstrap() {
         orchestrator.stopBootstrap();
     }

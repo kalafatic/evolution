@@ -152,7 +152,10 @@ public class SupervisorUiWindow {
 
         try {
             appendLog("[SUPERVISOR-RCP] Initializing HTTP API servers on port " + supervisorPort + " & control port " + controlPort + "...\n");
-            httpServer = new EVOSupervisorServer(supervisorPort, baseDir);
+            // Construct the lifecycle authority first so the HTTP command and event
+            // endpoints are attached to the same Supervisor instance.
+            supervisor = new SelfDevSupervisor(baseDir);
+            httpServer = new EVOSupervisorServer(supervisorPort, baseDir, supervisor);
             httpServer.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false);
 
             httpControlServer = new EVOSupervisorControlServer(controlPort, supervisorPort, baseDir);
@@ -166,8 +169,6 @@ public class SupervisorUiWindow {
 
         supervisorThread = new Thread(() -> {
             try {
-                supervisor = new SelfDevSupervisor(baseDir);
-
                 updateStatus("Status: ACTIVE - MONITORING LOOP RUNNING", 50);
                 appendLog("[SUPERVISOR-RCP] Supervisor monitoring loop initialized.\n");
 

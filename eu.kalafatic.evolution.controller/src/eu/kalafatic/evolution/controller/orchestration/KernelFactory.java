@@ -89,6 +89,7 @@ public class KernelFactory {
 		}
 
 		GitManager gitManager = new GitManager(effectiveRoot);
+		gitManager.applyContext(effectiveContext);
 		TaskPlanner taskPlanner = new TaskPlanner(sessionContext);
 		TaskExecutor taskExecutor = new TaskExecutor(effectiveContext, effectiveContext.getOrchestrator());
 		if (taskExecutor.getOrchestrator() != null) {
@@ -166,6 +167,7 @@ public class KernelFactory {
 	public static IterationManager create(IDarwinEngine darwinEngine, TaskContext context, SessionContainer sessionContext,
 			AiService aiService) throws Exception {
 		GitManager gitManager = new GitManager(context.getProjectRoot());
+		gitManager.applyContext(context);
 		TaskPlanner taskPlanner = new TaskPlanner(sessionContext);
 		TaskExecutor taskExecutor = new TaskExecutor(context, context.getOrchestrator());
 		if (taskExecutor.getOrchestrator() != null) {

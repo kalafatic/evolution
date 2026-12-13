@@ -135,7 +135,15 @@ public class GitTool implements ITool {
         File gitWorkingDir = workingDir;
         String branch = "master";
 
-        if (context != null && context.getOrchestrator() != null) {
+        boolean supervisorOwned = eu.kalafatic.evolution.controller.orchestration.selfdev.SelfDevWorkspaceGuard
+                .isSupervisorOwned(context);
+        if (supervisorOwned) {
+            // The Supervisor owns Git transactions for this workspace. EVO may only
+            // perform read-only inspection, confined to the assigned workspace.
+            gitWorkingDir = eu.kalafatic.evolution.controller.orchestration.selfdev.SelfDevWorkspaceGuard
+                    .requireAssignedWorkspace(context, workingDir);
+            rejectMutatingCommand(command);
+        } else if (context != null && context.getOrchestrator() != null) {
             Git gitSettings = context.getOrchestrator().getGit();
             if (gitSettings != null) {
                 if (gitSettings.getLocalPath() != null && !gitSettings.getLocalPath().isEmpty()) {
@@ -210,7 +218,9 @@ public class GitTool implements ITool {
         try {
             return shell.execute(command, workingDir, context);
         } catch (Exception e) {
-            if (e.getMessage() != null && e.getMessage().contains("index.lock")) {
+            if (!eu.kalafatic.evolution.controller.orchestration.selfdev.SelfDevWorkspaceGuard
+                    .isSupervisorOwned(context)
+                    && e.getMessage() != null && e.getMessage().contains("index.lock")) {
                 if (context != null) context.log("Git lock detected. Attempting to clear stale index.lock.");
                 // Try to find .git/index.lock in workingDir or its parents
                 File current = workingDir;
@@ -240,6 +250,32 @@ public class GitTool implements ITool {
             }
         }
         return branches;
+    }
+
+    // --- Supervisor ownership boundary -------------------------------------------------
+
+    /**
+     * Git verbs that mutate a repository. In a supervisor-owned SELF-DEV workspace
+     * EVO is a worker only: it may inspect, never commit, push, checkout, reset,
+     * clean, apply patches or reconfigure Git.
+     */
+    private static final java.util.Set<String> MUTATING_GIT_COMMANDS = java.util.Set.of(
+            "add", "am", "apply", "branch", "checkout", "cherry-pick", "clean", "clone",
+            "commit", "config", "fetch", "filter-branch", "gc", "init", "merge", "mv",
+            "prune", "pull", "push", "rebase", "reset", "restore", "revert", "rm",
+            "stash", "switch", "tag", "update-ref", "worktree");
+
+    private static void rejectMutatingCommand(String command) {
+        if (command == null) {
+            return;
+        }
+        String trimmed = command.trim();
+        String withoutGit = trimmed.startsWith("git ") ? trimmed.substring(4).trim() : trimmed;
+        String verb = withoutGit.split("\\s+", 2)[0].toLowerCase(java.util.Locale.ROOT);
+        if (MUTATING_GIT_COMMANDS.contains(verb)) {
+            throw new SecurityException("Git mutation '" + verb + "' is owned by the Supervisor and is"
+                    + " forbidden in the EVO worker process");
+        }
     }
 
     // --- Specialized Programmatic Git Methods for Evolution Loops, Self-Dev, and LLM Forging ---

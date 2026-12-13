@@ -87,6 +87,14 @@ public class SupervisorRuntime implements ProcessLifecycle {
         }
 
         // Process 1: Simple Java App Headless Supervisor
+        File supervisorBaseDir;
+        try {
+            supervisorBaseDir = resolveSupervisorBaseDir(context);
+        } catch (Exception e) {
+            return TaskResult.failure("start_supervisor",
+                    "Supervisor state directory is unsafe: " + e.getMessage(), e);
+        }
+
         List<String> cmd = new ArrayList<>();
         cmd.add("java");
         if (context.isDebugMode()) {
@@ -98,9 +106,25 @@ public class SupervisorRuntime implements ProcessLifecycle {
         // WP7: explicit child EVO HTTP port contract - the supervisor must use
         // this port for the EVO child instead of deriving offsets itself (D-26).
         cmd.add("-Devo.http.port=" + context.getEffectiveServerPort());
+        // Explicit SELF-DEV source repository identity (never discovered). The
+        // Supervisor re-validates it before cloning; a protected production
+        // checkout is refused there.
+        String configuredSource = System.getProperty("evo.selfdev.repository");
+        if (configuredSource != null && !configuredSource.trim().isEmpty()) {
+            cmd.add("-Devo.selfdev.repository=" + configuredSource.trim());
+        }
+        // TEIP authentication for Supervisor -> EVO task delivery. The token is
+        // passed through the child environment, never through the command line
+        // (which is visible in process listings and ownership records).
+        String teipToken = System.getProperty("evo.teip.auth.token");
+        if (teipToken != null && teipToken.trim().isEmpty()) {
+            teipToken = null;
+        }
         cmd.add("-jar");
         cmd.add(jarFile.getAbsolutePath());
-        cmd.add(context.getProjectRoot().getAbsolutePath());
+        // The Supervisor owns its own state directory; it must not be the source
+        // repository working tree.
+        cmd.add(supervisorBaseDir.getAbsolutePath());
         cmd.add("--port=" + supervisorPort);
         cmd.add("--control-port=" + controlPort);
         cmd.add("--headless");
@@ -113,13 +137,17 @@ public class SupervisorRuntime implements ProcessLifecycle {
         log("[START_EVO_SUPERVISOR][LAUNCH_HEADLESS]");
         log("artifact=" + jarFile.getAbsolutePath());
         log("runtimeRoot=" + context.getRuntimeDirectory().getAbsolutePath());
+        log("supervisorBaseDir=" + supervisorBaseDir.getAbsolutePath());
         log("executable=java");
         log("workingDirectory=" + jarFile.getParentFile().getAbsolutePath());
         log("effectiveSupervisorPort=" + supervisorPort);
-        log("command=" + String.join(" ", cmd));
+        log("command=" + redactCommand(cmd, teipToken));
 
         try {
             ProcessBuilder pb = new ProcessBuilder(cmd);
+            if (teipToken != null) {
+                pb.environment().put("EVO_TEIP_AUTH_TOKEN", teipToken.trim());
+            }
             pb.directory(jarFile.getParentFile());
             pb.redirectErrorStream(true);
             pb.redirectOutput(ProcessBuilder.Redirect.appendTo(logFile));
@@ -160,7 +188,7 @@ public class SupervisorRuntime implements ProcessLifecycle {
                 cmdUi.add("-Dcontrol.port=" + uiControlPort);
                 cmdUi.add("-jar");
                 cmdUi.add(jarFile.getAbsolutePath());
-                cmdUi.add(context.getProjectRoot().getAbsolutePath());
+                cmdUi.add(supervisorBaseDir.getAbsolutePath());
                 cmdUi.add("--port=" + uiSupervisorPort);
                 cmdUi.add("--control-port=" + uiControlPort);
                 cmdUi.add("--debug");
@@ -173,6 +201,9 @@ public class SupervisorRuntime implements ProcessLifecycle {
                 log("uiCommand=" + String.join(" ", cmdUi));
 
                 ProcessBuilder pbUi = new ProcessBuilder(cmdUi);
+                if (teipToken != null) {
+                    pbUi.environment().put("EVO_TEIP_AUTH_TOKEN", teipToken.trim());
+                }
                 pbUi.directory(jarFile.getParentFile());
                 pbUi.redirectErrorStream(true);
                 pbUi.redirectOutput(ProcessBuilder.Redirect.appendTo(uiLogFile));
@@ -488,6 +519,33 @@ public class SupervisorRuntime implements ProcessLifecycle {
 
     public SupervisorClient getClient() {
         return client;
+    }
+
+    /**
+     * Supervisor state/lifecycle root. It is run-scoped and must never overlap the
+     * source repository working tree (the Supervisor must not write state into the
+     * repository it develops).
+     */
+    private File resolveSupervisorBaseDir(SelfDevContext context) throws java.io.IOException {
+        File base = new File(context.getRuntimeDirectory(), "supervisor").getCanonicalFile();
+        File repositoryRoot = context.getRepositoryRoot();
+        if (repositoryRoot != null) {
+            File repo = repositoryRoot.getCanonicalFile();
+            if (base.toPath().startsWith(repo.toPath()) || repo.toPath().startsWith(base.toPath())) {
+                throw new java.io.IOException("Supervisor state directory " + base.getAbsolutePath()
+                        + " overlaps the source repository " + repo.getAbsolutePath());
+            }
+        }
+        java.nio.file.Files.createDirectories(base.toPath());
+        return base;
+    }
+
+    private static String redactCommand(List<String> command, String secret) {
+        String joined = String.join(" ", command);
+        if (secret == null || secret.isEmpty()) {
+            return joined;
+        }
+        return joined.replace(secret, "***");
     }
 
     private File findSupervisorJar(SelfDevContext context) {

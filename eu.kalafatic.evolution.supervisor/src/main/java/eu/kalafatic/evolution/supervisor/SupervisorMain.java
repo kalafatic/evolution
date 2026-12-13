@@ -5,10 +5,16 @@ import java.io.IOException;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.List;
 import java.util.ArrayList;
 import java.util.concurrent.TimeUnit;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+
+import eu.kalafatic.evolution.supervisor.selfdev.RepositoryIdentity;
 
 import fi.iki.elonen.NanoHTTPD;
 
@@ -86,6 +92,10 @@ public class SupervisorMain {
     }
 
     private static void runHeadless(File baseDir, int supervisorPort, int controlPort, boolean debugArg) {
+        // The lifecycle authority is constructed before the HTTP servers so that the
+        // task-intake endpoint can submit into the same Supervisor instance.
+        SelfDevSupervisor supervisor = new SelfDevSupervisor(baseDir);
+
         // ============================================================
         // START THE HTTP SERVERS FIRST - BEFORE THE MONITORING LOOP
         // ============================================================
@@ -97,7 +107,7 @@ public class SupervisorMain {
             System.out.println("[HTTP] NanoHTTPD class found in classpath");
             
             // 1. Create and start the main supervisor API server
-            server = new EVOSupervisorServer(supervisorPort, baseDir);
+            server = new EVOSupervisorServer(supervisorPort, baseDir, supervisor);
             server.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false);
             System.out.println("[HTTP] API Server started successfully on http://127.0.0.1:" + supervisorPort);
 
@@ -147,7 +157,6 @@ public class SupervisorMain {
         // START THE MONITORING LOOP
         // ============================================================
         System.out.println("[SUPERVISOR] Starting monitoring loop...");
-        SelfDevSupervisor supervisor = new SelfDevSupervisor(baseDir);
         supervisor.run();
     }
     
@@ -158,6 +167,7 @@ public class SupervisorMain {
         private final File baseDir;
         private final File runDir;
         private final int port;
+        private final SelfDevSupervisor supervisor;
         private static volatile Process activeEvoProcess;
 
         /**
@@ -168,10 +178,15 @@ public class SupervisorMain {
         }
         
         public EVOSupervisorServer(int port, File baseDir) {
+            this(port, baseDir, null);
+        }
+
+        public EVOSupervisorServer(int port, File baseDir, SelfDevSupervisor supervisor) {
             // Explicitly bind to 127.0.0.1 to avoid Windows dual-stack issues
             super("127.0.0.1", port);
             this.port = port;
             this.baseDir = baseDir;
+            this.supervisor = supervisor;
             this.runDir = new File(baseDir, "self-dev-run");
             System.out.println("[HTTP] EVOSupervisorServer created on port " + port + " bound to 127.0.0.1");
         }
@@ -255,7 +270,43 @@ public class SupervisorMain {
                     case "/task-log":
                     case "/logs":
                         return handleGetTaskLogs(session, params);
-                    
+
+                    // ------------------------------------------------
+                    // Supervisor-owned SELF-DEV lifecycle intake
+                    // ------------------------------------------------
+                    case "/selfdev/task":
+                        return handleSubmitSelfDevTask(session);
+
+                    case "/selfdev/current":
+                        return handleCurrentSelfDevTask();
+
+                    // ------------------------------------------------
+                    // Persistent SELF-DEV sessions (commands/events/history)
+                    // ------------------------------------------------
+                    case "/selfdev/session/command":
+                        return handleSessionCommand(session);
+
+                    case "/selfdev/sessions":
+                        return handleListSessions();
+
+                    case "/selfdev/session/status":
+                        return handleSessionStatus(params);
+
+                    case "/selfdev/session/events":
+                        return handleSessionEvents(params);
+
+                    case "/selfdev/session/history":
+                        return handleSessionHistory(params);
+
+                    case "/selfdev/session/diff":
+                        return handleSessionDiff(params);
+
+                    case "/selfdev/session/logs":
+                        return handleSessionLogs(params);
+
+                    case "/selfdev/session/final":
+                        return handleSessionFinal(params);
+
                     default:
                         return newFixedLengthResponse(Response.Status.NOT_FOUND, "application/json", 
                             "{\"status\":\"ERROR\",\"message\":\"404 Not Found: " + uri + "\"}");
@@ -396,6 +447,326 @@ public class SupervisorMain {
             } catch (Exception e) {
                 return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "application/json",
                     "{\"status\":\"ERROR\",\"message\":\"Failed to retrieve logs: " + e.getMessage() + "\"}");
+            }
+        }
+
+        /**
+         * Task intake for the Supervisor-owned SELF-DEV lifecycle.
+         *
+         * <p>Accepts {@code {objective|instruction|prompt, sourceRepository?}}.
+         * The source repository is validated explicitly; a protected production
+         * checkout is refused. The task is queued and picked up by the monitoring
+         * loop, which owns cloning, verification, commit and rollback.</p>
+         */
+        private Response handleSubmitSelfDevTask(IHTTPSession session) {
+            if (supervisor == null) {
+                return jsonResponse(Response.Status.SERVICE_UNAVAILABLE,
+                        errorJson("SUPERVISOR_UNAVAILABLE",
+                                "Supervisor lifecycle is not attached to the HTTP endpoint"));
+            }
+            Map<String, String> files = new HashMap<>();
+            try {
+                session.parseBody(files);
+            } catch (Exception ignored) {
+            }
+            String postData = files.get("postData");
+            ObjectMapper mapper = new ObjectMapper();
+            JsonNode json;
+            try {
+                json = mapper.readTree(postData == null || postData.isBlank() ? "{}" : postData);
+            } catch (Exception e) {
+                return jsonResponse(Response.Status.BAD_REQUEST,
+                        errorJson("INVALID_REQUEST", "Request body is not valid JSON: " + e.getMessage()));
+            }
+
+            String objective = firstNonBlank(json, "objective", "instruction", "prompt");
+            if (objective == null || objective.isBlank()) {
+                return jsonResponse(Response.Status.BAD_REQUEST,
+                        errorJson("VALIDATION_FAILED", "Field 'objective' is required"));
+            }
+
+            String configuredSource = textOrNull(json, "sourceRepository");
+            if (configuredSource == null) {
+                configuredSource = textOrNull(json, "repository");
+            }
+            File sourceCandidate = configuredSource == null
+                    ? RepositoryIdentity.configuredSourceRepository()
+                    : new File(configuredSource);
+
+            RepositoryIdentity.Validation validation = RepositoryIdentity.validate(sourceCandidate);
+            if (!validation.isValid()) {
+                Response.Status status = validation.isProtectedRepository()
+                        ? Response.Status.FORBIDDEN
+                        : Response.Status.BAD_REQUEST;
+                String code = validation.isProtectedRepository()
+                        ? "PROTECTED_REPOSITORY"
+                        : "INVALID_REPOSITORY";
+                return jsonResponse(status, errorJson(code, validation.getReason()));
+            }
+
+            DevelopmentTask task = new DevelopmentTask(
+                    "sd-" + System.currentTimeMillis() + "-" + Integer.toHexString((int) (Math.random() * 0xFFFF)),
+                    objective.trim());
+            task.setStatus(TaskStatus.READY);
+            task.getMetadata().put("workflow", SelfDevSupervisor.SUPERVISOR_OWNED_WORKFLOW);
+            task.getMetadata().put("sourceRepository", validation.getSource().getAbsolutePath());
+            long timeoutSeconds = json.path("timeoutSeconds").asLong(0);
+            if (timeoutSeconds > 0) {
+                task.getMetadata().put("timeoutSeconds", timeoutSeconds);
+            }
+
+            try {
+                supervisor.submitTask(task);
+            } catch (Exception e) {
+                return jsonResponse(Response.Status.INTERNAL_ERROR,
+                        errorJson("SUBMISSION_FAILED", "Could not queue task: " + e.getMessage()));
+            }
+
+            Map<String, Object> response = new LinkedHashMap<>();
+            response.put("status", "ACCEPTED");
+            response.put("taskId", task.getId());
+            response.put("workflow", SelfDevSupervisor.SUPERVISOR_OWNED_WORKFLOW);
+            response.put("sourceRepository", validation.getSource().getAbsolutePath());
+            try {
+                return jsonResponse(Response.Status.ACCEPTED, mapper.writeValueAsString(response));
+            } catch (Exception e) {
+                return jsonResponse(Response.Status.INTERNAL_ERROR,
+                        errorJson("SERIALIZATION_FAILED", e.getMessage()));
+            }
+        }
+
+        private Response handleCurrentSelfDevTask() {
+            if (supervisor == null) {
+                return jsonResponse(Response.Status.SERVICE_UNAVAILABLE,
+                        errorJson("SUPERVISOR_UNAVAILABLE",
+                                "Supervisor lifecycle is not attached to the HTTP endpoint"));
+            }
+            DevelopmentTask current = supervisor.getState().getCurrentTask();
+            Map<String, Object> response = new LinkedHashMap<>();
+            if (current == null) {
+                response.put("currentTask", null);
+            } else {
+                Map<String, Object> summary = new LinkedHashMap<>();
+                summary.put("taskId", current.getId());
+                summary.put("objective", current.getObjective());
+                summary.put("status", current.getStatus() == null ? null : current.getStatus().name());
+                summary.put("attempts", current.getAttempts());
+                summary.put("failureReason", current.getFailureReason());
+                summary.put("workflow", current.getMetadata().get("workflow"));
+                summary.put("sourceRepository", current.getMetadata().get("sourceRepository"));
+                summary.put("workspace", current.getMetadata().get("workspace"));
+                summary.put("baselineCommit", current.getMetadata().get("baselineCommit"));
+                response.put("currentTask", summary);
+            }
+            try {
+                return jsonResponse(Response.Status.OK,
+                        new ObjectMapper().writeValueAsString(response));
+            } catch (Exception e) {
+                return jsonResponse(Response.Status.INTERNAL_ERROR,
+                        errorJson("SERIALIZATION_FAILED", e.getMessage()));
+            }
+        }
+
+        private static String firstNonBlank(JsonNode json, String... fields) {
+            for (String field : fields) {
+                String value = textOrNull(json, field);
+                if (value != null && !value.isBlank()) {
+                    return value;
+                }
+            }
+            return null;
+        }
+
+        private static String textOrNull(JsonNode json, String field) {
+            if (json == null || !json.has(field) || json.get(field).isNull()) {
+                return null;
+            }
+            String value = json.get(field).asText();
+            return value == null || value.isBlank() ? null : value;
+        }
+
+        private Response jsonResponse(Response.Status status, String body) {
+            return newFixedLengthResponse(status, "application/json", body);
+        }
+
+        private static String errorJson(String code, String message) {
+            Map<String, Object> error = new LinkedHashMap<>();
+            error.put("status", "ERROR");
+            error.put("code", code);
+            error.put("message", message == null ? "" : message);
+            try {
+                return new ObjectMapper().writeValueAsString(error);
+            } catch (Exception e) {
+                return "{\"status\":\"ERROR\",\"code\":\"SERIALIZATION_FAILED\"}";
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Persistent SELF-DEV session endpoints
+        // ------------------------------------------------------------------
+
+        private eu.kalafatic.evolution.supervisor.selfdev.SelfDevSessionEngine sessionEngine(
+                Map<String, String> params) {
+            if (supervisor == null) {
+                return null;
+            }
+            String sessionId = params == null ? null : params.get("sessionId");
+            if (sessionId == null || sessionId.isBlank()) {
+                return null;
+            }
+            return supervisor.getSessionManager().engine(sessionId);
+        }
+
+        private Response handleSessionCommand(IHTTPSession session) {
+            if (supervisor == null) {
+                return jsonResponse(Response.Status.SERVICE_UNAVAILABLE,
+                        errorJson("SUPERVISOR_UNAVAILABLE",
+                                "Supervisor lifecycle is not attached to the HTTP endpoint"));
+            }
+            Map<String, String> files = new HashMap<>();
+            try {
+                session.parseBody(files);
+            } catch (Exception ignored) {
+            }
+            String body = files.get("postData");
+            if (body == null || body.isBlank()) {
+                return jsonResponse(Response.Status.BAD_REQUEST,
+                        errorJson("INVALID_REQUEST", "Command body is required"));
+            }
+            Map<String, Object> request;
+            try {
+                @SuppressWarnings("unchecked")
+                Map<String, Object> parsed = new ObjectMapper().readValue(body, Map.class);
+                request = parsed;
+            } catch (Exception e) {
+                return jsonResponse(Response.Status.BAD_REQUEST,
+                        errorJson("INVALID_REQUEST", "Request body is not valid JSON: " + e.getMessage()));
+            }
+            Map<String, Object> result;
+            try {
+                result = supervisor.getSessionManager().handleCommand(request);
+            } catch (Exception e) {
+                return jsonResponse(Response.Status.INTERNAL_ERROR,
+                        errorJson("COMMAND_FAILED", e.getMessage()));
+            }
+            String status = String.valueOf(result.get("status"));
+            String code = String.valueOf(result.get("code"));
+            Response.Status http = Response.Status.OK;
+            if ("ERROR".equals(status)) {
+                if ("NOT_FOUND".equals(code)) {
+                    http = Response.Status.NOT_FOUND;
+                } else if ("CONFLICT".equals(code)) {
+                    http = Response.Status.CONFLICT;
+                } else {
+                    http = Response.Status.BAD_REQUEST;
+                }
+            }
+            try {
+                return jsonResponse(http, new ObjectMapper().writeValueAsString(result));
+            } catch (Exception e) {
+                return jsonResponse(Response.Status.INTERNAL_ERROR,
+                        errorJson("SERIALIZATION_FAILED", e.getMessage()));
+            }
+        }
+
+        private Response handleListSessions() {
+            if (supervisor == null) {
+                return jsonResponse(Response.Status.SERVICE_UNAVAILABLE,
+                        errorJson("SUPERVISOR_UNAVAILABLE", "Supervisor lifecycle is not attached"));
+            }
+            Map<String, Object> response = new LinkedHashMap<>();
+            response.put("sessions", supervisor.getSessionManager().listSessions());
+            try {
+                return jsonResponse(Response.Status.OK,
+                        new ObjectMapper().writeValueAsString(response));
+            } catch (Exception e) {
+                return jsonResponse(Response.Status.INTERNAL_ERROR,
+                        errorJson("SERIALIZATION_FAILED", e.getMessage()));
+            }
+        }
+
+        private Response handleSessionStatus(Map<String, String> params) {
+            eu.kalafatic.evolution.supervisor.selfdev.SelfDevSessionEngine engine = sessionEngine(params);
+            if (engine == null) {
+                return jsonResponse(Response.Status.NOT_FOUND,
+                        errorJson("NOT_FOUND", "Unknown session"));
+            }
+            return writeJson(engine.status());
+        }
+
+        private Response handleSessionEvents(Map<String, String> params) {
+            eu.kalafatic.evolution.supervisor.selfdev.SelfDevSessionEngine engine = sessionEngine(params);
+            if (engine == null) {
+                return jsonResponse(Response.Status.NOT_FOUND,
+                        errorJson("NOT_FOUND", "Unknown session"));
+            }
+            long after = parseLong(params.get("afterSequence"), 0L);
+            int limit = (int) parseLong(params.get("limit"), 500L);
+            Map<String, Object> response = new LinkedHashMap<>();
+            response.put("events", engine.events(after, limit));
+            response.put("lastSequence",
+                    response.get("events") instanceof java.util.List<?> list && !list.isEmpty()
+                            ? ((Map<?, ?>) list.get(list.size() - 1)).get("sequence")
+                            : null);
+            return writeJson(response);
+        }
+
+        private Response handleSessionHistory(Map<String, String> params) {
+            eu.kalafatic.evolution.supervisor.selfdev.SelfDevSessionEngine engine = sessionEngine(params);
+            if (engine == null) {
+                return jsonResponse(Response.Status.NOT_FOUND,
+                        errorJson("NOT_FOUND", "Unknown session"));
+            }
+            Map<String, Object> response = new LinkedHashMap<>();
+            response.put("history", engine.history());
+            return writeJson(response);
+        }
+
+        private Response handleSessionDiff(Map<String, String> params) {
+            eu.kalafatic.evolution.supervisor.selfdev.SelfDevSessionEngine engine = sessionEngine(params);
+            if (engine == null) {
+                return jsonResponse(Response.Status.NOT_FOUND,
+                        errorJson("NOT_FOUND", "Unknown session"));
+            }
+            return writeJson(engine.diff());
+        }
+
+        private Response handleSessionLogs(Map<String, String> params) {
+            eu.kalafatic.evolution.supervisor.selfdev.SelfDevSessionEngine engine = sessionEngine(params);
+            if (engine == null) {
+                return jsonResponse(Response.Status.NOT_FOUND,
+                        errorJson("NOT_FOUND", "Unknown session"));
+            }
+            return writeJson(engine.logs(params.get("name")));
+        }
+
+        private Response handleSessionFinal(Map<String, String> params) {
+            eu.kalafatic.evolution.supervisor.selfdev.SelfDevSessionEngine engine = sessionEngine(params);
+            if (engine == null) {
+                return jsonResponse(Response.Status.NOT_FOUND,
+                        errorJson("NOT_FOUND", "Unknown session"));
+            }
+            return writeJson(engine.finalSummary());
+        }
+
+        private Response writeJson(Object value) {
+            try {
+                return jsonResponse(Response.Status.OK,
+                        new ObjectMapper().writeValueAsString(value));
+            } catch (Exception e) {
+                return jsonResponse(Response.Status.INTERNAL_ERROR,
+                        errorJson("SERIALIZATION_FAILED", e.getMessage()));
+            }
+        }
+
+        private static long parseLong(String value, long fallback) {
+            if (value == null || value.isBlank()) {
+                return fallback;
+            }
+            try {
+                return Long.parseLong(value.trim());
+            } catch (NumberFormatException e) {
+                return fallback;
             }
         }
 

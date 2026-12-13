@@ -7,6 +7,7 @@ import eu.kalafatic.evolution.controller.orchestration.SessionManager;
 import eu.kalafatic.evolution.controller.orchestration.TaskContext;
 import eu.kalafatic.evolution.controller.orchestration.selfdev.SelfDevBootstrapController;
 import eu.kalafatic.evolution.controller.orchestration.selfdev.SupervisorClient;
+import eu.kalafatic.evolution.controller.orchestration.selfdev.TaskResult;
 import eu.kalafatic.evolution.model.orchestration.Orchestrator;
 
 public class SupervisorManager {
@@ -35,6 +36,47 @@ public class SupervisorManager {
             getEventBus().publish(new RuntimeEvent(
                 RuntimeEventType.MODE_CHANGED, context.getSessionId(), "SupervisorManager", "SELF_DEV_MODE"));
         }
+        // Lifecycle handoff: when the current request carries an objective, transfer
+        // it to the Supervisor, which becomes the sole lifecycle and Git authority.
+        String objective = resolveObjective();
+        if (objective != null) {
+            TaskResult submission = controller.submitDevelopmentTask(objective);
+            if (submission != null && submission.isSuccess()) {
+                publishStatus("TASK_TRANSFERRED");
+            } else {
+                publishStatus("TASK_TRANSFER_FAILED");
+                if (context != null) {
+                    context.log("[SUPERVISOR] SELF-DEV objective transfer failed: "
+                            + (submission != null ? submission.getMessage() : "no response"));
+                }
+            }
+        }
+    }
+
+    private String resolveObjective() {
+        if (context == null) {
+            return null;
+        }
+        try {
+            if (context.getOrchestrationState() != null) {
+                String raw = context.getOrchestrationState().getRawInput();
+                if (raw != null && !raw.trim().isEmpty()) {
+                    return raw.trim();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (context.getOrchestrator() != null
+                    && context.getOrchestrator().getSelfDevSession() != null) {
+                String initial = context.getOrchestrator().getSelfDevSession().getInitialRequest();
+                if (initial != null && !initial.trim().isEmpty()) {
+                    return initial.trim();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     public void stop() {

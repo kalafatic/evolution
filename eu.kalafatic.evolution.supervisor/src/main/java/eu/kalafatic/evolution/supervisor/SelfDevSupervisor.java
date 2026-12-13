@@ -6,6 +6,10 @@ import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
 
+import eu.kalafatic.evolution.supervisor.selfdev.SelfDevSessionManager;
+import eu.kalafatic.evolution.supervisor.selfdev.SupervisorDevelopmentLifecycle;
+import eu.kalafatic.evolution.supervisor.selfdev.TeipTaskClient;
+
 /**
  * Supervisor for autonomous self-development sessions.
  * Acts as the top-level orchestrator of atomic development tasks and validates results externally.
@@ -18,16 +22,43 @@ public class SelfDevSupervisor {
     private final EvoValidator validator = new EvoValidator();
     private final IterationManager iterationManager;
 
+    /** Explicit workflow marker for Supervisor-owned SELF-DEV tasks. */
+    public static final String SUPERVISOR_OWNED_WORKFLOW = "SUPERVISOR_OWNED_SELF_DEV";
+
     private SupervisorState state;
     private final File supervisorStateFile;
     private final File activeTaskFile;
+    private volatile SupervisorDevelopmentLifecycle developmentLifecycle;
+    private final SelfDevSessionManager sessionManager;
 
     public SelfDevSupervisor(File baseDir) {
+        this(baseDir, null, null);
+    }
+
+    /**
+     * Test/extension seam: an explicit lifecycle implementation may be injected.
+     * When {@code null}, the production lifecycle is created lazily.
+     */
+    public SelfDevSupervisor(File baseDir, SupervisorDevelopmentLifecycle developmentLifecycle) {
+        this(baseDir, developmentLifecycle, null);
+    }
+
+    /**
+     * Test/extension seam for the persistent session manager (HTTP integration
+     * tests inject fakes so no real build/TEIP endpoint is contacted).
+     */
+    public SelfDevSupervisor(File baseDir, SupervisorDevelopmentLifecycle developmentLifecycle,
+                             SelfDevSessionManager sessionManager) {
         this.baseDir = baseDir;
+        this.developmentLifecycle = developmentLifecycle;
         this.protocol = new SelfDevProtocol(baseDir);
         this.iterationManager = new IterationManager(baseDir);
         this.supervisorStateFile = new File(baseDir, "self-dev-run/supervisor_state.json");
         this.activeTaskFile = new File(baseDir, "self-dev-run/active_task.json");
+        File stateDir = supervisorStateFile.getParentFile();
+        if (stateDir != null && !stateDir.exists()) {
+            stateDir.mkdirs();
+        }
 
         try {
             this.state = SupervisorState.load(supervisorStateFile);
@@ -35,6 +66,15 @@ public class SelfDevSupervisor {
             System.err.println("[SUPERVISOR] Failed to load supervisor_state.json: " + e.getMessage());
             this.state = new SupervisorState();
         }
+
+        // Persistent SELF-DEV sessions: recover durable state without starting any
+        // iteration. Commands are served by this manager.
+        this.sessionManager = sessionManager != null ? sessionManager
+                : new SelfDevSessionManager(baseDir,
+                        (workspace, taskId, timeoutSeconds) -> runner.runSupervisorBuild(workspace,
+                                new File(workspace.getParentFile(), "logs"), taskId, timeoutSeconds),
+                        new TeipTaskClient());
+        this.sessionManager.recoverOnStartup();
     }
 
     public SupervisorState getState() {
@@ -43,6 +83,108 @@ public class SelfDevSupervisor {
 
     public ProcessRunner getRunner() {
         return runner;
+    }
+
+    public SelfDevSessionManager getSessionManager() {
+        return sessionManager;
+    }
+
+    /**
+     * Submits a task for execution. Used by the supervisor task-intake endpoint.
+     * Queue mutation is guarded against the monitoring loop's dequeue.
+     */
+    public void submitTask(DevelopmentTask task) {
+        if (task == null) {
+            throw new IllegalArgumentException("task is null");
+        }
+        if (task.getId() == null || task.getId().isBlank()) {
+            task.setId("sd-" + System.currentTimeMillis());
+        }
+        if (task.getStatus() == null) {
+            task.setStatus(TaskStatus.CREATED);
+        }
+        synchronized (state) {
+            state.getTaskQueue().add(task);
+        }
+        saveState();
+        publishEvent("TASK_QUEUED", "Queued SELF-DEV task " + task.getId()
+                + " (workflow=" + task.getMetadata().get("workflow") + ")");
+    }
+
+    /** True when the task belongs to the Supervisor-owned SELF-DEV lifecycle. */
+    static boolean isSupervisorOwned(DevelopmentTask task) {
+        return task != null
+                && SUPERVISOR_OWNED_WORKFLOW.equals(String.valueOf(task.getMetadata().get("workflow")));
+    }
+
+    private SupervisorDevelopmentLifecycle getDevelopmentLifecycle() {
+        SupervisorDevelopmentLifecycle current = developmentLifecycle;
+        if (current == null) {
+            synchronized (this) {
+                if (developmentLifecycle == null) {
+                    developmentLifecycle = new SupervisorDevelopmentLifecycle(baseDir,
+                            (workspace, taskId, timeoutSeconds) ->
+                                    runner.runSupervisorBuild(workspace,
+                                            new File(workspace.getParentFile(), "logs"),
+                                            taskId, timeoutSeconds));
+                }
+                current = developmentLifecycle;
+            }
+        }
+        return current;
+    }
+
+    /**
+     * Supervisor-owned lifecycle: clone, baseline, TEIP delivery, completion
+     * detection, independent acceptance verification, commit or rollback.
+     * EVO never approves or commits.
+     */
+    private void executeSupervisorOwnedLifecycle(DevelopmentTask task) {
+        try {
+            new ObjectMapper().writerWithDefaultPrettyPrinter().writeValue(activeTaskFile, task);
+        } catch (IOException e) {
+            System.err.println("[SUPERVISOR] Failed to write active task: " + e.getMessage());
+        }
+
+        task.setAttempts(task.getAttempts() + 1);
+        task.setStatus(TaskStatus.RUNNING);
+        saveState();
+        publishEvent("TASK_STARTED", "Starting Supervisor-owned SELF-DEV task: " + task.getId());
+
+        SupervisorDevelopmentLifecycle.Outcome outcome = null;
+        try {
+            outcome = getDevelopmentLifecycle().execute(task.getId(), task.getObjective(), task.getMetadata());
+        } catch (Throwable t) {
+            System.err.println("[SUPERVISOR] Supervisor-owned lifecycle failed: " + t.getMessage());
+            t.printStackTrace();
+        }
+
+        if (outcome != null) {
+            task.getMetadata().put("selfDevOutcome", outcome.toMap());
+            task.getMetadata().put("workspace", outcome.getWorkspacePath());
+            task.getMetadata().put("baselineCommit", outcome.getBaselineCommit());
+        }
+
+        if (outcome != null && outcome.isAccepted()) {
+            task.setStatus(TaskStatus.COMPLETED);
+            state.setConsecutiveFailures(0);
+            publishEvent("TASK_COMPLETED", "SELF-DEV task accepted and committed: " + task.getId()
+                    + " (commit " + outcome.getAcceptanceCommit() + ")");
+        } else {
+            task.setStatus(TaskStatus.REJECTED);
+            String reason = outcome == null
+                    ? "Supervisor-owned lifecycle threw an unexpected exception"
+                    : outcome.getReason();
+            task.setFailureReason(reason);
+            state.setConsecutiveFailures(state.getConsecutiveFailures() + 1);
+            publishEvent("TASK_REJECTED", "SELF-DEV task rejected: " + task.getId() + " - " + reason);
+        }
+
+        synchronized (state) {
+            state.getTaskHistory().add(task);
+            state.setCurrentTask(null);
+        }
+        saveState();
     }
 
     public void run() {
@@ -62,14 +204,18 @@ public class SelfDevSupervisor {
                 }
 
                 // If we have an active task or tasks in queue, execute atomic task lifecycle
-                if (state.getCurrentTask() != null || !state.getTaskQueue().isEmpty()) {
-                    if (state.getCurrentTask() == null) {
-                        DevelopmentTask next = state.getTaskQueue().remove(0);
-                        next.setStatus(TaskStatus.READY);
-                        state.setCurrentTask(next);
-                        saveState();
+                DevelopmentTask nextTask = null;
+                synchronized (state) {
+                    if (state.getCurrentTask() == null && !state.getTaskQueue().isEmpty()) {
+                        nextTask = state.getTaskQueue().remove(0);
+                        nextTask.setStatus(TaskStatus.READY);
+                        state.setCurrentTask(nextTask);
                     }
-
+                }
+                if (nextTask != null) {
+                    saveState();
+                }
+                if (state.getCurrentTask() != null) {
                     DevelopmentTask task = state.getCurrentTask();
                     executeTaskLifecycle(task);
                     continue; // Skip legacy triggers when executing tasks
@@ -122,6 +268,11 @@ public class SelfDevSupervisor {
     }
 
     protected void executeTaskLifecycle(DevelopmentTask task) {
+        if (isSupervisorOwned(task)) {
+            executeSupervisorOwnedLifecycle(task);
+            return;
+        }
+
         System.out.println("[SUPERVISOR] Processing task: " + task.getId() + " - " + task.getObjective() + " (status: " + task.getStatus() + ")");
 
         try {
@@ -330,11 +481,13 @@ public class SelfDevSupervisor {
         repairTask.getMetadata().put("failedCommand", getFailedCommandForType(failureType));
 
         // Insert repair task at the FRONT of the queue so it runs next
-        state.getTaskQueue().add(0, repairTask);
+        synchronized (state) {
+            state.getTaskQueue().add(0, repairTask);
 
-        // Move parent to history/tracking
-        state.getTaskHistory().add(failedTask);
-        state.setCurrentTask(null);
+            // Move parent to history/tracking
+            state.getTaskHistory().add(failedTask);
+            state.setCurrentTask(null);
+        }
         saveState();
 
         System.out.println("[SUPERVISOR] Created repair task: " + repairId + " targeting parent: " + failedTask.getId());
@@ -408,7 +561,7 @@ public class SelfDevSupervisor {
         protocol.updateState(0, event, "RUNNING", message, 0.5);
     }
 
-    private void saveState() {
+    private synchronized void saveState() {
         try {
             state.save(supervisorStateFile);
         } catch (IOException e) {

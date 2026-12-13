@@ -12,6 +12,7 @@ Require-Bundle: eu.kalafatic.evolution.selfdev.genome;bundle-version="2.6.12",
  org.eclipse.jface;resolution:=optional
 Export-Package: eu.kalafatic.evolution.supervisor,
  eu.kalafatic.evolution.supervisor.bootstrap,
+ eu.kalafatic.evolution.supervisor.selfdev,
  eu.kalafatic.evolution.supervisor.ui
 Import-Package: org.json,
  com.fasterxml.jackson.annotation,

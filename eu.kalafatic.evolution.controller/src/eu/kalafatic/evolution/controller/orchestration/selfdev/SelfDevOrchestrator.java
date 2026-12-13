@@ -357,9 +357,13 @@ public class SelfDevOrchestrator {
         return executeTaskWithDependencies(task.getId());
     }
 
-    public void startBootstrap() {
+    public TaskResult startSupervisor() {
         System.out.println("[SelfDevOrchestrator] Starting bootstrap flow...");
-        supervisorLifecycle.start(context);
+        return supervisorLifecycle.start(context);
+    }
+
+    public void startBootstrap() {
+        startSupervisor();
     }
 
     public void stopBootstrap() {

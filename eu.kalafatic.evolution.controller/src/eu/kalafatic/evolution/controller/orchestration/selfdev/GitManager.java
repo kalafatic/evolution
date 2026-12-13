@@ -36,7 +36,41 @@ public class GitManager {
      */
     private final boolean simulationMode;
 
+    /**
+     * Supervisor ownership: when set from the execution context, every mutating
+     * operation is refused. The Supervisor is the sole authority for SELF-DEV Git
+     * transactions; EVO is a worker. This is per-context state, not a JVM-global
+     * property.
+     */
+    private volatile boolean supervisorOwned;
+    private volatile java.io.File assignedWorkspace;
+
     private final java.util.List<String> simulatedOperations = new java.util.ArrayList<>();
+
+    /** Applies the execution context's ownership boundary to this manager. */
+    public void applyContext(TaskContext context) {
+        if (context == null) {
+            return;
+        }
+        Object owned = context.getMetadata().get("supervisorOwnedGit");
+        this.supervisorOwned = Boolean.TRUE.equals(owned);
+        Object workspace = context.getMetadata().get("selfDevWorkspace");
+        this.assignedWorkspace = workspace == null || String.valueOf(workspace).isBlank()
+                ? null
+                : new java.io.File(String.valueOf(workspace));
+    }
+
+    public boolean isSupervisorOwned() {
+        return supervisorOwned;
+    }
+
+    private void checkMutationAllowed(String operation) {
+        if (supervisorOwned) {
+            throw new SecurityException("Git mutation '" + operation + "' is owned by the Supervisor and is"
+                    + " forbidden in the EVO worker process"
+                    + (assignedWorkspace != null ? " (workspace=" + assignedWorkspace.getAbsolutePath() + ")" : ""));
+        }
+    }
 
     public GitTool getGitTool() {
         return gitTool;
@@ -114,6 +148,10 @@ public class GitManager {
     }
 
     public void cleanupLocks() {
+        if (supervisorOwned) {
+            System.out.println("[GitManager] Lock cleanup refused: Git metadata is owned by the Supervisor.");
+            return;
+        }
         File gitLock = new File(root, ".git/index.lock");
         if (gitLock.exists()) {
             gitLock.delete();
@@ -121,6 +159,7 @@ public class GitManager {
     }
 
     public void ensureInitialCommit() throws Exception {
+        checkMutationAllowed("init/commit");
         cleanupLocks();
         if (!root.exists()) {
             root.mkdirs();
@@ -198,6 +237,7 @@ public class GitManager {
     }
 
     public void createBranch(String branchName) throws Exception {
+        checkMutationAllowed("createBranch");
         executeMutating("createBranch", "checkout " + branchName, null, () -> {
             try {
                 gitTool.execute("rev-parse --verify " + branchName, root, null);
@@ -215,6 +255,7 @@ public class GitManager {
     }
 
     public void createBranchFrom(String base, String newBranch) throws Exception {
+        checkMutationAllowed("createBranchFrom");
         executeMutating("createBranchFrom", "branch " + newBranch + " " + base, null, () -> {
             try {
                 gitTool.execute("branch " + newBranch + " " + base, root, null);
@@ -233,6 +274,7 @@ public class GitManager {
     }
 
     public void forceCheckout(String branchName) throws Exception {
+        checkMutationAllowed("forceCheckout");
         executeMutating("forceCheckout", "checkout -f " + branchName, null, () -> {
             try {
                 gitTool.execute("checkout -f " + branchName, root, null);
@@ -243,6 +285,7 @@ public class GitManager {
     }
 
     public void merge(String branchName) throws Exception {
+        checkMutationAllowed("merge");
         executeMutating("merge", "merge " + branchName, null, () -> {
             try {
                 gitTool.execute("merge " + branchName, root, null);
@@ -257,6 +300,7 @@ public class GitManager {
     }
 
     public void commit(String message, TaskContext context) throws Exception {
+        checkMutationAllowed("commit");
         if (!isGitRepository()) return;
         executeMutating("commit", "add . && commit -m \"" + message + "\"", context, () -> {
             try {
@@ -423,6 +467,7 @@ public class GitManager {
      * change set, rollback REFUSES instead of destroying the working tree.
      */
     public void rollback(TaskContext context) throws Exception {
+        checkMutationAllowed("rollback");
         cleanupLocks();
 
         if (context != null && context.getKernelContext() != null && context.getKernelContext().getEventBus() != null) {
@@ -450,6 +495,10 @@ public class GitManager {
      * are validated and the restoration is recorded without execution.
      */
     public GitOperationResult restoreIterationBaseline(GitBaseline baseline, java.util.List<String> changedPaths, TaskContext context) {
+        if (supervisorOwned) {
+            return GitOperationResult.failure("restore",
+                    "Git restoration is owned by the Supervisor; EVO must not restore the workspace");
+        }
         if (!isGitRepository()) {
             return GitOperationResult.failure("restore", "Not a Git repository: " + root);
         }
@@ -512,6 +561,7 @@ public class GitManager {
     }
 
     public void createWorktree(String branch, String path) throws Exception {
+        checkMutationAllowed("createWorktree");
         executeMutating("createWorktree", "worktree add " + path + " " + branch, null, () -> {
             try {
                 gitTool.execute("rev-parse --verify " + branch, root, null);
@@ -529,6 +579,7 @@ public class GitManager {
     }
 
     public void removeWorktree(String path) throws Exception {
+        checkMutationAllowed("removeWorktree");
         executeMutating("removeWorktree", "worktree remove --force " + path, null, () -> {
             try {
                 gitTool.execute("worktree remove --force " + path, root, null);
@@ -548,6 +599,10 @@ public class GitManager {
     }
 
     public void pruneWorktrees() {
+        if (supervisorOwned) {
+            System.out.println("[GitManager] Worktree pruning refused: Git metadata is owned by the Supervisor.");
+            return;
+        }
         executeMutatingQuiet("pruneWorktrees", "worktree prune", () -> {
             try {
                 gitTool.execute("worktree prune", root, null);
@@ -568,6 +623,10 @@ public class GitManager {
     }
 
     public void cleanupWorktrees() {
+        if (supervisorOwned) {
+            System.out.println("[GitManager] Worktree cleanup refused: Git metadata is owned by the Supervisor.");
+            return;
+        }
         for (String path : worktreeRegistry) {
             try {
                 gitTool.execute("worktree remove --force " + path, root, null);

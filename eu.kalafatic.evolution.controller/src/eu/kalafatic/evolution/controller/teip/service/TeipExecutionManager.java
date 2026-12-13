@@ -290,12 +290,21 @@ public class TeipExecutionManager {
             }
         }
 
+        // A supervisor-assigned workspace is validated before the execution is accepted.
+        // EVO must never be implicitly pointed at its own configured repository.
+        File assignedWorkspace = resolveAssignedWorkspace(request);
+        if (assignedWorkspace == null && isSupervisorOwned(request)) {
+            throw new IllegalArgumentException(
+                    "Supervisor-owned TEIP execution requires an explicit assigned workspace");
+        }
+
         // Allocate stable opaque executionId and EVO sessionId
         String executionId = "exec-" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
         String evoSessionId = "evo-teip-" + executionId;
 
         executionRequests.put(executionId, request);
         executionToSessionMap.put(executionId, evoSessionId);
+
 
         TeipAcceptedResponse accepted = new TeipAcceptedResponse(executionId, request.getCorrelationId());
         if (idempotencyKey != null && !idempotencyKey.trim().isEmpty()) {
@@ -321,12 +330,13 @@ public class TeipExecutionManager {
         TeipEventStore.getInstance().appendEvent(executionId, "EXECUTION_QUEUED", request.getCorrelationId(), initData);
 
         // Bind and dispatch to EVO SessionContainer and ServerOperation
-        dispatchExecution(executionId, evoSessionId, request);
+        dispatchExecution(executionId, evoSessionId, request, assignedWorkspace);
 
         return new CreateOutcome(accepted, false);
     }
 
-    private void dispatchExecution(String executionId, String evoSessionId, TeipExecutionRequest request) {
+    private void dispatchExecution(String executionId, String evoSessionId,
+                                   TeipExecutionRequest request, File assignedWorkspace) {
         SessionContainer sessionContainer = SessionManager.getInstance().getOrCreateSession(evoSessionId);
 
         String owner = "TRYST";
@@ -355,12 +365,18 @@ public class TeipExecutionManager {
                 TeipEventStore.getInstance().appendEvent(executionId, "EXECUTION_STARTED", request.getCorrelationId(), Map.of("mode", String.valueOf(request.getMode())));
 
                 // Build TaskRequest for OrchestratorServiceImpl
+                boolean supervisorOwned = isSupervisorOwned(request);
                 TaskRequest taskReq = new TaskRequest();
                 taskReq.setPrompt(request.getInstruction());
-                taskReq.setProjectRoot(resolveConfiguredProjectRoot());
+                taskReq.setProjectRoot(assignedWorkspace != null
+                        ? assignedWorkspace
+                        : resolveConfiguredProjectRoot());
                 taskReq.getContext().put("sessionId", evoSessionId);
                 taskReq.getContext().put("executionId", executionId);
                 taskReq.getContext().put("grantedToolScopes", request.getGrantedToolScopes());
+                if (assignedWorkspace != null) {
+                    taskReq.getContext().put("workspace", assignedWorkspace.getAbsolutePath());
+                }
 
                 if (request.getModel() != null && !request.getModel().isBlank()) {
                     taskReq.getContext().put("model", request.getModel());
@@ -377,8 +393,28 @@ public class TeipExecutionManager {
                 orchModel.getOllama().setUrl("http://localhost:11434");
                 orchModel.getOllama().setModel("llama3.2:3b");
 
+                // A supervisor-assigned implementation task is executed by EVO's existing
+                // Developer/Darwin engine chain (DeveloperEngine delegates to the configured
+                // coding harness). Routing is explicit, never inferred from the prompt.
+                if (assignedWorkspace != null && isCodeImplementation(request)) {
+                    orchModel.setAiMode(eu.kalafatic.evolution.model.orchestration.AiMode.DEVELOPER);
+                }
+
                 TaskContext context = new TaskContext(orchModel, taskReq.getProjectRoot());
                 context.setSessionId(evoSessionId);
+                if (assignedWorkspace != null) {
+                    try {
+                        context.getMetadata().put("selfDevWorkspace", assignedWorkspace.getCanonicalPath());
+                    } catch (Exception e) {
+                        context.getMetadata().put("selfDevWorkspace", assignedWorkspace.getAbsolutePath());
+                    }
+                }
+                if (supervisorOwned) {
+                    context.getMetadata().put("supervisorOwnedGit", Boolean.TRUE);
+                    // The Supervisor is the sole decision authority: EVO must not block on
+                    // interactive approval.
+                    context.setAutoApprove(true);
+                }
                 if (sessionContainer instanceof SessionContext) {
                     ((SessionContext) sessionContainer).setTaskContext(context);
                 }
@@ -524,11 +560,95 @@ public class TeipExecutionManager {
     }
 
     /**
+     * Resolves and validates the supervisor-assigned workspace carried by a TEIP
+     * request ({@code parameters.workspace} or {@code parameters.assignedWorkspace}).
+     *
+     * <p>The workspace must be an existing Git clone and must never be — or contain —
+     * EVO's own configured source repository. Returns {@code null} when the request
+     * carries no workspace (legacy behaviour is preserved for non-workspace tasks).</p>
+     *
+     * @throws IllegalArgumentException when a workspace is present but unsafe
+     */
+    public static File resolveAssignedWorkspace(TeipExecutionRequest request) {
+        if (request == null || request.getParameters() == null) {
+            return null;
+        }
+        Object raw = request.getParameters().get("workspace");
+        if (raw == null || String.valueOf(raw).isBlank()) {
+            raw = request.getParameters().get("assignedWorkspace");
+        }
+        if (raw == null || String.valueOf(raw).isBlank()) {
+            return null;
+        }
+        String configured = String.valueOf(raw).trim();
+        File candidate;
+        try {
+            candidate = new File(configured).getCanonicalFile();
+        } catch (Exception e) {
+            throw new IllegalArgumentException("Assigned workspace path is invalid: " + configured);
+        }
+        if (!candidate.isAbsolute()) {
+            throw new IllegalArgumentException("Assigned workspace must be an absolute path: " + configured);
+        }
+        if (!candidate.isDirectory()) {
+            throw new IllegalArgumentException("Assigned workspace does not exist or is not a directory: "
+                    + candidate.getAbsolutePath());
+        }
+        if (!new File(candidate, ".git").exists()) {
+            throw new IllegalArgumentException("Assigned workspace is not a Git workspace: "
+                    + candidate.getAbsolutePath());
+        }
+        File configuredRepository = resolveConfiguredProjectRoot();
+        if (configuredRepository != null) {
+            try {
+                java.nio.file.Path workspacePath = candidate.toPath();
+                java.nio.file.Path repoPath = configuredRepository.getCanonicalFile().toPath();
+                if (workspacePath.equals(repoPath)
+                        || workspacePath.startsWith(repoPath)
+                        || repoPath.startsWith(workspacePath)) {
+                    throw new IllegalArgumentException("Assigned workspace must not be the EVO configured"
+                            + " repository or contain it: " + candidate.getAbsolutePath());
+                }
+            } catch (IllegalArgumentException e) {
+                throw e;
+            } catch (Exception ignored) {
+                // If the configured repository cannot be canonicalized, the workspace
+                // comparison is skipped; the absolute/.git checks above still apply.
+            }
+        }
+        return candidate;
+    }
+
+    /** The Supervisor owns Git transactions for this execution. */
+    public static boolean isSupervisorOwned(TeipExecutionRequest request) {
+        if (request == null) {
+            return false;
+        }
+        if (request.getParameters() != null) {
+            Object flag = request.getParameters().get("supervisorOwnedGit");
+            if (flag != null && Boolean.parseBoolean(String.valueOf(flag))) {
+                return true;
+            }
+        }
+        Object caller = request.getCaller() == null ? null : request.getCaller().get("system");
+        return caller != null && "EVO-SUPERVISOR".equalsIgnoreCase(String.valueOf(caller));
+    }
+
+    /** True when the request asks for code implementation. */
+    static boolean isCodeImplementation(TeipExecutionRequest request) {
+        if (request == null) {
+            return false;
+        }
+        return "CODE_IMPLEMENTATION".equalsIgnoreCase(request.getCapability())
+                || "DEVELOPER".equalsIgnoreCase(request.getMode());
+    }
+
+    /**
      * Project root for TEIP tasks that do not carry an explicit target. The process
      * working directory is the Eclipse/RCP install directory, not a project; the
      * EMF-configured source repository is authoritative instead.
      */
-    private File resolveConfiguredProjectRoot() {
+    private static File resolveConfiguredProjectRoot() {
         try {
             java.nio.file.Path repo = eu.kalafatic.evolution.controller.resource.ResourceManager
                     .getInstance().getEvoGitRepository();

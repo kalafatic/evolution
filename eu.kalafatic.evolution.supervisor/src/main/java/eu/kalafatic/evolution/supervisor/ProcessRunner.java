@@ -64,11 +64,50 @@ public class ProcessRunner {
             System.out.println("[MOCK BUILD] Returning mock result: " + mockBuildResult);
             return mockBuildResult;
         }
+        return runMavenBuild(variantDir, taskId, 0L, false).isBuildSuccess();
+    }
 
-        File logFile = getLogFile(variantDir, taskId, "build.log");
+    /**
+     * Supervisor-owned verification build: tests are always enabled (a skipped or
+     * incomplete run can never be accepted) and the execution is bounded.
+     * Returns explicit evidence, including parsed Surefire/Tycho reports.
+     */
+    public eu.kalafatic.evolution.supervisor.selfdev.BuildTestEvidence runSupervisorBuild(
+            File variantDir, String taskId, long timeoutSeconds) {
+        return runSupervisorBuild(variantDir, null, taskId, timeoutSeconds);
+    }
+
+    /**
+     * Same as above with an explicit log directory so verification logs are kept
+     * outside the disposable clone (they must not appear as workspace changes).
+     */
+    public eu.kalafatic.evolution.supervisor.selfdev.BuildTestEvidence runSupervisorBuild(
+            File variantDir, File logDirectory, String taskId, long timeoutSeconds) {
+        return runMavenBuild(variantDir, logDirectory, taskId, timeoutSeconds, true);
+    }
+
+    private eu.kalafatic.evolution.supervisor.selfdev.BuildTestEvidence runMavenBuild(
+            File variantDir, String taskId, long timeoutSeconds, boolean forceTests) {
+        return runMavenBuild(variantDir, null, taskId, timeoutSeconds, forceTests);
+    }
+
+    private eu.kalafatic.evolution.supervisor.selfdev.BuildTestEvidence runMavenBuild(
+            File variantDir, File explicitLogDirectory, String taskId, long timeoutSeconds,
+            boolean forceTests) {
+
+        File logFile;
+        if (explicitLogDirectory != null) {
+            if (!explicitLogDirectory.exists()) {
+                explicitLogDirectory.mkdirs();
+            }
+            String name = (taskId != null ? "task_execution_" + taskId : "build") + ".log";
+            logFile = new File(explicitLogDirectory, name);
+        } else {
+            logFile = getLogFile(variantDir, taskId, "build.log");
+        }
         // WP3: tests are enabled by default; skipping requires the explicit
         // smoke-build escape hatch (-Devo.build.skipTests=true).
-        boolean skipTests = Boolean.getBoolean("evo.build.skipTests");
+        boolean skipTests = !forceTests && Boolean.getBoolean("evo.build.skipTests");
         List<String> command = new ArrayList<>();
         if (PlatformInfo.isWindows()) {
             File mvnwCmd = new File(variantDir, "mvnw.cmd");
@@ -107,6 +146,7 @@ public class ProcessRunner {
             command.add("-Plinux");
         }
 
+        String commandLine = String.join(" ", command);
         String msg = "[BUILD] Executing build command: " + command + " in " + variantDir.getAbsolutePath();
         System.out.println(msg);
         appendToLog(logFile, msg);
@@ -116,21 +156,58 @@ public class ProcessRunner {
         pb.redirectErrorStream(true);
         pb.redirectOutput(ProcessBuilder.Redirect.appendTo(logFile));
 
+        long start = System.currentTimeMillis();
         try {
             Process process = pb.start();
             try {
                 process.getOutputStream().close();
             } catch (Exception ignored) {}
-            int exitCode = process.waitFor();
+
+            boolean finished;
+            if (timeoutSeconds > 0) {
+                finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
+            } else {
+                process.waitFor();
+                finished = true;
+            }
+            if (!finished) {
+                String timeoutMsg = "[BUILD] Build timed out after " + timeoutSeconds + "s; terminating process tree.";
+                System.err.println(timeoutMsg);
+                appendToLog(logFile, timeoutMsg);
+                try {
+                    process.descendants().forEach(ProcessHandle::destroyForcibly);
+                } catch (Throwable ignored) {}
+                process.destroyForcibly();
+                return eu.kalafatic.evolution.supervisor.selfdev.BuildTestEvidence.capture(
+                        variantDir, logFile, commandLine,
+                        eu.kalafatic.evolution.supervisor.selfdev.BuildTestEvidence.Status.TIMED_OUT,
+                        -1, System.currentTimeMillis() - start);
+            }
+            int exitCode = process.exitValue();
             String exitMsg = "[BUILD] Build exited with code: " + exitCode;
             System.out.println(exitMsg);
             appendToLog(logFile, exitMsg);
-            return exitCode == 0;
-        } catch (IOException | InterruptedException e) {
+            return eu.kalafatic.evolution.supervisor.selfdev.BuildTestEvidence.capture(
+                    variantDir, logFile, commandLine,
+                    eu.kalafatic.evolution.supervisor.selfdev.BuildTestEvidence.Status.COMPLETED,
+                    exitCode, System.currentTimeMillis() - start);
+        } catch (IOException e) {
             String errStr = "[BUILD] Execution failed with exception: " + e.getMessage();
             System.err.println(errStr);
             appendToLog(logFile, errStr);
-            return false;
+            return eu.kalafatic.evolution.supervisor.selfdev.BuildTestEvidence.capture(
+                    variantDir, logFile, commandLine,
+                    eu.kalafatic.evolution.supervisor.selfdev.BuildTestEvidence.Status.LAUNCH_FAILED,
+                    -1, System.currentTimeMillis() - start);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            String errStr = "[BUILD] Execution interrupted: " + e.getMessage();
+            System.err.println(errStr);
+            appendToLog(logFile, errStr);
+            return eu.kalafatic.evolution.supervisor.selfdev.BuildTestEvidence.capture(
+                    variantDir, logFile, commandLine,
+                    eu.kalafatic.evolution.supervisor.selfdev.BuildTestEvidence.Status.TIMED_OUT,
+                    -1, System.currentTimeMillis() - start);
         }
     }
 

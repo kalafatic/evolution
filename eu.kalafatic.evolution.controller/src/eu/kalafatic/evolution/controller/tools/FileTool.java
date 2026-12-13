@@ -45,6 +45,7 @@ public class FileTool implements ITool {
             if (pathPart.contains("..") || pathPart.startsWith("/") || pathPart.contains(":")) {
                 throw new Exception("Security Violation: Path traversal attempt or absolute path detected: " + pathPart);
             }
+            enforceAssignedWorkspace(context, workingDir, pathPart);
 
             try {
                 IFile iFile = getIFile(workingDir, pathPart);
@@ -94,6 +95,7 @@ public class FileTool implements ITool {
             if (pathPart.contains("..") || pathPart.startsWith("/") || pathPart.contains(":")) {
                 throw new Exception("Security Violation: Path traversal attempt or absolute path detected: " + pathPart);
             }
+            enforceAssignedWorkspace(context, workingDir, pathPart);
             File file = new File(workingDir, pathPart);
             if (!file.exists()) {
                 throw new Exception("File not found: " + pathPart);
@@ -109,6 +111,7 @@ public class FileTool implements ITool {
             if (pathPart.contains("..") || pathPart.startsWith("/") || pathPart.contains(":")) {
                 throw new Exception("Security Violation: Path traversal attempt or absolute path detected: " + pathPart);
             }
+            enforceAssignedWorkspace(context, workingDir, pathPart);
 
             try {
                 IFile iFile = getIFile(workingDir, pathPart);
@@ -138,6 +141,7 @@ public class FileTool implements ITool {
             if (pathPart.contains("..") || pathPart.startsWith("/") || pathPart.contains(":")) {
                 throw new Exception("Security Violation: Path traversal attempt or absolute path detected: " + pathPart);
             }
+            enforceAssignedWorkspace(context, workingDir, pathPart);
 
             try {
                 IFolder iFolder = getIFolder(workingDir, pathPart);
@@ -165,6 +169,16 @@ public class FileTool implements ITool {
             }
         }
         throw new Exception("Unsupported command for FileTool: " + command);
+    }
+
+    /**
+     * Confines file writes to the Supervisor-assigned SELF-DEV workspace. The
+     * boundary is only active when the execution context carries an assigned
+     * workspace; ordinary EVO usage is unchanged.
+     */
+    private void enforceAssignedWorkspace(TaskContext context, File workingDir, String pathPart) {
+        eu.kalafatic.evolution.controller.orchestration.selfdev.SelfDevWorkspaceGuard
+                .enforceFileOperation(context, workingDir, pathPart);
     }
 
     private IFile getIFile(File workingDir, String path) {
