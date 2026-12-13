@@ -1,4 +1,4 @@
-package eu.kalafatic.evolution.view.editors.pages.aichat;
+package eu.kalafatic.evolution.controller.tests;
 
 import static org.junit.Assert.*;
 
@@ -9,6 +9,7 @@ import java.util.List;
 import org.junit.Test;
 
 import eu.kalafatic.evolution.controller.orchestration.llm.LocalModelDescriptor;
+import eu.kalafatic.evolution.view.editors.pages.aichat.ProviderModelSelectionSupport;
 
 /**
  * Pure UI-selection logic tests for the AI Commander provider/model combos

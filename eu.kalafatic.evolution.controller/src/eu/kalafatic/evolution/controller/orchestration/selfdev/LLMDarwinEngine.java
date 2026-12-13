@@ -425,6 +425,11 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		}
 	}
 
+	/** Public, testable form of the semantic gate (structural, not a semantic score). */
+	public static boolean isGenerationAcceptable(String text) {
+		return assessOutput(text).pass;
+	}
+
 	private static OutputAssessment assessOutput(String response) {
 		if (response == null || response.trim().isEmpty()) {
 			return new OutputAssessment(false, "empty response");
@@ -466,7 +471,35 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			return new OutputAssessment(false,
 					"stopword soup (" + stopwordFraction(t) + "% function words) — model predicts only common tokens");
 		}
+		if (isRepeatedNgramLoop(t, 4)) {
+			return new OutputAssessment(false, "repeated 4-gram loop — generation collapsed to a phrase cycle");
+		}
 		return new OutputAssessment(true, "non-degenerate response");
+	}
+
+	/**
+	 * Detects a generation collapse into a repeated phrase cycle (e.g. "of the same set of
+	 * the same set of the same set ..."). Such text is not a single repeated character and
+	 * is not necessarily stopword soup, so the earlier structural checks passed it while a
+	 * human immediately sees it is not readable language. A 4-gram covering ≥15% of all
+	 * 4-gram positions is a robust loop signal for any normal prose.
+	 */
+	private static boolean isRepeatedNgramLoop(String text, int n) {
+		String[] w = text.trim().toLowerCase().split("\\s+");
+		if (w.length < n * 4) return false;
+		java.util.Map<String, Integer> counts = new java.util.HashMap<>();
+		int total = w.length - n + 1;
+		for (int i = 0; i < total; i++) {
+			StringBuilder sb = new StringBuilder();
+			for (int j = 0; j < n; j++) {
+				if (j > 0) sb.append(' ');
+				sb.append(w[i + j]);
+			}
+			counts.merge(sb.toString(), 1, Integer::sum);
+		}
+		int max = 0;
+		for (int c : counts.values()) max = Math.max(max, c);
+		return max >= 4 && (double) max / total >= 0.15;
 	}
 
 	/**
@@ -741,34 +774,45 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		// metadata (deterministic, no full-corpus materialization).
 		this.activeDatasetFingerprint = resolveDatasetFingerprint(prepResult);
 
-		// Bounded-memory ingestion: build only a bounded tokenizer-training sample (5M chars)
-		// and a bounded strided screening subset (500 records) by streaming the archive
-		// entries. The tokenizer samples maxSamplingChars (1M chars) internally for BPE
-		// statistics, so the 5M-char sample is strictly larger than the tokenizer's own
-		// sampling budget and vocabulary quality is unchanged. No complete corpus String and
-		// no complete normalized-sample list is ever retained.
+		// Bounded-memory ingestion: build a bounded, REPRESENTATIVE tokenizer-training sample
+		// (5M chars) and a bounded strided screening subset (500 records) by streaming the
+		// archive entries. The sample is drawn by uniform striding across the whole dataset
+		// (not as a prefix), so early, middle and late documents all contribute; the
+		// tokenizer then samples that corpus in word-aligned slices across all regions for
+		// BPE statistics. No complete corpus String and no complete normalized-sample list is
+		// ever retained.
 		final int TOKENIZER_SAMPLE_CHARS = 5_000_000;
 		final int SCREENING_SAMPLE_CAP = 500;
-		StringBuilder corpusBuilder = new StringBuilder();
+		String corpusSample = "";
 		long totalCorpusChars = 0L;
 		eu.kalafatic.evolution.forge.data.impl.StreamingNormalizedData streamedData = null;
 		if (evodataFile != null && evodataFile.exists()) {
+			// LEAKAGE GUARD: the tokenizer is fitted and the screening subset is drawn from the
+			// TRAINING entry only. The previous version sampled data.jsonl AND val_data.jsonl,
+			// so validation text influenced the vocabulary and candidate screening — a direct
+			// violation of the "validation must never enter tokenizer fitting" contract.
 			streamedData = new eu.kalafatic.evolution.forge.data.impl.StreamingNormalizedData(
-					evodataFile, "data.jsonl", "val_data.jsonl");
-			for (eu.kalafatic.evolution.forge.data.api.NormalizedSample sample : streamedData) {
-				String text = sample.toFullText();
-				if (text != null) {
-					totalCorpusChars += text.length();
-					if (corpusBuilder.length() < TOKENIZER_SAMPLE_CHARS) {
-						corpusBuilder.append(text).append("\n\n");
-					}
-				}
+					evodataFile, "data.jsonl");
+			eu.kalafatic.evolution.forge.data.impl.StreamingNormalizedData.TextSample textSample =
+					streamedData.sampleTextBounded(TOKENIZER_SAMPLE_CHARS);
+			if (textSample.totalRecords == 0) {
+				// Fallback for archives that only carry a validation entry. Explicitly logged;
+				// never silent.
+				context.log("[FORGE][LEAKAGE] data.jsonl yielded no records; falling back to all entries "
+						+ "for tokenizer/screening sampling (validation cannot be excluded).");
+				streamedData = new eu.kalafatic.evolution.forge.data.impl.StreamingNormalizedData(
+						evodataFile, "data.jsonl", "val_data.jsonl");
+				textSample = streamedData.sampleTextBounded(TOKENIZER_SAMPLE_CHARS);
 			}
+			corpusSample = textSample.text;
+			totalCorpusChars = textSample.totalChars;
+			context.log("[FORGE-TOKENIZER] Corpus sample: " + corpusSample.length()
+					+ " chars from " + textSample.totalRecords + " training records (uniform striding, validation excluded)");
 		}
 
 		MarkdownCleaner cleaner = new MarkdownCleaner();
-		String cleanCorpus = cleaner.clean(corpusBuilder.toString());
-		corpusBuilder.setLength(0); // release the accumulated buffer
+		String cleanCorpus = cleaner.clean(corpusSample);
+		corpusSample = null; // release the accumulated buffer
 		final int cleanCorpusChars = (int) Math.min(Integer.MAX_VALUE, totalCorpusChars);
 
 		// Bounded strided screening subset (representative coverage, deterministic). The
@@ -1733,6 +1777,35 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				overallWinner.config.heads, dff, finalSeqLen, effectiveBatch);
 		List<Double> lossHist = null;
 		boolean cudaCompleted = false;
+		// Refinement telemetry (actual values, never estimates). The previous report wrote
+		// durationMs from the SCREENING candidate record (0 ms for a 19-hour refinement) and
+		// omitted optimizer-step and learning-rate accounting entirely.
+		long refineDurationMs = 0L;
+		int refineExecutedSteps = -1;
+		int refinePlannedSteps = -1;
+		long refineProcessedTokens = -1L;
+		final List<double[]> refineLrTrajectory =
+				java.util.Collections.synchronizedList(new ArrayList<double[]>());
+		final double[] refineLrLast = new double[]{Double.NaN};
+		EvoLlmTrainer.ProgressListener refineLrRecorder = new EvoLlmTrainer.ProgressListener() {
+			@Override
+			public void onProgress(int epoch, int totalEpochs, int sampleIndex, int totalSamples, double currentLoss) {
+				// legacy callback, not used by the training loops
+			}
+
+			@Override
+			public void onProgressMetrics(int epoch, int totalEpochs, int currentStep, int totalSteps,
+					long processedTokens, long totalTokens, double tokensPerSec, double stepsPerSec,
+					double estimatedRemainingSeconds, double currentLoss, double learningRate) {
+				if (learningRate > 0.0) {
+					refineLrLast[0] = learningRate;
+				}
+				// Bounded, deterministic sampling: first step plus every 50th step (<= 400).
+				if (refineLrTrajectory.size() < 400 && (currentStep == 1 || currentStep % 50 == 0)) {
+					refineLrTrajectory.add(new double[]{currentStep, learningRate});
+				}
+			}
+		};
 		if (refineDevice == TrainingDevice.CUDA) {
 			try {
 				// EVO-CUDA backend: train the winner on GPU; weights are restored into
@@ -1746,6 +1819,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				// Capture optimizer moments so incremental refinement checkpoints preserve full
 				// resumption state (R14).
 				gpu.setCaptureCheckpointEnabled(true);
+				gpu.addProgressListener(refineLrRecorder);
 				if (refineResumeChk != null) {
 					gpu.setResumeCheckpoint(refineResumeChk);
 				}
@@ -1834,7 +1908,12 @@ public class LLMDarwinEngine extends ADarwinEngine {
 						}
 					});
 					logMemory("refinement-start");
+					long gpuRefineStart = System.currentTimeMillis();
 					gpu.train(refineTrainSource, refineValSource, finalEpochs);
+					refineDurationMs = System.currentTimeMillis() - gpuRefineStart;
+					refineExecutedSteps = (int) gpu.getOptimizerStepsExecuted();
+					refinePlannedSteps = gpu.getPlannedStreamingSteps();
+					refineProcessedTokens = gpu.getProcessedTokens();
 					logMemory("refinement-end");
 					if (gpu.getEarlyStopReason() != null) {
 						context.log("[FORGE][EARLY-STOP] Dynamic training stopped: " + gpu.getEarlyStopReason()
@@ -1852,6 +1931,10 @@ public class LLMDarwinEngine extends ADarwinEngine {
 						refineDevice.label(), gpu.getActualDevice().label(), gpu.getBackendName(), gpu.getParameterCount(),
 						gpu.getForwardNanos() / 1e6, gpu.getBackwardNanos() / 1e6, gpu.getOptimizerNanos() / 1e6,
 						gpu.getOptimizerStepsExecuted()));
+				context.log(String.format(
+						"[FORGE-TRAINING] Refinement completed in %s | executed steps=%d planned steps=%d processed tokens=%d",
+						eu.kalafatic.utils.time.DateUtils.formatDuration(refineDurationMs),
+						refineExecutedSteps, refinePlannedSteps, refineProcessedTokens));
 				lossHist = gpu.getLossHistory();
 				cudaCompleted = true;
 			} catch (RuntimeException gpuEx) {
@@ -1868,6 +1951,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			if (refineResumeChk != null) {
 				trainer.setResumeCheckpoint(refineResumeChk);
 			}
+			trainer.addProgressListener(refineLrRecorder);
 			eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager.getInstance().registerActiveTrainer(context.getSessionId(), trainer);
 			try {
 				logCalibrationEta(null, refineDevice, finalSeqLen, effectiveBatch, accumulationSteps,
@@ -1934,7 +2018,19 @@ public class LLMDarwinEngine extends ADarwinEngine {
 								refinementChkDir, "epoch-" + epoch);
 					}
 				});
-				trainer.train(refineTrainSource, refineValSource, finalEpochs);
+				long cpuRefineStart = System.currentTimeMillis();
+				eu.kalafatic.evolution.forge.trainer.api.TrainingResult refineResult =
+						trainer.train(refineTrainSource, refineValSource, finalEpochs);
+				refineDurationMs = System.currentTimeMillis() - cpuRefineStart;
+				refineExecutedSteps = refineResult.getCompletedSteps();
+				refinePlannedSteps = refineResult.getPlannedSteps();
+				Object processedMeta = refineResult.getMetadata().get("processedTokens");
+				refineProcessedTokens = processedMeta instanceof Number
+						? ((Number) processedMeta).longValue() : -1L;
+				context.log(String.format(
+						"[FORGE-TRAINING] Refinement completed in %s | executed steps=%d planned steps=%d processed tokens=%d",
+						eu.kalafatic.utils.time.DateUtils.formatDuration(refineDurationMs),
+						refineExecutedSteps, refinePlannedSteps, refineProcessedTokens));
 			} finally {
 				eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager.getInstance().unregisterActiveTrainer(context.getSessionId());
 			}
@@ -2030,6 +2126,8 @@ public class LLMDarwinEngine extends ADarwinEngine {
 
 		// Verify saved artifact loading and vocabulary
 		EvoModelArtifact loadedArtifact = null;
+		boolean artifactParityFailed = false;
+		double artifactParityMaxDiff = 0.0;
 		try {
 			loadedArtifact = EvoModelArtifact.load(evoFilePath);
 			context.log("[FORGE] Verified artifact contains " + loadedArtifact.getTokenizerVocab().size()
@@ -2042,7 +2140,35 @@ public class LLMDarwinEngine extends ADarwinEngine {
 					context.log("[FORGE] Sample vocab: " + entry.getKey() + " -> \"" + entry.getValue() + "\"");
 				}
 			}
+
+			// EXPORT-PARITY GATE: the reloaded artifact MUST be the model that was just
+			// trained. Before this gate, the streaming GPU path never copied the refined
+			// weights back to the host model, so a 19-hour refinement was exported as the
+			// pre-refinement candidate. Comparing tensors here makes that impossible.
+			EvoLlmModel loadedModel = loadedArtifact.createModel();
+			List<Tensor> trainedParams = winningModel.parameters();
+			List<Tensor> loadedParams = loadedModel.parameters();
+			if (trainedParams.size() != loadedParams.size()) {
+				artifactParityFailed = true;
+				artifactParityMaxDiff = Double.POSITIVE_INFINITY;
+			} else {
+				for (int i = 0; i < trainedParams.size(); i++) {
+					float[] a = trainedParams.get(i).getData();
+					float[] b = loadedParams.get(i).getData();
+					if (a.length != b.length) {
+						artifactParityMaxDiff = Double.POSITIVE_INFINITY;
+						break;
+					}
+					for (int j = 0; j < a.length; j++) {
+						artifactParityMaxDiff = Math.max(artifactParityMaxDiff, Math.abs((double) a[j] - b[j]));
+					}
+				}
+				artifactParityFailed = artifactParityMaxDiff > 1e-6;
+			}
+			context.log("[FORGE][EXPORT-PARITY] " + (artifactParityFailed ? "FAILED" : "PASS")
+					+ " maxAbsDiff=" + artifactParityMaxDiff);
 		} catch (Exception ex) {
+			artifactParityFailed = true;
 			context.log("[FORGE] Warning verifying saved artifact: " + ex.getMessage());
 		}
 
@@ -2105,6 +2231,9 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		// ------------------------------------------------------------------
 		String validationVerdict = "NOT_VALIDATED";
 		String validationFailureReasons = "";
+		// Explicit generation-integrity stage result: null = validation never ran.
+		// Structural validity is NOT a semantic quality claim (see ForgeQualityGate).
+		Boolean generationIntegrityPassed = null;
 
 		// Numerical validation. The uniform baseline ln(vocab) is only a sanity check.
 		// The meaningful baseline is the EMPIRICAL UNIGRAM predictor: predict token
@@ -2172,6 +2301,18 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				Double.isFinite(unigramBaseline) ? String.format("%.4f", unigramBaseline) : "N/A",
 				numericalPass ? "PASS" : "FAIL"));
 
+		// A numerically-passing in-memory model is worthless if the EXPORTED artifact is
+		// not that model. This gate is what the original 19-hour run lacked.
+		if (artifactParityFailed) {
+			validationVerdict = "FAILED";
+			if (!validationFailureReasons.isEmpty()) validationFailureReasons += "; ";
+			validationFailureReasons += String.format(
+					"exported artifact does not match the trained model weights (maxAbsDiff=%.6g)",
+					artifactParityMaxDiff);
+			context.log("[FORGE][VALIDATION] FAILED — export/trained-model parity: "
+					+ validationFailureReasons);
+		}
+
 		// Register the candidate under its UNIQUE dynamic name only (required to query it
 		// for generation validation). The 'evo' production alias is NOT registered here.
 		eu.kalafatic.evolution.controller.manager.OllamaService managedService = null;
@@ -2192,7 +2333,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 
 		// Generation validation: several controlled prompts with a multi-signal
 		// structural check. Structural validation only — not a semantic quality claim.
-		if (registeredForValidation && ("PASS".equals(validationVerdict) || "NOT_VALIDATED".equals(validationVerdict))) {
+		if (registeredForValidation && numericalPass && !artifactParityFailed) {
 			try {
 				context.log("[FORGE] Initiating final validation on the generated custom EVO artifact: "
 						+ dynamicModelName);
@@ -2216,9 +2357,11 @@ public class LLMDarwinEngine extends ADarwinEngine {
 					}
 				}
 				if (generationPass) {
+					generationIntegrityPassed = Boolean.TRUE;
 					validationVerdict = "PASS";
-					context.log("[FORGE][VALIDATION] PASS — numerical gate passed; generation structural check passed (semantic quality NOT VERIFIED).");
+					context.log("[FORGE][VALIDATION] Generation structural check passed (semantic quality NOT VERIFIED).");
 				} else {
+					generationIntegrityPassed = Boolean.FALSE;
 					validationVerdict = "FAILED";
 					context.log("[FORGE][VALIDATION] FAILED — " + validationFailureReasons
 							+ ". The model is not a functional language model.");
@@ -2230,6 +2373,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				// degenerate model stuck in a repetitive token loop — a real generation
 				// defect, not merely an inability to run validation.
 				if (errMsg.contains("repeat") || errMsg.contains("prediction aborted")) {
+					generationIntegrityPassed = Boolean.FALSE;
 					validationVerdict = "FAILED";
 					if (!validationFailureReasons.isEmpty()) {
 						validationFailureReasons += "; ";
@@ -2243,10 +2387,90 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			}
 		}
 
-		// Publication gate: only a PASSed candidate may become the active production
-		// model. A FAILED / NOT_VALIDATED / ERROR candidate is retained for diagnostics
-		// but must not overwrite the 'evo' alias or the models-dir GGUF.
+		// ------------------------------------------------------------------
+		// Staged quality gate (ForgeQualityGate). Publication requires ALL of:
+		// training completed, numerical validation passed, export/weights parity,
+		// generation integrity passed AND independent SEMANTIC quality verified.
+		// Semantic verification against held-out references is not available in this
+		// path (the validation prompts have no reference continuations), so the gate
+		// correctly yields QUALITY_NOT_VERIFIED and publication stays blocked: a
+		// structurally valid but incoherent model must never become the 'evo' model.
+		// ------------------------------------------------------------------
+		// Independent semantic verification on HELD-OUT data. Earlier the gate could only
+		// assert "semantic quality was not verified" because no reference continuations were
+		// evaluated. Forge now generates a continuation for the prefix of held-out sequences
+		// and compares it with the TRUE continuation using the independent evaluator. This is
+		// the step that distinguishes structurally valid output from a model that has actually
+		// learned to continue held-out language.
+		eu.kalafatic.evolution.controller.quality.SemanticQualityEvaluator.SetReport semanticSet = null;
+		try {
+			if (winningModel != null && finalTokenizer != null && refineValSource != null) {
+				java.util.List<String> semanticGenerations = new ArrayList<>();
+				java.util.List<String> semanticReferences = new ArrayList<>();
+				int semanticCases = 0;
+				for (eu.kalafatic.evolution.forge.data.api.TrainingSample s : refineValSource) {
+					if (semanticCases >= 12) break;
+					if (s == null || s.inputIds == null || s.inputIds.length < 24 || s.labels == null) continue;
+					int len = s.inputIds.length;
+					int cut = Math.min(96, Math.max(8, len / 2));
+					int[] promptIds = java.util.Arrays.copyOfRange(s.inputIds, 0, cut);
+					java.util.List<Integer> refIds = new ArrayList<>();
+					for (int i = cut; i < len && i < cut + 32; i++) {
+						refIds.add(s.labels[i]);
+					}
+					String reference = finalTokenizer.decode(refIds);
+					eu.kalafatic.evolution.forge.model.inference.InferenceResult semanticResult =
+							new eu.kalafatic.evolution.forge.model.inference.ReferenceEvoInferenceEngine()
+									.generate(winningModel,
+											eu.kalafatic.evolution.forge.model.inference.InferenceRequest.builder()
+													.inputIds(promptIds).maxTokens(32)
+													.temperature(0.0f).topP(1.0f).topK(0).repeatPenalty(1.0f).build(),
+											finalTokenizer);
+					String generated = semanticResult != null && semanticResult.getGeneratedText() != null
+							? semanticResult.getGeneratedText().trim() : "";
+					if (generated.isEmpty() || reference == null || reference.trim().isEmpty()) continue;
+					semanticGenerations.add(generated);
+					semanticReferences.add(reference.trim());
+					semanticCases++;
+				}
+				// A handful of lucky completions must never approve a model: semantic
+				// verification requires a minimum number of usable held-out cases. Too few
+				// cases leave the stage NOT_VERIFIED (publication stays blocked).
+				final int MIN_SEMANTIC_CASES = 6;
+				if (semanticCases >= MIN_SEMANTIC_CASES) {
+					semanticSet = eu.kalafatic.evolution.controller.quality.SemanticQualityEvaluator
+							.evaluateSet(semanticGenerations, semanticReferences);
+					context.log("[FORGE][SEMANTIC] " + semanticCases + " held-out continuations -> "
+							+ semanticSet.status + " (" + semanticSet.reasons + ")");
+					for (int i = 0; i < Math.min(3, semanticGenerations.size()); i++) {
+						context.log("[FORGE][SEMANTIC] case " + (i + 1) + " generated: "
+								+ safePreview(semanticGenerations.get(i), 200));
+						context.log("[FORGE][SEMANTIC] case " + (i + 1) + " reference: "
+								+ safePreview(semanticReferences.get(i), 200));
+					}
+				} else {
+					context.log("[FORGE][SEMANTIC] only " + semanticCases
+							+ " usable held-out continuation(s) (need " + MIN_SEMANTIC_CASES
+							+ "); semantic quality NOT verified.");
+				}
+			}
+		} catch (Exception ex) {
+			context.log("[FORGE][SEMANTIC] held-out semantic verification failed: " + ex.getMessage());
+		}
+		eu.kalafatic.evolution.controller.quality.ForgeQualityGate qualityGate =
+				eu.kalafatic.evolution.controller.quality.ForgeQualityGate.evaluateSet(
+						true, numericalPass && !artifactParityFailed, generationIntegrityPassed, semanticSet);
+		validationVerdict = qualityGate.getVerdict().name();
 		if ("PASS".equals(validationVerdict)) {
+			context.log("[FORGE][VALIDATION] PASS — numeric, weights-parity and semantic quality verified.");
+		}
+		context.log("[FORGE][GATE] " + qualityGate.describe());
+
+		// Publication gate: only a fully approved candidate may become the active
+		// production model. QUALITY_NOT_VERIFIED / FAILED / NOT_VALIDATED / ERROR
+		// candidates are retained for diagnostics but must not overwrite the 'evo'
+		// alias or the models-dir GGUF.
+		if (qualityGate.isPublicationApproved()) {
 			try {
 				Path finalModelfilePath = forgeOutputDir.toPath().resolve("Modelfile");
 				if (managedService != null && Files.exists(finalModelfilePath)) {
@@ -2292,9 +2516,119 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				reportJson.put("validationFailureReasons", validationFailureReasons);
 			}
 			reportJson.put("parameterCount", overallWinner.paramCount);
-			reportJson.put("durationMs", overallWinner.durationMs);
+			// durationMs must describe the REFINEMENT that produced this model, not the
+			// screening candidate record (which reported 0 ms after a 19-hour run).
+			reportJson.put("durationMs", refineDurationMs);
+			reportJson.put("refinementDurationMs", refineDurationMs);
+			reportJson.put("winningCandidateTrainingDurationMs", overallWinner.durationMs);
 			reportJson.put("totalForgingDurationMs", totalForgingDurationMs);
+			// Screening fitness ranks candidates on the tiny screening subset. It is NOT the
+			// refined model's loss and must never be presented as model quality.
 			reportJson.put("fitnessScore", finiteOrWorst(overallWinner.fitness));
+			reportJson.put("fitnessDefinition", "screening-subset loss used to rank candidates; not final model quality");
+
+			// Actual optimizer-step and token accounting (streaming measures, it does not
+			// precompute). plannedOptimizerSteps is the calibrated absolute horizon.
+			reportJson.put("plannedOptimizerSteps", refinePlannedSteps);
+			reportJson.put("executedOptimizerSteps", refineExecutedSteps);
+			reportJson.put("processedTrainingTokens", refineProcessedTokens);
+			reportJson.put("epochsTrained", finalEpochs);
+			reportJson.put("microBatchSize", microBatchSize);
+			reportJson.put("accumulationSteps", accumulationSteps);
+			reportJson.put("effectiveBatchSize", effectiveBatch);
+
+			// Learning-rate trajectory (bounded sample of the ACTUAL LR used). The D1 defect
+			// (whole refinement pinned to minLr) was invisible because this was never recorded.
+			JSONObject lrJson = new JSONObject();
+			lrJson.put("firstLr", refineLrTrajectory.isEmpty() ? JSONObject.NULL : refineLrTrajectory.get(0)[1]);
+			lrJson.put("lastLr", Double.isFinite(refineLrLast[0]) ? refineLrLast[0] : JSONObject.NULL);
+			lrJson.put("samples", refineLrTrajectory.size());
+			JSONArray lrArr = new JSONArray();
+			synchronized (refineLrTrajectory) {
+				for (double[] sample : refineLrTrajectory) {
+					JSONObject entry = new JSONObject();
+					entry.put("step", (long) sample[0]);
+					entry.put("lr", sample[1]);
+					lrArr.put(entry);
+				}
+			}
+			lrJson.put("trajectory", lrArr);
+			reportJson.put("learningRate", lrJson);
+
+			// Per-epoch training losses actually observed during refinement.
+			JSONArray epochLosses = new JSONArray();
+			if (lossHist != null) {
+				for (Double l : lossHist) {
+					if (l != null && Double.isFinite(l)) {
+						epochLosses.put(l);
+					}
+				}
+			}
+			reportJson.put("epochTrainLosses", epochLosses);
+
+			// Dataset identity + tokenizer provenance (sampling statistics are observable).
+			JSONObject datasetJson = new JSONObject();
+			datasetJson.put("fingerprint", activeDatasetFingerprint == null ? JSONObject.NULL : activeDatasetFingerprint);
+			datasetJson.put("cleanCorpusChars", cleanCorpusChars);
+			datasetJson.put("tokenizerSampleChars", cleanCorpus.length());
+			datasetJson.put("estimatedTokens", estimatedTokens);
+			reportJson.put("dataset", datasetJson);
+
+			JSONObject tokenizerJson = new JSONObject();
+			tokenizerJson.put("vocabSize", finalTokenizer.getVocabSize());
+			tokenizerJson.put("realVocabSize", finalTokenizer.getRealVocabSize());
+			tokenizerJson.put("paddingTokens", finalTokenizer.getPaddingTokenCount());
+			tokenizerJson.put("bpeSamplingBudgetChars", finalTokenizer.getMaxSamplingChars());
+			tokenizerJson.put("bpeSampledChars", finalTokenizer.getLastSampledChars());
+			tokenizerJson.put("bpeSampleRegions", finalTokenizer.getLastSampleSlices());
+			reportJson.put("tokenizer", tokenizerJson);
+
+			// Staged quality gate: training, numerical, generation-integrity, semantic,
+			// publication. A model without semantic verification is NOT approved.
+			JSONObject gateJson = new JSONObject();
+			gateJson.put("verdict", qualityGate.getVerdict().name());
+			gateJson.put("publicationApproved", qualityGate.isPublicationApproved());
+			JSONArray gateStates = new JSONArray();
+			for (eu.kalafatic.evolution.controller.quality.ForgeQualityGate.State stage
+					: eu.kalafatic.evolution.controller.quality.ForgeQualityGate.State.values()) {
+				gateStates.put(stage.name() + "=" + (qualityGate.passed(stage) ? "YES" : "NO"));
+			}
+			gateJson.put("stages", gateStates);
+			JSONArray gateReasons = new JSONArray();
+			for (String reason : qualityGate.getReasons()) {
+				gateReasons.put(reason);
+			}
+			gateJson.put("reasons", gateReasons);
+			reportJson.put("qualityGate", gateJson);
+
+			JSONObject semanticJson = new JSONObject();
+			if (semanticSet != null) {
+				semanticJson.put("status", semanticSet.status.name());
+				semanticJson.put("cases", semanticSet.reports.size());
+				JSONArray semanticReasons = new JSONArray();
+				for (String reason : semanticSet.reasons) {
+					semanticReasons.put(reason);
+				}
+				semanticJson.put("reasons", semanticReasons);
+				JSONArray perCase = new JSONArray();
+				for (eu.kalafatic.evolution.controller.quality.SemanticQualityEvaluator.Report r
+						: semanticSet.reports) {
+					JSONObject c = new JSONObject();
+					c.put("status", r.status.name());
+					c.put("tokens", r.tokens);
+					c.put("contentOverlap", r.contentOverlap);
+					c.put("bigramOverlap", r.bigramOverlap);
+					c.put("functionWordRate", r.functionWordRate);
+					c.put("repetitionRatio", r.repetitionRatio);
+					c.put("validWordRatio", r.validWordRatio);
+					perCase.put(c);
+				}
+				semanticJson.put("perCase", perCase);
+			} else {
+				semanticJson.put("status", "NOT_VERIFIED");
+				semanticJson.put("cases", 0);
+			}
+			reportJson.put("semanticVerification", semanticJson);
 
 			JSONArray historyArr = new JSONArray();
 			for (JSONObject gr : genReports) {
@@ -2322,9 +2656,11 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		// Prepare Final Markdown Summary
 		StringBuilder summaryBuilder = new StringBuilder();
 		if ("PASS".equals(validationVerdict)) {
-			summaryBuilder.append("# Generation completed — numerical validation PASS; semantic quality not assessed.\n\n");
+			summaryBuilder.append("# Generation completed — numerical validation, generation integrity and semantic quality PASSED.\n\n");
 		} else {
-			summaryBuilder.append("# Generation completed — model VALIDATION " + validationVerdict + "\n\n");
+			summaryBuilder.append("# Generation completed — model VALIDATION " + validationVerdict
+					+ (qualityGate.isPublicationApproved() ? "" : " (publication blocked)")
+					+ "\n\n");
 		}
 		summaryBuilder.append(String.join("\n", logs)).append("\n");
 		summaryBuilder.append("### Winning Model: **" + dynamicModelName + "**\n\n");
@@ -2340,14 +2676,20 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		summaryBuilder.append(String.format("- **Unigram Baseline:** %s\n",
 				Double.isFinite(unigramBaseline) ? String.format("%.4f", unigramBaseline) : "N/A"));
 		summaryBuilder.append(String.format("- **Validation:** %s\n", validationVerdict));
-		if ("PASS".equals(validationVerdict)) {
-			summaryBuilder.append("- **Semantic Quality:** NOT_VERIFIED (structural generation check only)\n");
-		}
+		summaryBuilder.append("- **Semantic Quality:** "
+				+ (qualityGate.passed(eu.kalafatic.evolution.controller.quality.ForgeQualityGate.State.SEMANTIC_QUALITY_VERIFIED)
+						? "VERIFIED" : "NOT_VERIFIED")
+				+ " — publication " + (qualityGate.isPublicationApproved() ? "approved" : "blocked") + "\n");
 		if (!validationFailureReasons.isEmpty()) {
 			summaryBuilder.append(String.format("- **Validation Failure:** %s\n", validationFailureReasons));
 		}
 		summaryBuilder.append(String.format("- **Parameter Count:** %d\n", overallWinner.paramCount));
-		summaryBuilder.append(String.format("- **Winning Candidate Training Duration:** %d ms\n", overallWinner.durationMs));
+		summaryBuilder.append(String.format("- **Winning Screening Candidate Training Duration:** %d ms (candidate search only)\n", overallWinner.durationMs));
+		summaryBuilder.append(String.format("- **Refinement Training Duration:** %s\n",
+				eu.kalafatic.utils.time.DateUtils.formatDuration(refineDurationMs)));
+		summaryBuilder.append(String.format("- **Optimizer Steps (executed/planned):** %d / %s\n",
+				refineExecutedSteps, refinePlannedSteps >= 0 ? String.valueOf(refinePlannedSteps) : "unknown"));
+		summaryBuilder.append(String.format("- **Processed Training Tokens:** %d\n", refineProcessedTokens));
 		summaryBuilder.append(String.format("- **Total Time Spent on Forging:** %s\n", eu.kalafatic.utils.time.DateUtils.formatDuration(totalForgingDurationMs)));
 		summaryBuilder.append(String.format("- **Screening Fitness Score:** %.4f (candidate-search subset; see Final Loss for the refined model)\n\n", overallWinner.fitness));
 

@@ -223,6 +223,9 @@ hyperparameters, checkpoints, adapter/merged/GGUF paths, evaluation and promotio
 | `SuccessiveHalvingSearch.java` | Carry per-candidate `durationMs`; the autonomous winner no longer reports a 0 ms training duration. |
 | `StreamingTrainingData.java` | Add `countWindows()`; the refinement workload estimate now uses the exact overlapping-window count instead of `tokens/seqLen` (which was ~3× low). |
 | `LLMDarwinEngine.java` | Use the exact window count for the step estimate; propagate winner duration; distinguish numerical PASS from semantic quality; remove the automatic `git add .` staging. |
+| `GpuTrainingAdapter.java` | Streaming GPU training now downloads the final/best weights and calls `restoreWeights(flat)`, so the exported artifact is the trained model (previously the refinement was discarded at export). |
+| `LLMDarwinEngine.java` | Export-parity gate: reload the `.evo` and compare every tensor to the trained host model; a mismatch forces validation FAILED and blocks the `evo` alias. |
+| `LLMDarwinEngine.java` | Semantic gate: reject a repeated 4-gram phrase loop (the exact failure mode of the 19h run); exposed as `isGenerationAcceptable` for positive/negative tests. |
 
 No existing scratch trainer or model-format class was rewritten. The `EvoLlmTrainer` change
 is additive and only active when early stopping is explicitly enabled, so default scratch

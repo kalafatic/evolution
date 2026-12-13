@@ -379,3 +379,34 @@ Focused total: **51/51 PASS**.
 Full Forge/scratch regression after these fixes: **200/200 PASS, 0 failures/errors/skips**
 (2026-12-12 17:28). The fitness-label change was then re-verified with
 `ForgeWorkflowE2ETest` + `ForgeForensicTrainingAuditTest` (23/23 PASS).
+
+## 12. Coherence root cause and language-learning acceptance
+
+The 19-hour run's artifact was incoherent. The root cause is documented in
+`FORGE_COHERENCE_ROOT_CAUSE.md`: the streaming GPU `train` path restored the best weights
+only into the device session and never copied them to the host model, so the exported
+artifact was the pre-refinement candidate. Independent measurement: artifact held-out NLL
+**5.95 / top-1 14.3%** vs device validation **3.31** and candidate screening **6.05**.
+
+Fixes and tests:
+
+| Test | Result | Evidence |
+|---|---|---|
+| `ForgeGpuStreamingWeightUpdateTest` | **1/1 PASS** | host weight delta 0.0153 after streaming GPU training (0 before); checkpoint records step 16, 512 processed tokens and non-zero AdamW moments |
+| Export-parity gate (`LLMDarwinEngine`) | compiled + E2E | reloaded `.evo` must match trained weights within 1e-6; mismatch forces FAILED and blocks `evo` alias |
+| `ForgeSemanticGateTest` | **3/3 PASS** | the exact phrase-cycle from the failed run is rejected; coherent prose accepted; empty/control/repeated-char rejected |
+| `ForgeTemplatedGrammarAcceptanceTest` | **1/1 PASS** | disjoint templated corpus: train 0.642, val 0.670, test 0.688 vs unigram 3.12; greedy grammar **20/20** on unseen combinations |
+| `ForgeArtifactParityDiagnosticTest` | **1/1 PASS** | forge `.evo`, checkpoint dir and checkpoint `.evo` produce identical output (artifact round-trip is consistent) |
+| `ForgeHeldOutLossDiagnosticTest` | **1/1 PASS** | independent NLL 5.9502, top-1 0.1433 |
+| `SyntheticLearningAndGenerationAuditTest` | **6/6 PASS** | overfit/reproduction and KV-cache/full-forward parity |
+| `MinimalLanguageLearningTest` | **1/1 PASS** | train loss 0.0814; 37/55 exact fact completions (memorization end) |
+
+The controlled grammar test proves the baseline **generalizes syntax to unseen
+combinations** (not memorization). The production-scale refined model cannot be
+re-evaluated because its weights were never persisted; a new run is required and was not
+started without approval. The existing `evo` alias still points to the failed candidate
+and was not replaced.
+
+Combined coherence/language-learning run: **17/17 PASS** (the ten classes above).
+Full Forge/scratch regression after all coherence fixes: **200/200 PASS**
+(2026-12-12 19:05).

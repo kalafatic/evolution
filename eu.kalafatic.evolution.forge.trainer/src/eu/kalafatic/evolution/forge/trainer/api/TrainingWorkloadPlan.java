@@ -74,6 +74,29 @@ public final class TrainingWorkloadPlan {
         this.maxSeqLen = maxSeqLen;
     }
 
+    /**
+     * Absolute optimizer-step horizon for a streaming (measured, not precomputed) phase.
+     *
+     * <p>Streaming sources cannot report an up-front horizon, so the horizon is calibrated
+     * after the first executed epoch. The result is ABSOLUTE: it includes the steps already
+     * performed (including steps restored from a checkpoint) plus the steps still to be
+     * executed in the remaining epochs. This is the only correct input for a cosine schedule
+     * whose progress term is {@code step / horizon}: using a relative horizon after a resume
+     * makes {@code step > horizon} immediately, which pins the LR to its floor.</p>
+     *
+     * @param stepsDoneSoFar  absolute optimizer steps completed after the first executed epoch
+     * @param stepsPerEpoch   optimizer steps observed in that first executed epoch
+     * @param epochsRemaining number of epochs still to execute after that first epoch
+     * @return absolute total optimizer steps for the whole phase
+     */
+    public static int streamingAbsoluteHorizon(int stepsDoneSoFar, int stepsPerEpoch, int epochsRemaining) {
+        int done = Math.max(0, stepsDoneSoFar);
+        int perEpoch = Math.max(0, stepsPerEpoch);
+        int remaining = Math.max(0, epochsRemaining);
+        long horizon = (long) done + (long) perEpoch * remaining;
+        return horizon > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) horizon;
+    }
+
     @Override
     public String toString() {
         return String.format(

@@ -113,6 +113,107 @@ public final class StreamingNormalizedData implements Iterable<NormalizedSample>
         return result;
     }
 
+    /**
+     * Bounded, representative text sample of the training corpus.
+     *
+     * <p>Documents are selected by deterministic uniform striding across the WHOLE archive
+     * (the same algorithm as {@link #sampleBounded(int)}), so the beginning, middle and end
+     * of the dataset all contribute. The previous caller appended documents in order until a
+     * character budget was reached, which made the tokenizer's training corpus a prefix of
+     * the dataset: every document after the budget was consumed was invisible.</p>
+     *
+     * <p>Two streamed passes are used: the first measures record and character counts (no
+     * document text is retained), the second parses only the selected documents. Memory
+     * stays bounded by the requested character budget.</p>
+     */
+    public TextSample sampleTextBounded(int maxChars) {
+        if (maxChars <= 0) {
+            return new TextSample("", 0L, 0L);
+        }
+        long records = 0L;
+        long totalChars = 0L;
+        try (ZipInputStream zis = new ZipInputStream(new FileInputStream(archiveFile), StandardCharsets.UTF_8)) {
+            ZipEntry entry;
+            while ((entry = zis.getNextEntry()) != null) {
+                if (matches(entry.getName())) {
+                    BufferedReader r = new BufferedReader(new InputStreamReader(zis, StandardCharsets.UTF_8));
+                    String line;
+                    while ((line = r.readLine()) != null) {
+                        if (line.trim().isEmpty()) continue;
+                        records++;
+                        try {
+                            NormalizedSample s = StreamingTrainingData.parseLine(line, archiveFile.getName());
+                            String text = s.toFullText();
+                            if (text != null) totalChars += text.length();
+                        } catch (Exception ignored) {
+                            // malformed record contributes no characters
+                        }
+                    }
+                }
+                zis.closeEntry();
+            }
+        } catch (Exception ignored) {
+            // unreadable archive yields an empty sample
+        }
+        if (records == 0L || totalChars == 0L) {
+            return new TextSample("", totalChars, records);
+        }
+
+        // Number of documents that fit the budget at the measured average document size.
+        double avgChars = (double) totalChars / (double) records;
+        long desiredDocs = Math.max(1L, Math.min(records, (long) Math.ceil(maxChars / avgChars)));
+        double stride = (double) records / (double) desiredDocs;
+
+        StringBuilder out = new StringBuilder(Math.min(maxChars, 1 << 20));
+        try (ZipInputStream zis = new ZipInputStream(new FileInputStream(archiveFile), StandardCharsets.UTF_8)) {
+            ZipEntry entry;
+            long idx = 0L;
+            long nextPick = 0L;
+            while ((entry = zis.getNextEntry()) != null) {
+                if (matches(entry.getName())) {
+                    BufferedReader r = new BufferedReader(new InputStreamReader(zis, StandardCharsets.UTF_8));
+                    String line;
+                    while ((line = r.readLine()) != null) {
+                        if (line.trim().isEmpty()) continue;
+                        if (idx == (long) (nextPick * stride)) {
+                            nextPick++;
+                            try {
+                                NormalizedSample s = StreamingTrainingData.parseLine(line, archiveFile.getName());
+                                String text = s.toFullText();
+                                if (text != null && out.length() < maxChars) {
+                                    out.append(text).append("\n\n");
+                                }
+                            } catch (Exception ignored) {
+                                // malformed record is skipped; selection index still advances
+                            }
+                        }
+                        idx++;
+                    }
+                }
+                zis.closeEntry();
+            }
+        } catch (Exception ignored) {
+            // unreadable archive yields the text collected so far
+        }
+        return new TextSample(out.toString(), totalChars, records);
+    }
+
+    /** Result of {@link #sampleTextBounded(int)}: the sample plus the true corpus measurements. */
+    public static final class TextSample {
+        /** Representative corpus text (documents selected by uniform striding). */
+        public final String text;
+        /** Total characters of ALL documents in the archive (not just the sample). */
+        public final long totalChars;
+        /** Total number of records in the archive. */
+        public final long totalRecords;
+
+        TextSample(String text, long totalChars, long totalRecords) {
+            this.text = text;
+            this.totalChars = totalChars;
+            this.totalRecords = totalRecords;
+        }
+    }
+
     private boolean matches(String entryPath) {
         if (entryPath == null) {
             return false;

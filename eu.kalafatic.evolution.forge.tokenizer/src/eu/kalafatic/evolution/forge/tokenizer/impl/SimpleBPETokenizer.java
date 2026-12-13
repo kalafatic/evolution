@@ -30,6 +30,11 @@ public class SimpleBPETokenizer implements Tokenizer {
      */
     private int maxSamplingChars = 1_000_000;
 
+    /** Observability: characters actually used for BPE statistics by the last {@link #train}. */
+    private int lastSampledChars;
+    /** Observability: number of corpus regions that contributed to the last {@link #train}. */
+    private int lastSampleSlices;
+
     /** Sets the corpus sampling budget used by {@link #train}. */
     public void setMaxSamplingChars(int maxSamplingChars) {
         this.maxSamplingChars = maxSamplingChars > 0 ? maxSamplingChars : Integer.MAX_VALUE;
@@ -37,6 +42,81 @@ public class SimpleBPETokenizer implements Tokenizer {
 
     public int getMaxSamplingChars() {
         return maxSamplingChars;
+    }
+
+    /** Characters used for BPE statistics by the most recent {@link #train} (observability). */
+    public int getLastSampledChars() {
+        return lastSampledChars;
+    }
+
+    /** Number of corpus regions that contributed to the most recent {@link #train}. */
+    public int getLastSampleSlices() {
+        return lastSampleSlices;
+    }
+
+    /**
+     * Number of strata the corpus is divided into for BPE statistics. The sampling budget is
+     * split evenly across the strata, so every region of the corpus contributes regardless
+     * of where it appears in the stream.
+     */
+    static final int SAMPLING_STRATA = 8;
+
+    /**
+     * Returns deterministic, word-aligned slices covering the whole corpus.
+     *
+     * <p>The corpus is divided into {@link #SAMPLING_STRATA} contiguous segments of equal
+     * length; from the centre of each segment a word-aligned slice of
+     * {@code budget / SAMPLING_STRATA} characters is taken. Consequences:</p>
+     *
+     * <ul>
+     *   <li>every corpus region (beginning, middle, end) contributes to the vocabulary;</li>
+     *   <li>the result is a pure function of the corpus, budget and strata — no RNG, so
+     *       repeated runs are bit-identical;</li>
+     *   <li>memory stays bounded by {@code budget} characters of slices plus the corpus
+     *       string the caller already holds (no additional full-corpus copy);</li>
+     *   <li>slices never overlap (each segment contributes at most its own length), and
+     *       they are aligned to metaspace boundaries so no word is cut in half.</li>
+     * </ul>
+     *
+     * <p>For corpora at or below the budget the whole corpus is returned unchanged, which
+     * preserves the exact historical behaviour for small inputs.</p>
+     */
+    static List<String> sampleCorpusSlices(String escaped, int budget) {
+        if (escaped == null || escaped.isEmpty()) {
+            return Collections.emptyList();
+        }
+        int usableBudget = budget <= 0 ? Integer.MAX_VALUE : budget;
+        if (escaped.length() <= usableBudget) {
+            return Collections.singletonList(escaped);
+        }
+        int perSlice = Math.max(1, usableBudget / SAMPLING_STRATA);
+        int segment = Math.max(1, escaped.length() / SAMPLING_STRATA);
+        List<String> slices = new ArrayList<>(SAMPLING_STRATA);
+        for (int s = 0; s < SAMPLING_STRATA; s++) {
+            int segStart = s * segment;
+            int segEnd = Math.min(escaped.length(), segStart + segment);
+            int length = Math.min(perSlice, segEnd - segStart);
+            if (length <= 1) {
+                continue;
+            }
+            int start = segStart + (segEnd - segStart - length) / 2;
+            int end = Math.min(escaped.length(), start + length);
+            // Extend to complete-word boundaries: start at the previous metaspace (that
+            // character belongs to the preceding word, so cut *after* it) and end at the
+            // next metaspace (exclusive).
+            if (start > 0) {
+                int prevMeta = escaped.lastIndexOf(METASPACE, start - 1);
+                start = prevMeta < 0 ? 0 : prevMeta;
+            }
+            if (end < escaped.length()) {
+                int nextMeta = escaped.indexOf(METASPACE, end);
+                end = nextMeta < 0 ? escaped.length() : nextMeta;
+            }
+            if (end > start) {
+                slices.add(escaped.substring(start, end));
+            }
+        }
+        return slices;
     }
 
     public void train(String corpus, int targetVocabSize) {
@@ -57,10 +137,27 @@ public class SimpleBPETokenizer implements Tokenizer {
         if (corpus != null && !corpus.isEmpty()) {
             String escaped = corpus.replace(" ", METASPACE);
 
-            // 1. Initial symbols from corpus (metaspace-prefixed word starts and
+            // Statistics are accumulated from deterministic, word-aligned slices spread
+            // uniformly across the WHOLE corpus (see sampleCorpusSlices). The previous
+            // implementation walked the corpus in order and stopped after maxSamplingChars,
+            // so only the corpus prefix influenced the vocabulary — later regions (and any
+            // document after the budget was consumed) could never contribute a merge.
+            List<String> slices = sampleCorpusSlices(escaped, maxSamplingChars);
+            lastSampleSlices = slices.size();
+            int sampled = 0;
+            for (String slice : slices) {
+                sampled += slice.length();
+            }
+            lastSampledChars = sampled;
+
+            // 1. Initial symbols from the WHOLE corpus (metaspace-prefixed word starts and
             //    plain characters inside words). Iterate by Unicode code point so
-            //    supplementary-plane characters (emoji, CJK extension, etc.) are
-            //    never split into unpaired UTF-16 surrogates.
+            //    supplementary-plane characters (emoji, CJK extension, etc.) are never split
+            //    into unpaired UTF-16 surrogates. Character coverage is intentionally not
+            //    sampled: every code point that occurs anywhere must have a single-character
+            //    token (the biased part of the old implementation was the PAIR statistics,
+            //    not the character inventory).
+            int[] idRef = new int[]{id};
             for (String w : escaped.split(METASPACE)) {
                 if (w.isEmpty()) continue;
                 String prefixed = METASPACE + w;
@@ -68,24 +165,22 @@ public class SimpleBPETokenizer implements Tokenizer {
                     int cp = prefixed.codePointAt(i);
                     String s = new String(Character.toChars(cp));
                     if (!vocab.containsKey(s) && vocab.size() < targetVocabSize) {
-                        vocab.put(s, id++);
+                        vocab.put(s, idRef[0]++);
                     }
                     i += Character.charCount(cp);
                 }
             }
+            id = idRef[0];
 
-            // 2. Extract metaspace-prefixed words and count frequencies
-            String[] rawWords = escaped.split(METASPACE);
+            // 2. Extract metaspace-prefixed words from the sampled slices and count
+            //    frequencies. Every slice is complete-word aligned, so no partial word at a
+            //    slice boundary distorts the statistics.
             Map<String, Integer> wordCounts = new HashMap<>();
-            int sampledChars = 0;
-            int maxSampledChars = maxSamplingChars; // Sampling budget for BPE frequency statistics
-            for (String w : rawWords) {
-                if (w.isEmpty()) continue;
-                String pw = METASPACE + w;
-                wordCounts.put(pw, wordCounts.getOrDefault(pw, 0) + 1);
-                sampledChars += pw.length();
-                if (sampledChars >= maxSampledChars && wordCounts.size() >= 1000) {
-                    break;
+            for (String slice : slices) {
+                for (String w : slice.split(METASPACE)) {
+                    if (w.isEmpty()) continue;
+                    String pw = METASPACE + w;
+                    wordCounts.put(pw, wordCounts.getOrDefault(pw, 0) + 1);
                 }
             }
 
@@ -151,12 +246,18 @@ public class SimpleBPETokenizer implements Tokenizer {
                 }
             }
 
-            // 3. Add whole words if target vocabulary capacity remains
-            for (String w : rawWords) {
-                if (vocab.size() >= targetVocabSize) break;
-                String pw = METASPACE + w;
-                if (!pw.isEmpty() && !vocab.containsKey(pw)) {
-                    vocab.put(pw, id++);
+            // 3. Add whole words (from the same representative slices) if target vocabulary
+            //    capacity remains. Using the sampled words keeps whole-word tokens
+            //    representative of the corpus rather than of its prefix.
+            outer:
+            for (String slice : slices) {
+                for (String w : slice.split(METASPACE)) {
+                    if (vocab.size() >= targetVocabSize) break outer;
+                    if (w.isEmpty()) continue;
+                    String pw = METASPACE + w;
+                    if (!vocab.containsKey(pw)) {
+                        vocab.put(pw, id++);
+                    }
                 }
             }
         }
@@ -587,6 +688,11 @@ public class SimpleBPETokenizer implements Tokenizer {
                 controlExamples.length() > 0 ? controlExamples.toString() : "(none)"));
 
         return sb.toString();
+    }
+
+    /** The token string for {@code id}, or {@code null} if the id is not in the vocabulary. */
+    public String getToken(int id) {
+        return invVocab.get(id);
     }
 
     @Override

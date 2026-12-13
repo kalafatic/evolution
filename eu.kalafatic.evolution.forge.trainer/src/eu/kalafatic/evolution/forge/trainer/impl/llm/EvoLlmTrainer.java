@@ -101,6 +101,8 @@ public class EvoLlmTrainer {
 
     private final EvoLlmModel model;
     private float initialLr;
+    /** LR applied by the most recent streaming optimizer step (per-step telemetry). */
+    private float lastStreamLr;
     private float minLr;
     private float weightDecay;
     private float beta1 = 0.9f;
@@ -490,8 +492,14 @@ public class EvoLlmTrainer {
         }
         startEpoch = effectiveStartEpoch;
 
+        // Controller selection mirrors GpuTrainingAdapter: an injected controller wins;
+        // otherwise the controller is derived from THIS trainer's configured policy. The
+        // previous code always used the AUTO controller (early stopping + adaptive LR
+        // enabled), so a caller that explicitly disabled early stopping still had a plain
+        // fixed-epoch run silently terminated at the first stagnation plateau.
         final TrainingController controller = trainingController != null
-                ? trainingController : TrainingController.defaultAuto();
+                ? trainingController
+                : (earlyStoppingEnabled ? TrainingController.defaultAuto() : TrainingController.fixed());
         this.activeController = controller;
         if (resumeCheckpoint != null) {
             resumeCheckpoint.restoreControllerState(controller);
@@ -570,12 +578,16 @@ public class EvoLlmTrainer {
                 // epochs follow a real cosine decay and the monitor can report honest
                 // progress/ETA. Reporting optStep/lastProcessedTokens as the totals made
                 // the UI show "Step 196/196" and "Tokens X/X" (a false 100%).
+                // The horizon is ABSOLUTE: optStep already includes steps restored from a
+                // checkpoint, so  horizon = steps so far + steps/epoch * epochs remaining.
                 if (streamingTotalSteps <= 0 && optStep > epochStartStep) {
-                    int remainingEpochs = Math.max(1, epochs - epoch);
-                    streamingTotalSteps = (optStep - epochStartStep) * remainingEpochs;
+                    int stepsThisEpoch = optStep - epochStartStep;
+                    int remainingEpochs = Math.max(0, epochs - epoch - 1);
+                    streamingTotalSteps = eu.kalafatic.evolution.forge.trainer.api.TrainingWorkloadPlan
+                            .streamingAbsoluteHorizon(optStep, stepsThisEpoch, remainingEpochs);
                     long tokensThisEpoch = lastProcessedTokens - epochStartTokens;
                     if (tokensThisEpoch > 0) {
-                        streamingTotalTokens = tokensThisEpoch * remainingEpochs;
+                        streamingTotalTokens = lastProcessedTokens + tokensThisEpoch * remainingEpochs;
                     }
                     epochStartTokens = lastProcessedTokens;
                 }
@@ -627,7 +639,10 @@ public class EvoLlmTrainer {
 
         result.setCompletedEpochs(completedEpochs);
         result.setCompletedSteps(optStep);
-        result.setPlannedSteps(optStep);
+        // Planned steps are the calibrated horizon when it was established; the executed
+        // count stays in completedSteps. Reporting optStep as BOTH made the run look
+        // 100% planned and hid the 15,132-vs-45,822 mismatch.
+        result.setPlannedSteps(streamingTotalSteps > 0 ? streamingTotalSteps : optStep);
         result.setLastLoss(lastLoss);
         result.setValLoss(lastValLoss);
         result.setTrainingDurationMs(System.currentTimeMillis() - startTime);
@@ -666,6 +681,7 @@ public class EvoLlmTrainer {
                 ? computeScheduledLr(optStep, streamingTotalSteps, 0)
                 : initialLr;
         float lr = baseLr * controller.getLrMultiplier();
+        this.lastStreamLr = lr;
         optimizer.setLr(lr);
         paramGroups.zeroGradAll();
         double wLoss = 0.0;
@@ -690,9 +706,11 @@ public class EvoLlmTrainer {
         double loss = validTokens > 0 ? epochAcc[1] / validTokens : 0.0;
         for (ProgressListener listener : progressListeners) {
             // Totals are 0 until the first epoch calibrates them; the UI treats 0 as
-            // "unknown" instead of showing a false 100%.
+            // "unknown" instead of showing a false 100%. The LR is the value the last
+            // optimizer step actually used (0.0f was previously reported, which made the
+            // learning-rate trajectory unobservable and hid the D1 schedule collapse).
             listener.onProgressMetrics(epoch, epochs, optStep, plannedTotalSteps,
-                    lastProcessedTokens, plannedTotalTokens, 0.0, 0.0, 0.0, loss, 0.0f);
+                    lastProcessedTokens, plannedTotalTokens, 0.0, 0.0, 0.0, loss, lastStreamLr);
         }
     }
 
@@ -907,9 +925,11 @@ public class EvoLlmTrainer {
 
         // Shared training controller (identical to the GPU adapter's). Create a fresh
         // default-AUTO controller when none was injected.
+        // Same policy as the streaming overload: never silently enable adaptive LR or
+        // early stopping on a trainer that was configured with early stopping disabled.
         final TrainingController controller = trainingController != null
                 ? trainingController
-                : TrainingController.defaultAuto();
+                : (earlyStoppingEnabled ? TrainingController.defaultAuto() : TrainingController.fixed());
         this.activeController = controller;
 
         // Restore the controller's accumulated decision state from the resume checkpoint

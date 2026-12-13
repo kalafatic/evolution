@@ -347,6 +347,12 @@ public class GpuTrainingAdapter {
     }
 
     private long lastProcessedTokens = 0;
+    /** Calibrated absolute optimizer-step horizon of the last streaming run (0 = unknown). */
+    private int streamingPlannedSteps = 0;
+    // Gradient telemetry from the most recent optimizer step (device-measured).
+    private float lastGradNorm;
+    private float lastClipThreshold;
+    private long clippedStepCount;
     private int stepCountSnapshot = 0;
     private float[] lastMomentsM;
     private float[] lastMomentsV;
@@ -449,6 +455,50 @@ public class GpuTrainingAdapter {
         return transferNanos;
     }
 
+    /**
+     * Calibrated absolute optimizer-step horizon of the last streaming run, or 0 when the
+     * run never completed its first epoch (streaming measures the horizon, it does not
+     * precompute it). Actual executed steps are {@link #getOptimizerStepsExecuted()}.
+     */
+    public int getPlannedStreamingSteps() {
+        return streamingPlannedSteps;
+    }
+
+    /** Valid loss-mask positions processed by the last run (actual, not estimated). */
+    public long getProcessedTokens() {
+        return processedTokensTotal;
+    }
+
+    /** Global gradient norm of the most recent optimizer step (device-measured). */
+    public float getLastGradNorm() {
+        return lastGradNorm;
+    }
+
+    /** Clipping threshold applied by the most recent optimizer step (0 = unknown). */
+    public float getLastClipThreshold() {
+        return lastClipThreshold;
+    }
+
+    /** Number of optimizer steps whose gradient was clipped in the last run. */
+    public long getClippedStepCount() {
+        return clippedStepCount;
+    }
+
+    private void captureGradientTelemetry(GpuTrainingEngine.Session session) {
+        if (session == null) {
+            return;
+        }
+        try {
+            lastGradNorm = session.getLastGradNorm();
+            lastClipThreshold = session.getLastClipThreshold();
+            if (lastClipThreshold > 0.0f && lastGradNorm > lastClipThreshold) {
+                clippedStepCount++;
+            }
+        } catch (RuntimeException ignored) {
+            // Telemetry must never fail a training step.
+        }
+    }
+
     /** Number of gradient-accumulation windows skipped because they contained no valid loss positions. */
     public int getSkippedWindows() {
         return skippedWindows;
@@ -530,7 +580,13 @@ public class GpuTrainingAdapter {
         }
 
         int effectiveBatch = microBatchSize * accumulationSteps;
-        int warmupSteps = Math.max(1, 1); // streaming: step count is measured, not precomputed
+        // Streaming sources cannot report an up-front horizon. Calibrate the schedule
+        // after the first epoch (steps/epoch * remaining epochs), exactly as the CPU
+        // EvoLlmTrainer streaming path does. The previous form
+        // computeScheduledLr(step, step, 1) evaluated progress=(step-1)/(step-1)=1.0
+        // for every optimizer step after warmup, so the whole run was pinned to minLr
+        // and the configured initial LR / cosine decay never executed (defect D1).
+        int streamingTotalSteps = 0;
 
         try (GpuTrainingEngine.Session session = new GpuTrainingEngine(gpuCfg).openSession(gpuCfg)) {
             activeSession = session;
@@ -580,6 +636,7 @@ public class GpuTrainingAdapter {
             this.lrMultiplier = controller.getLrMultiplier();
 
             for (int epoch = startEpoch; epoch < epochs && !stopRequested; epoch++) {
+                int epochStartStep = optStep;
                 Iterator<TrainingSample> it = source.iterator();
                 double[] epochAcc = new double[]{0.0, 0.0}; // [0]=valid tokens, [1]=total loss
                 List<TrainingSample> chunk = new ArrayList<>(effectiveBatch);
@@ -592,16 +649,29 @@ public class GpuTrainingAdapter {
                     }
                     chunk.add(s);
                     if (chunk.size() == effectiveBatch) {
-                        optStep = processGpuChunk(chunk, session, timings, optStep, warmupSteps,
+                        optStep = processGpuChunk(chunk, session, timings, optStep, streamingTotalSteps,
                                 controller, epoch, epochs, epochAcc);
                         chunk.clear();
                     }
                 }
                 // Final partial batch (must never be dropped).
                 if (!chunk.isEmpty()) {
-                    optStep = processGpuChunk(chunk, session, timings, optStep, warmupSteps,
+                    optStep = processGpuChunk(chunk, session, timings, optStep, streamingTotalSteps,
                             controller, epoch, epochs, epochAcc);
                     chunk.clear();
+                }
+
+                // Calibrate the ABSOLUTE step horizon after the first executed epoch.
+                // optStep already contains any resumed steps, so the horizon must too:
+                //   horizon = steps done so far + steps/epoch * epochs still to run
+                // The earlier form (stepsPerEpoch * remainingEpochs) ignored resumed
+                // steps and made the cosine progress term exceed 1 almost immediately
+                // after a resume, decaying the LR ~2x too fast.
+                if (streamingTotalSteps <= 0 && optStep > epochStartStep) {
+                    streamingTotalSteps = eu.kalafatic.evolution.forge.trainer.api.TrainingWorkloadPlan
+                            .streamingAbsoluteHorizon(optStep, optStep - epochStartStep,
+                                    Math.max(0, epochs - epoch - 1));
+                    streamingPlannedSteps = streamingTotalSteps;
                 }
 
                 double avgTrainLoss = epochAcc[0] > 0 ? epochAcc[1] / epochAcc[0] : 0.0;
@@ -656,9 +726,28 @@ public class GpuTrainingAdapter {
                 }
             }
 
+            // Download the final/best weights to the host model. The streaming path
+            // previously restored them only into the device session, so the host model
+            // (and every exported artifact) silently kept the PRE-TRAINING candidate
+            // weights. This is exactly how a 19-hour refinement was discarded at export.
             if (bestWeights != null) {
                 session.loadWeights(bestWeights);
+                System.arraycopy(bestWeights, 0, flat, 0, flat.length);
+            } else {
+                session.downloadWeights(flat);
             }
+            restoreWeights(flat);
+            // Persist the final optimizer moments and step counter so a post-training
+            // checkpoint capture is complete even though the session is about to close.
+            if (captureCheckpointEnabled) {
+                if (lastMomentsM == null || lastMomentsM.length != flat.length) {
+                    lastMomentsM = new float[flat.length];
+                    lastMomentsV = new float[flat.length];
+                }
+                session.downloadMoments(lastMomentsM, lastMomentsV);
+                stepCountSnapshot = session.getStepCount();
+            }
+            lastProcessedTokens = processedTokensTotal;
             activeSession = null;
         } catch (RuntimeException e) {
             activeSession = null;
@@ -672,7 +761,7 @@ public class GpuTrainingAdapter {
 
     /** Processes one effective-batch chunk (streaming): forward/backward + optimizer step. */
     private int processGpuChunk(List<TrainingSample> chunk, GpuTrainingEngine.Session session,
-                                GpuTrainingEngine.Session.Timings timings, int optStep, int warmupSteps,
+                                GpuTrainingEngine.Session.Timings timings, int optStep, int streamingTotalSteps,
                                 TrainingController controller, int epoch, int epochs, double[] epochAcc) {
         long windowTokens = 0;
         for (TrainingSample s : chunk) {
@@ -685,7 +774,14 @@ public class GpuTrainingAdapter {
             return optStep;
         }
         optStep++;
-        float lr = computeScheduledLr(optStep, Math.max(1, optStep), warmupSteps) * lrMultiplier;
+        // Before the horizon is calibrated (first executed epoch) use the configured
+        // initial LR; afterwards decay over the calibrated horizon. The previous form
+        // computeScheduledLr(step, step, 1) always produced progress=1.0 and pinned
+        // every optimizer step to minLr (defect D1).
+        float baseLr = streamingTotalSteps > 0
+                ? computeScheduledLr(optStep, streamingTotalSteps, 0)
+                : initialLr;
+        float lr = baseLr * lrMultiplier;
         session.setLearningRate(lr);
         currentLr = lr;
 
@@ -704,6 +800,7 @@ public class GpuTrainingAdapter {
         session.optimizerStep();
         optimizerNanos += (System.nanoTime() - o0);
         optimizerStepsExecuted++;
+        captureGradientTelemetry(session);
 
         processedTokensTotal += windowTokens;
         lastProcessedTokens = processedTokensTotal;
@@ -713,17 +810,21 @@ public class GpuTrainingAdapter {
         // Per-step progress notification. The streaming path previously fired only
         // onEpochCompleted, which left the runtime heap-pressure gate (and per-step
         // telemetry / mid-epoch checkpointing) blind to mid-epoch heap growth — the
-        // December-8 OOM root cause. totalSteps is 0 here (streaming measures, does not
-        // precompute); listeners tolerate it and the pressure gate only needs currentStep.
+        // December-8 OOM root cause. totalSteps is the calibrated streaming horizon
+        // (0 until the first epoch completes, which listeners tolerate).
         double avgWindowLoss = windowTokens > 0 ? windowLoss / windowTokens : 0.0;
         for (EvoLlmTrainer.ProgressListener listener : progressListeners) {
-            listener.onProgressMetrics(epoch, epochs, optStep, 0,
+            listener.onProgressMetrics(epoch, epochs, optStep, streamingTotalSteps,
                     processedTokensTotal, 0L, 0.0, 0.0, 0.0, avgWindowLoss, lr);
         }
         return optStep;
     }
 
     private void resetRunState() {
+        streamingPlannedSteps = 0;
+        lastGradNorm = 0.0f;
+        lastClipThreshold = 0.0f;
+        clippedStepCount = 0L;
         lossHistory.clear();
         lastFailureReason = null;
         lastFailureWasOom = false;
@@ -876,6 +977,7 @@ public class GpuTrainingAdapter {
                     session.optimizerStep();
                     optimizerNanos += (System.nanoTime() - o0);
                     optimizerStepsExecuted++;
+                    captureGradientTelemetry(session);
 
                     epochTotalLoss += windowLoss;
                     epochValidTokens += windowTokens;

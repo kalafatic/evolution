@@ -305,3 +305,39 @@ Status vocabulary: **PASS**, **PARTIAL**, **FAIL**, **BLOCKED**, **NOT_IMPLEMENT
 | Test | `StreamingTrainingDataTest` 7/7; `ForgeForensicTrainingAuditTest` 22/22; `ForgeWorkflowE2ETest` 1/1; full regression 200/200 |
 | Evidence | Checkpoint capture now records current step/moments; `countWindows()` makes the workload estimate exact; winner duration is measured; validation wording distinguishes numerical/structural from semantic; automatic `git add .` removed |
 | Limitation | EVO-CUDA throughput remains poor (~3.8k tok/s for 17.4M params); semantic model quality is NOT_VERIFIED; the chat-layer summary template mismatch is cosmetic and open. |
+
+## A34 — Export of the trained model (root cause of the incoherent 19h run)
+
+| Field | Value |
+|---|---|
+| Status | PASS (defect fixed and regression-tested) |
+| Test | `ForgeGpuStreamingWeightUpdateTest` 1/1; `ForgeArtifactParityDiagnosticTest` 1/1; code trace of `GpuTrainingAdapter.train(Iterable, ...)` |
+| Evidence | Streaming GPU training previously left the host model at the pre-refinement candidate; the artifact's independent NLL was 5.95 vs the device validation 3.31 and the candidate screening 6.05. The streaming path now downloads/restores best weights; host weight delta 0.0153 after one run (0 before) |
+| Limitation | The already-exported 19h artifact remains the candidate; the refined weights were never persisted and cannot be recovered. |
+
+## A35 — Publication parity and semantic gates
+
+| Field | Value |
+|---|---|
+| Status | PASS |
+| Test | Export-parity gate in `LLMDarwinEngine`; `ForgeSemanticGateTest` 3/3 |
+| Evidence | The reloaded `.evo` is compared tensor-by-tensor against the trained host model; mismatch forces FAILED and blocks the `evo` alias. A 4-gram loop detector rejects the exact phrase-cycle observed in the failed run; coherent prose passes |
+| Limitation | Structural gates only; no semantic quality score is fabricated. The semantics of a genuinely poor model remain a human/benchmark decision. |
+
+## A36 — Controlled language learning (grammar generalization)
+
+| Field | Value |
+|---|---|
+| Status | PASS |
+| Test | `ForgeTemplatedGrammarAcceptanceTest` 1/1; `SyntheticLearningAndGenerationAuditTest` 6/6; `MinimalLanguageLearningTest` 1/1 |
+| Evidence | Disjoint templated corpus (216 sentences, unseen test combinations): train 0.642, val 0.670, test **0.688** vs unigram 3.12; greedy grammar **20/20** on unseen subject-verb combinations. Synthetic overfit reproduces ≥50% of document tokens and KV-cache inference matches full forward |
+| Limitation | Small controlled corpus; this proves the baseline learns syntax, not production-scale domain quality. |
+
+## A37 — Production-scale refined model semantic quality
+
+| Field | Value |
+|---|---|
+| Status | NOT_VERIFIED (refined weights lost) |
+| Test | Independent NLL on the exported artifact (`ForgeHeldOutLossDiagnosticTest`) |
+| Evidence | The exported artifact is the pre-refinement candidate (NLL 5.95, top-1 14.3%); its generation is a phrase loop rejected by the new gate. The refined device model (val 3.31) was never saved |
+| Limitation | Establishing production-scale coherent generation requires a new, properly exported training run; not performed without approval. The existing `evo` alias still points to the bad candidate and was not replaced. |
