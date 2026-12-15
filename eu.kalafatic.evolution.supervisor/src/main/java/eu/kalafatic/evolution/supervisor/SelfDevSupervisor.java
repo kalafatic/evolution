@@ -6,8 +6,14 @@ import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
 
+import eu.kalafatic.evolution.supervisor.selfdev.DeploymentLifecycle;
+import eu.kalafatic.evolution.supervisor.selfdev.RepositoryIdentity;
+import eu.kalafatic.evolution.supervisor.selfdev.SelfDevSessionEngine;
 import eu.kalafatic.evolution.supervisor.selfdev.SelfDevSessionManager;
+import eu.kalafatic.evolution.supervisor.selfdev.SupervisorDeployment;
 import eu.kalafatic.evolution.supervisor.selfdev.SupervisorDevelopmentLifecycle;
+import eu.kalafatic.evolution.supervisor.selfdev.TeipDelivery;
+import eu.kalafatic.evolution.supervisor.selfdev.TeipEvoPlanner;
 import eu.kalafatic.evolution.supervisor.selfdev.TeipTaskClient;
 
 /**
@@ -30,6 +36,7 @@ public class SelfDevSupervisor {
     private final File activeTaskFile;
     private volatile SupervisorDevelopmentLifecycle developmentLifecycle;
     private final SelfDevSessionManager sessionManager;
+    private final SelfDevSessionEngine.BuildRunner sessionBuildRunner;
 
     public SelfDevSupervisor(File baseDir) {
         this(baseDir, null, null);
@@ -69,12 +76,35 @@ public class SelfDevSupervisor {
 
         // Persistent SELF-DEV sessions: recover durable state without starting any
         // iteration. Commands are served by this manager.
-        this.sessionManager = sessionManager != null ? sessionManager
-                : new SelfDevSessionManager(baseDir,
-                        (workspace, taskId, timeoutSeconds) -> runner.runSupervisorBuild(workspace,
-                                new File(workspace.getParentFile(), "logs"), taskId, timeoutSeconds),
-                        new TeipTaskClient());
+        this.sessionBuildRunner = (workspace, taskId, timeoutSeconds) ->
+                runner.runSupervisorBuild(workspace,
+                        new File(workspace.getParentFile(), "logs"), taskId, timeoutSeconds);
+        if (sessionManager != null) {
+            this.sessionManager = sessionManager;
+        } else {
+            TeipDelivery delivery = new TeipTaskClient();
+            TeipEvoPlanner planner = new TeipEvoPlanner(delivery);
+            this.sessionManager = new SelfDevSessionManager(baseDir,
+                    RepositoryIdentity.configuredSourceRepository(), sessionBuildRunner,
+                    delivery, planner, deploymentLifecycle());
+        }
         this.sessionManager.recoverOnStartup();
+    }
+
+    /**
+     * The production Supervisor owns the stop/build/deploy/start/verify cycle.
+     * It can be disabled explicitly for tests or environments that do not build a
+     * deployable EVO product.
+     */
+    private DeploymentLifecycle deploymentLifecycle() {
+        if (!Boolean.parseBoolean(System.getProperty("evo.selfdev.deployment", "true"))) {
+            return null;
+        }
+        String token = System.getProperty("evo.teip.auth.token");
+        if (token == null || token.isBlank()) {
+            token = System.getenv("EVO_TEIP_AUTH_TOKEN");
+        }
+        return new SupervisorDeployment(baseDir, runner, sessionBuildRunner, token);
     }
 
     public SupervisorState getState() {

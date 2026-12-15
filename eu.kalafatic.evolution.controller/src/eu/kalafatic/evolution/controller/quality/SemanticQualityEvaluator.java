@@ -144,6 +144,21 @@ public final class SemanticQualityEvaluator {
      * come from held-out data, never from the training text that produced the model.
      */
     public static Report evaluate(String generated, String reference) {
+        return evaluate(generated, reference, false);
+    }
+
+    /**
+     * Evaluates a single generated continuation, optionally allowing the continuation to be
+     * cut off by a generation token cap ({@code truncatedEnding=true}).
+     *
+     * <p>A fixed-cap generation cannot always reach a sentence boundary (math/LaTeX or long
+     * sentences routinely exceed the cap); penalising that as a semantic failure measures the
+     * evaluator's cap, not the model. When the caller knows generation stopped at the cap,
+     * pass {@code truncatedEnding=true} so the sentence-boundary criterion is not treated as
+     * a failure. All other checks (word shape, function-word rate, repetition, topical
+     * overlap with the reference) remain mandatory.</p>
+     */
+    public static Report evaluate(String generated, String reference, boolean truncatedEnding) {
         List<String> reasons = new ArrayList<>();
         List<String> genTokens = tokens(generated);
         List<String> refTokens = tokens(reference);
@@ -177,7 +192,7 @@ public final class SemanticQualityEvaluator {
                     "repetitive output: %.0f%% of trigrams repeat (max %.0f%%)",
                     repetition * 100.0, MAX_REPETITION_RATIO * 100.0));
         }
-        if (!endsWithSentencePunctuation(generated)) {
+        if (!truncatedEnding && !endsWithSentencePunctuation(generated)) {
             reasons.add("continuation does not reach a sentence boundary");
         }
 
@@ -218,17 +233,28 @@ public final class SemanticQualityEvaluator {
      * evidence for acceptance.</p>
      */
     public static SetReport evaluateSet(List<String> generated, List<String> references) {
+        return evaluateSet(generated, references, null);
+    }
+
+    /**
+     * Set evaluation with per-case truncation flags ({@code null} = no case was truncated).
+     * See {@link #evaluate(String, String, boolean)}.
+     */
+    public static SetReport evaluateSet(List<String> generated, List<String> references,
+                                        List<Boolean> truncatedEndingFlags) {
         List<String> reasons = new ArrayList<>();
         List<Report> reports = new ArrayList<>();
         if (generated == null || references == null || generated.size() != references.size()
-                || generated.isEmpty()) {
+                || generated.isEmpty()
+                || (truncatedEndingFlags != null && truncatedEndingFlags.size() != generated.size())) {
             reasons.add("generated/reference sets are missing or mismatched");
             return new SetReport(reports, Status.NOT_VERIFIED, reasons);
         }
         boolean anyFailed = false;
         int verified = 0;
         for (int i = 0; i < generated.size(); i++) {
-            Report r = evaluate(generated.get(i), references.get(i));
+            boolean truncated = truncatedEndingFlags != null && Boolean.TRUE.equals(truncatedEndingFlags.get(i));
+            Report r = evaluate(generated.get(i), references.get(i), truncated);
             reports.add(r);
             if (r.status == Status.FAILED) {
                 anyFailed = true;

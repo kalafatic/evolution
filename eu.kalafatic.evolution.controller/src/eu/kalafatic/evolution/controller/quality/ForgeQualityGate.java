@@ -83,6 +83,18 @@ public final class ForgeQualityGate {
         return verdict == Verdict.FAILED;
     }
 
+    /**
+     * Human/telemetry label for the semantic stage: VERIFIED, FAILED (demonstrated semantic
+     * failure), or NOT_VERIFIED (missing/insufficient evidence). Avoids reporting a failed
+     * semantic gate as "NOT_VERIFIED".
+     */
+    public String summaryLabel() {
+        if (passed(State.SEMANTIC_QUALITY_VERIFIED)) {
+            return "VERIFIED";
+        }
+        return isQualityFailed() ? "FAILED" : "NOT_VERIFIED";
+    }
+
     public Verdict getVerdict() {
         return verdict;
     }

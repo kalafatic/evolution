@@ -75,6 +75,9 @@ public class ModeRecognizer {
 		if (isDarwinMode(context)) {
 			return PlatformType.DARWIN_MODE;
 		}
+		if (isAnalysisOnly(context)) {
+			return PlatformType.SIMPLE_CHAT;
+		}
 		if (intentResult != null && intentResult.getReasoning() != null) {
 			String reasoning = intentResult.getReasoning().toLowerCase();
 			if (reasoning.contains("reconstruct intent") || reasoning.contains("discover intent")
@@ -121,6 +124,9 @@ public class ModeRecognizer {
 		}
 		if (isDarwinMode(context)) {
 			return PlatformType.DARWIN_MODE;
+		}
+		if (isAnalysisOnly(context)) {
+			return PlatformType.SIMPLE_CHAT;
 		}
 		if (isCoding(context)) {
 			return PlatformType.ASSISTED_CODING;
@@ -184,7 +190,29 @@ public class ModeRecognizer {
 	 */
 	public static boolean isForcedTechnicalMode(TaskContext context) {
 		if (context == null) return false;
-		return isDreamMode(context) || isForgeMode(context) || isDeveloperMode(context) || isSelfDevMode(context) || isMediatedMode(context) || isIntentMode(context) || isMutationMode(context) || isDarwinMode(context);
+		return isDreamMode(context) || isForgeMode(context) || isDeveloperMode(context) || isSelfDevMode(context) || isMediatedMode(context) || isIntentMode(context) || isMutationMode(context) || isDarwinMode(context) || isAnalysisOnly(context);
+	}
+
+	/**
+	 * Read-only analysis/planning requests (TEIP PROJECT_ANALYSIS) must never
+	 * enter a coding/Darwin engine that owns Git or mutates the workspace. The
+	 * Supervisor owns the decision and any change.
+	 */
+	public static boolean isAnalysisOnly(TaskContext context) {
+		if (context == null) return false;
+		try {
+			if (Boolean.TRUE.equals(context.getMetadata().get("analysisOnly"))) {
+				return true;
+			}
+		} catch (Throwable ignored) {
+		}
+		try {
+			return context.getOrchestrationState() != null
+					&& Boolean.TRUE.equals(context.getOrchestrationState()
+							.getMetadata().get("analysisOnly"));
+		} catch (Throwable t) {
+			return false;
+		}
 	}
 
 	public boolean isChatMode(TaskContext context) {

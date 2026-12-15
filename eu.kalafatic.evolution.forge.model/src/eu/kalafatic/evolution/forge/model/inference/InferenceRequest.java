@@ -16,6 +16,10 @@ public class InferenceRequest {
     private final float presencePenalty;
     private final Set<Integer> stopTokenIds;
     private final java.util.concurrent.atomic.AtomicBoolean cancellationFlag;
+    /** Optional RNG seed for reproducible sampling; {@code null} keeps the default RNG. */
+    private final Long seed;
+    /** Optional wall-clock budget for generation in milliseconds; 0 disables the timeout. */
+    private final long timeoutMs;
 
     private InferenceRequest(Builder builder) {
         this.prompt = builder.prompt;
@@ -29,6 +33,8 @@ public class InferenceRequest {
         this.presencePenalty = builder.presencePenalty;
         this.stopTokenIds = Collections.unmodifiableSet(new HashSet<>(builder.stopTokenIds));
         this.cancellationFlag = builder.cancellationFlag != null ? builder.cancellationFlag : new java.util.concurrent.atomic.AtomicBoolean(false);
+        this.seed = builder.seed;
+        this.timeoutMs = Math.max(0L, builder.timeoutMs);
     }
 
     public String getPrompt() {
@@ -83,6 +89,16 @@ public class InferenceRequest {
         return cancellationFlag.get();
     }
 
+    /** Optional sampling seed; {@code null} means nondeterministic sampling. */
+    public Long getSeed() {
+        return seed;
+    }
+
+    /** Generation wall-clock budget in milliseconds; 0 disables it. */
+    public long getTimeoutMs() {
+        return timeoutMs;
+    }
+
     public static Builder builder() {
         return new Builder();
     }
@@ -99,6 +115,8 @@ public class InferenceRequest {
         private float presencePenalty = 0.0f;
         private Set<Integer> stopTokenIds = new HashSet<>();
         private java.util.concurrent.atomic.AtomicBoolean cancellationFlag;
+        private Long seed;
+        private long timeoutMs = 0L;
 
         public Builder prompt(String prompt) {
             this.prompt = prompt != null ? prompt : "";
@@ -107,6 +125,18 @@ public class InferenceRequest {
 
         public Builder inputIds(int[] inputIds) {
             this.inputIds = inputIds != null ? inputIds : new int[0];
+            return this;
+        }
+
+        /** Fixed sampling seed for reproducible sampled generation. */
+        public Builder seed(long seed) {
+            this.seed = seed;
+            return this;
+        }
+
+        /** Wall-clock generation budget in milliseconds; 0 disables it. */
+        public Builder timeoutMs(long timeoutMs) {
+            this.timeoutMs = timeoutMs;
             return this;
         }
 

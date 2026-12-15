@@ -49,14 +49,7 @@ public class ToolFactory {
         try {
             eu.kalafatic.evolution.controller.harness.ConnectedApplicationRegistry registry =
                     eu.kalafatic.evolution.controller.harness.ConnectedApplicationRegistry.getInstance();
-            registry.registerAdapter(new eu.kalafatic.evolution.controller.harness.OpenCodeCodingHarnessAdapter());
-            registry.registerAdapter(new eu.kalafatic.evolution.controller.harness.DStudioCodingHarnessAdapter());
-            // Phase 6: DCode is the default family coding harness.
-            registry.registerAdapter(new eu.kalafatic.evolution.controller.harness.DCodeCodingHarnessAdapter());
-            if (registry.getSelectedApplicationId().isEmpty()) {
-                registry.selectApplication(
-                        eu.kalafatic.evolution.controller.harness.DCodeCodingHarnessAdapter.APPLICATION_ID);
-            }
+            registry.registerBuiltInAdapters();
         } catch (Throwable ignored) {}
     }
 

@@ -75,6 +75,19 @@ public final class ForgeAutoConfigurator {
          * AUTO-selected architecture without change. The configuration identity is preserved
          * in the rationale for provenance.
          */
+        /**
+         * Returns a copy of this configuration with a different epoch count (used when an
+         * explicit user epoch override must be propagated into AUTO candidate generation and
+         * final refinement, which otherwise keep the AUTO-derived epoch count).
+         */
+        public Config withEpochs(int newEpochs) {
+            if (newEpochs == this.epochs) {
+                return this;
+            }
+            return new Config(vocabSize, dModel, numHeads, numBlocks, dff, maxSeqLen, newEpochs,
+                    paramCount, rationale + " [userEpochOverride=" + newEpochs + "]");
+        }
+
         public static Config fromTrainingConfiguration(
                 eu.kalafatic.evolution.forge.controller.service.sizing.TrainingConfiguration tc) {
             return new Config(tc.vocabSize, tc.dModel, tc.numHeads, tc.numBlocks, tc.dff,

@@ -39,7 +39,50 @@ public final class NaturalLanguageQualityMetrics {
             "toy", "robot", "train", "bike", "horse", "duck", "frog", "fish", "milk", "cake",
             "soup", "needle", "shirt", "window", "door", "lake", "river", "forest", "mountain"));
 
+    /** Colour attributes tracked for attribute preservation. */
+    public static final Set<String> COLORS = new HashSet<>(Arrays.asList(
+            "red", "blue", "green", "brown", "black", "white", "yellow", "pink", "purple",
+            "orange", "grey", "gray", "gold", "silver"));
+
+    /** Size/quantity attributes tracked for attribute preservation. */
+    public static final Set<String> SIZES = new HashSet<>(Arrays.asList(
+            "big", "small", "little", "tiny", "large", "huge", "short", "tall", "long", "old",
+            "young", "new", "two", "three", "four", "five", "many"));
+
+    /** Common English verbs used to judge whether a continuation continues an action. */
+    public static final Set<String> COMMON_VERBS = new HashSet<>(Arrays.asList(
+            "go", "went", "goes", "play", "played", "see", "saw", "seen", "look", "looked",
+            "want", "wanted", "find", "found", "make", "made", "take", "took", "get", "got",
+            "run", "ran", "walk", "walked", "help", "helped", "smile", "smiled", "say", "said",
+            "tell", "told", "give", "gave", "put", "eat", "ate", "drink", "drank", "sleep",
+            "slept", "jump", "jumped", "fly", "flew", "swim", "swam", "open", "opened", "close",
+            "closed", "carry", "carried", "share", "shared", "fix", "fixed", "build", "built",
+            "write", "wrote", "read", "sing", "sang", "dance", "danced", "draw", "drew", "learn",
+            "learned", "teach", "taught", "try", "tried", "start", "started", "stop", "stopped",
+            "laugh", "laughed", "cry", "cried", "hug", "hugged", "love", "loved", "like", "liked"));
+
     private NaturalLanguageQualityMetrics() {
+    }
+
+    /** Attribute words (colour and size) present in the text. */
+    public static Set<String> attributesIn(String text) {
+        Set<String> out = new LinkedHashSet<>();
+        for (String t : words(text)) {
+            if (COLORS.contains(t) || SIZES.contains(t)) {
+                out.add(t);
+            }
+        }
+        return out;
+    }
+
+    /** True when the continuation contains a common verb. */
+    public static boolean containsVerb(String text) {
+        for (String t : words(text)) {
+            if (COMMON_VERBS.contains(t)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public static List<String> words(String text) {

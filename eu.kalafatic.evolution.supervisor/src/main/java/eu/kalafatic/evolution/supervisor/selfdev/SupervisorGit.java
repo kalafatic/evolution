@@ -150,6 +150,70 @@ public final class SupervisorGit {
     }
 
     /** Changed paths derived from porcelain status (rename/copy old and new paths included). */
+    /**
+     * Session-local generated artifacts that must not contaminate the
+     * implementation diff or an accepted commit. Written to the clone's
+     * {@code .git/info/exclude} (never to the source repository and never to a
+     * committed .gitignore). Only known generated/scratch outputs are listed.
+     */
+    private static final List<String> SESSION_GENERATED_EXCLUDES = List.of(
+            "# EVO SELF-DEV generated artifacts (session-local exclude)",
+            ".tycho-consumer-pom.xml",
+            "smoke-output.txt");
+
+    /**
+     * Ensures the session clone's local Git excludes cover known generated
+     * artifacts (Tycho consumer POMs, agent smoke output). Idempotent.
+     */
+    public void ensureSessionExcludes(File cloneDir) {
+        if (cloneDir == null) {
+            return;
+        }
+        File gitDir = new File(cloneDir, ".git");
+        if (!gitDir.isDirectory()) {
+            return;
+        }
+        File infoDir = new File(gitDir, "info");
+        File exclude = new File(infoDir, "exclude");
+        try {
+            Files.createDirectories(infoDir.toPath());
+            String existing = exclude.isFile()
+                    ? Files.readString(exclude.toPath(), java.nio.charset.StandardCharsets.UTF_8)
+                    : "";
+            StringBuilder additions = new StringBuilder();
+            for (String line : SESSION_GENERATED_EXCLUDES) {
+                if (line.startsWith("#")) {
+                    if (!existing.contains(line)
+                            && !(additions.length() > 0 && additions.toString().contains(line))) {
+                        additions.append(line).append('\n');
+                    }
+                } else if (!existing.contains(line) && !additions.toString().contains(line)) {
+                    additions.append(line).append('\n');
+                }
+            }
+            if (additions.length() > 0) {
+                String prefix = existing.isEmpty() || existing.endsWith("\n") ? "" : "\n";
+                Files.writeString(exclude.toPath(), existing + prefix + additions,
+                        java.nio.charset.StandardCharsets.UTF_8);
+            }
+        } catch (Exception e) {
+            // Exclusion is a hygiene safeguard; failure must not break the session.
+            System.err.println("[SELF-DEV][GIT] Could not write session excludes: "
+                    + e.getMessage());
+        }
+    }
+
+    /**
+     * Removes Git-ignored generated state from the session clone before a fresh
+     * verification build (test databases, readiness markers, previous target/,
+     * Tycho consumer POMs, agent scratch output). Tracked files and untracked
+     * non-ignored source changes are preserved: this uses {@code -X}, not
+     * {@code -x}.
+     */
+    public GitResult cleanIgnored(File repo) {
+        return executeInWorkspace(repo, List.of("clean", "-fdX"), DEFAULT_TIMEOUT_SECONDS);
+    }
+
     public List<String> changedPaths(File repo) {
         return statusLines(repo, true);
     }

@@ -1,8 +1,13 @@
 package eu.kalafatic.evolution.controller.orchestration.selfdev;
 
 import eu.kalafatic.evolution.controller.orchestration.AiService;
+import eu.kalafatic.evolution.controller.orchestration.IterationManager;
+import eu.kalafatic.evolution.controller.orchestration.OrchestratorResponse;
 import eu.kalafatic.evolution.controller.orchestration.PlatformType;
+import eu.kalafatic.evolution.controller.orchestration.ResultType;
 import eu.kalafatic.evolution.controller.orchestration.TaskContext;
+import eu.kalafatic.evolution.controller.orchestration.TaskRequest;
+import eu.kalafatic.evolution.controller.orchestration.intent.EvolutionAssessment;
 
 /**
  * Chat Engine implementation. Inherits all core evolutionary loop
@@ -13,6 +18,51 @@ public class ChatEngine extends ADarwinEngine {
 	public ChatEngine(TaskContext context, IterationMemoryService memoryService,
 			SystemStateSignalProvider stateProvider) {
 		super(context, memoryService, stateProvider, PlatformType.SIMPLE_CHAT);
+	}
+
+	/**
+	 * The authoritative kernel entry point. For read-only analysis this must not
+	 * delegate to the inherited evolutionary loop (which initializes Git and
+	 * explores variants). The Supervisor requested a proposal, not an iteration.
+	 */
+	@Override
+	public OrchestratorResponse orchestrateEvolution(TaskRequest taskRequest,
+			IterationManager iterationManager) throws Exception {
+		if (Boolean.TRUE.equals(context.getMetadata().get("analysisOnly"))
+				|| Boolean.TRUE.equals(context.getMetadata().get("readOnly"))) {
+			return evolve(taskRequest == null ? "" : taskRequest.getPrompt(),
+					iterationManager, null);
+		}
+		return super.orchestrateEvolution(taskRequest, iterationManager);
+	}
+
+	/**
+	 * Read-only analysis/planning must not run the inherited Darwin/Git
+	 * orchestration. The Supervisor asks for a proposal; it owns Git and the
+	 * decision. A direct bounded LLM request is the correct execution for this
+	 * mode, not an evolutionary iteration.
+	 */
+	@Override
+	public OrchestratorResponse evolve(String request, IterationManager iterationManager,
+			EvolutionAssessment initialAssessment) throws Exception {
+		if (Boolean.TRUE.equals(context.getMetadata().get("analysisOnly"))
+				|| Boolean.TRUE.equals(context.getMetadata().get("readOnly"))) {
+			context.log("[CHAT][ANALYSIS] Read-only analysis request; bypassing Darwin/Git orchestration.");
+			eu.kalafatic.evolution.controller.orchestration.llm.LlmResponse llm =
+					aiService.sendLlmRequest(context.getOrchestrator(), request, 0.2f,
+							null, context, null);
+			String answer = llm != null ? llm.getFinalContent() : "";
+			OrchestratorResponse response = new OrchestratorResponse();
+			response.setResultType(ResultType.CHAT);
+			response.setSummary(answer);
+			response.setContent(answer);
+			if (llm != null && llm.getInferenceProvenance() != null) {
+				context.getOrchestrationState().getMetadata()
+						.put("currentInferenceProvenance", llm.getInferenceProvenance());
+			}
+			return response;
+		}
+		return super.evolve(request, iterationManager, initialAssessment);
 	}
 
 	@Override

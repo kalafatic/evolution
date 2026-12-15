@@ -172,6 +172,13 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			return maxSeqLen;
 		}
 
+		/** Returns a defensive copy of this configuration with a different sampling temperature. */
+		public LlmConfig withTemperature(float newTemperature) {
+			LlmConfig copy = copyConfig(this);
+			copy.temperature = newTemperature;
+			return copy;
+		}
+
 		@Override
 		public String toString() {
 			return String.format(
@@ -813,6 +820,10 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		MarkdownCleaner cleaner = new MarkdownCleaner();
 		String cleanCorpus = cleaner.clean(corpusSample);
 		corpusSample = null; // release the accumulated buffer
+		// Capture the tokenizer sample size BEFORE cleanCorpus is released prior to
+		// refinement; training-report.json used cleanCorpus.length() afterwards, which
+		// threw a NullPointerException and silently lost the whole report.
+		final int tokenizerSampleChars = cleanCorpus.length();
 		final int cleanCorpusChars = (int) Math.min(Integer.MAX_VALUE, totalCorpusChars);
 
 		// Bounded strided screening subset (representative coverage, deterministic). The
@@ -973,6 +984,15 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		if (resolvedEpochs != pEpochs) {
 			pEpochs = resolvedEpochs;
 			userEpochOverride = true;
+		}
+		// Propagate an explicit user epoch override into the AUTO configuration. Previously
+		// pEpochs (and the log line) showed the override, while candidate generation and the
+		// final refinement still used autoConfig.epochs, silently ignoring the user's budget.
+		if (autoConfig != null && userEpochOverride && autoConfig.epochs != pEpochs) {
+			int autoEpochsBefore = autoConfig.epochs;
+			autoConfig = applyEpochOverride(autoConfig, true, pEpochs);
+			context.log("[FORGE][AUTO] Explicit epoch override applied: " + autoEpochsBefore
+					+ " -> " + autoConfig.epochs + " epoch(s)");
 		}
 		if (autoConfig == null && uiState.has("epochs") && uiState.optInt("epochs", -1) > 0
 				&& !userEpochOverride) {
@@ -2342,9 +2362,13 @@ public class LLMDarwinEngine extends ADarwinEngine {
 						"What is a transformer model?"
 				};
 				boolean generationPass = true;
+				// Quality validation uses a low sampling temperature (matching the Modelfile
+				// default) rather than the exploration temperature (1.18); high-temperature
+				// sampling makes structural validation of a small base LM noisy and misleading.
+				LlmConfig validationConfig = overallWinner.config.withTemperature(0.2f);
 				for (String prompt : validationPrompts) {
 					String validationResponse = queryOllama(ollamaUrl, dynamicModelName, prompt,
-							overallWinner.config);
+							validationConfig);
 					context.log("[FORGE] Custom EVO Model Response: " + safePreview(validationResponse.trim(), 500));
 					OutputAssessment assessment = assessOutput(validationResponse);
 					if (!assessment.pass) {
@@ -2403,19 +2427,27 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		// the step that distinguishes structurally valid output from a model that has actually
 		// learned to continue held-out language.
 		eu.kalafatic.evolution.controller.quality.SemanticQualityEvaluator.SetReport semanticSet = null;
+		final java.util.List<String> semanticTerminationReasons = new ArrayList<>();
 		try {
 			if (winningModel != null && finalTokenizer != null && refineValSource != null) {
 				java.util.List<String> semanticGenerations = new ArrayList<>();
 				java.util.List<String> semanticReferences = new ArrayList<>();
+				java.util.List<Boolean> semanticTruncated = new ArrayList<>();
 				int semanticCases = 0;
+				final int SEMANTIC_PROMPT_TOKENS = 96;
+				final int SEMANTIC_GEN_TOKENS = 32;
 				for (eu.kalafatic.evolution.forge.data.api.TrainingSample s : refineValSource) {
 					if (semanticCases >= 12) break;
 					if (s == null || s.inputIds == null || s.inputIds.length < 24 || s.labels == null) continue;
 					int len = s.inputIds.length;
-					int cut = Math.min(96, Math.max(8, len / 2));
+					int cut = Math.min(SEMANTIC_PROMPT_TOKENS, Math.max(8, len / 2));
 					int[] promptIds = java.util.Arrays.copyOfRange(s.inputIds, 0, cut);
+					// Alignment: labels[i] is the next-token target for input position i, so the
+					// first token produced after the prompt [0..cut) is labels[cut-1]. The old
+					// reference started at labels[cut], skipping that first predicted token.
 					java.util.List<Integer> refIds = new ArrayList<>();
-					for (int i = cut; i < len && i < cut + 32; i++) {
+					int refStart = cut - 1;
+					for (int i = refStart; i < len && i < refStart + SEMANTIC_GEN_TOKENS; i++) {
 						refIds.add(s.labels[i]);
 					}
 					String reference = finalTokenizer.decode(refIds);
@@ -2423,14 +2455,29 @@ public class LLMDarwinEngine extends ADarwinEngine {
 							new eu.kalafatic.evolution.forge.model.inference.ReferenceEvoInferenceEngine()
 									.generate(winningModel,
 											eu.kalafatic.evolution.forge.model.inference.InferenceRequest.builder()
-													.inputIds(promptIds).maxTokens(32)
+													.inputIds(promptIds).maxTokens(SEMANTIC_GEN_TOKENS)
 													.temperature(0.0f).topP(1.0f).topK(0).repeatPenalty(1.0f).build(),
 											finalTokenizer);
-					String generated = semanticResult != null && semanticResult.getGeneratedText() != null
+					if (semanticResult == null) {
+						context.log("[FORGE][SEMANTIC] case skipped: null generation result");
+						continue;
+					}
+					// Cancelled / timed-out / errored generations are NOT valid semantic evidence
+					// (B1). Only genuine maximum-token truncation qualifies for the
+					// missing-terminal-punctuation exemption.
+					if (!semanticResult.isSemanticEvidenceEligible()) {
+						context.log("[FORGE][SEMANTIC] case skipped: ineligible termination reason "
+								+ semanticResult.getTerminationReason());
+						continue;
+					}
+					String generated = semanticResult.getGeneratedText() != null
 							? semanticResult.getGeneratedText().trim() : "";
 					if (generated.isEmpty() || reference == null || reference.trim().isEmpty()) continue;
+					boolean truncated = semanticResult.isTruncation();
 					semanticGenerations.add(generated);
 					semanticReferences.add(reference.trim());
+					semanticTruncated.add(truncated);
+					semanticTerminationReasons.add(semanticResult.getTerminationReason().name());
 					semanticCases++;
 				}
 				// A handful of lucky completions must never approve a model: semantic
@@ -2439,9 +2486,10 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				final int MIN_SEMANTIC_CASES = 6;
 				if (semanticCases >= MIN_SEMANTIC_CASES) {
 					semanticSet = eu.kalafatic.evolution.controller.quality.SemanticQualityEvaluator
-							.evaluateSet(semanticGenerations, semanticReferences);
+							.evaluateSet(semanticGenerations, semanticReferences, semanticTruncated);
 					context.log("[FORGE][SEMANTIC] " + semanticCases + " held-out continuations -> "
-							+ semanticSet.status + " (" + semanticSet.reasons + ")");
+							+ semanticSet.status + " (terminations=" + semanticTerminationReasons
+							+ ", " + semanticSet.reasons + ")");
 					for (int i = 0; i < Math.min(3, semanticGenerations.size()); i++) {
 						context.log("[FORGE][SEMANTIC] case " + (i + 1) + " generated: "
 								+ safePreview(semanticGenerations.get(i), 200));
@@ -2470,6 +2518,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		// production model. QUALITY_NOT_VERIFIED / FAILED / NOT_VALIDATED / ERROR
 		// candidates are retained for diagnostics but must not overwrite the 'evo'
 		// alias or the models-dir GGUF.
+		boolean published = false;
 		if (qualityGate.isPublicationApproved()) {
 			try {
 				Path finalModelfilePath = forgeOutputDir.toPath().resolve("Modelfile");
@@ -2483,6 +2532,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 					context.log("[FORGE] Copied forged GGUF and evo-native inference artifacts to controller lib/models directory.");
 				}
 				context.log("[FORGE] Evolved Ollama model registration complete!");
+				published = true;
 			} catch (Exception ex) {
 				context.log("[FORGE] Warning publishing model: " + ex.getMessage());
 			}
@@ -2491,6 +2541,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 					+ (validationFailureReasons.isEmpty() ? "" : ", reason=" + validationFailureReasons)
 					+ "). Artifacts retained for diagnostics; production 'evo' model left untouched.");
 		}
+		recordFinalQualityGate(activeExperimentId, qualityGate, published);
 
 		long totalForgingDurationMs = System.currentTimeMillis() - overallForgingStartTime;
 		context.log(String.format("[FORGE] Total sum time spent on forging: %s",
@@ -2570,7 +2621,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			JSONObject datasetJson = new JSONObject();
 			datasetJson.put("fingerprint", activeDatasetFingerprint == null ? JSONObject.NULL : activeDatasetFingerprint);
 			datasetJson.put("cleanCorpusChars", cleanCorpusChars);
-			datasetJson.put("tokenizerSampleChars", cleanCorpus.length());
+			datasetJson.put("tokenizerSampleChars", tokenizerSampleChars);
 			datasetJson.put("estimatedTokens", estimatedTokens);
 			reportJson.put("dataset", datasetJson);
 
@@ -2611,10 +2662,14 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				}
 				semanticJson.put("reasons", semanticReasons);
 				JSONArray perCase = new JSONArray();
-				for (eu.kalafatic.evolution.controller.quality.SemanticQualityEvaluator.Report r
-						: semanticSet.reports) {
+				for (int i = 0; i < semanticSet.reports.size(); i++) {
+					eu.kalafatic.evolution.controller.quality.SemanticQualityEvaluator.Report r =
+							semanticSet.reports.get(i);
 					JSONObject c = new JSONObject();
 					c.put("status", r.status.name());
+					if (i < semanticTerminationReasons.size()) {
+						c.put("terminationReason", semanticTerminationReasons.get(i));
+					}
 					c.put("tokens", r.tokens);
 					c.put("contentOverlap", r.contentOverlap);
 					c.put("bigramOverlap", r.bigramOverlap);
@@ -2676,9 +2731,8 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		summaryBuilder.append(String.format("- **Unigram Baseline:** %s\n",
 				Double.isFinite(unigramBaseline) ? String.format("%.4f", unigramBaseline) : "N/A"));
 		summaryBuilder.append(String.format("- **Validation:** %s\n", validationVerdict));
-		summaryBuilder.append("- **Semantic Quality:** "
-				+ (qualityGate.passed(eu.kalafatic.evolution.controller.quality.ForgeQualityGate.State.SEMANTIC_QUALITY_VERIFIED)
-						? "VERIFIED" : "NOT_VERIFIED")
+		String semanticLabel = qualityGate.summaryLabel();
+		summaryBuilder.append("- **Semantic Quality:** " + semanticLabel
 				+ " — publication " + (qualityGate.isPublicationApproved() ? "approved" : "blocked") + "\n");
 		if (!validationFailureReasons.isEmpty()) {
 			summaryBuilder.append(String.format("- **Validation Failure:** %s\n", validationFailureReasons));
@@ -2761,6 +2815,8 @@ public class LLMDarwinEngine extends ADarwinEngine {
 	 * resume identity.
 	 */
 	private String activeDatasetFingerprint = null;
+	/** Durable experiment id of the most recent AUTO search (null when none ran). */
+	private volatile String activeExperimentId = null;
 
 	private synchronized SimpleBPETokenizer getOrCreateCachedTokenizer(String corpus, int targetVocabSize, ForgeModelSource modelSource) {
 		if (cachedTokenizer != null && cachedTokenizerVocabSize == targetVocabSize && java.util.Objects.equals(cachedTokenizerCorpus, corpus)) {
@@ -2845,6 +2901,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		this.cachedEncodedCorpusTokens = null;
 		this.cachedCandidateSamples.clear();
 		this.activeDatasetFingerprint = null;
+		this.activeExperimentId = null;
 	}
 
 	private void recordCreatedFile(File file) {
@@ -3063,6 +3120,20 @@ public class LLMDarwinEngine extends ADarwinEngine {
 	 * @param autoConfigured whether AUTO sizing was used
 	 * @param uiState        session UI state
 	 */
+	/**
+	 * Applies an explicit user epoch override to the AUTO configuration so candidate search
+	 * and final refinement train for the configured number of epochs. Returns the input
+	 * configuration unchanged when there is no override.
+	 */
+	public static eu.kalafatic.evolution.forge.controller.service.impl.ForgeAutoConfigurator.Config
+			applyEpochOverride(eu.kalafatic.evolution.forge.controller.service.impl.ForgeAutoConfigurator.Config autoConfig,
+					boolean userEpochOverride, int resolvedEpochs) {
+		if (autoConfig == null || !userEpochOverride || autoConfig.epochs == resolvedEpochs) {
+			return autoConfig;
+		}
+		return autoConfig.withEpochs(resolvedEpochs);
+	}
+
 	public static int resolveEffectiveEpochs(int derivedEpochs, boolean autoConfigured, org.json.JSONObject uiState) {
 		int base = clampEpochs(derivedEpochs);
 		if (uiState == null) return base;
@@ -3542,6 +3613,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			baseConfigJson.put("epochs", autoConfig.epochs);
 			baseConfigJson.put("paramCount", autoConfig.paramCount);
 			experimentId = store.resumeOrCreateExperiment(datasetFingerprint, baseConfigJson);
+			this.activeExperimentId = experimentId;
 			context.log("[FORGE][SEARCH] Durable experiment " + experimentId
 					+ " (root=" + store.root() + ")");
 		} catch (Exception e) {
@@ -3569,7 +3641,11 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		CandidateResult winner = finishAutonomousSearch(configs, runner, weightSnapshots);
 		try {
 			if (winner != null) {
-				store.markExperimentComplete(expId, winner.config != null ? winner.config.toString() : null, "APPROVED", "NOT_PUBLISHED");
+				// Search completion is NOT a quality approval. The placeholder is overwritten
+				// by recordFinalQualityGate(...) with the authoritative gate verdict and the
+				// actual publication state after final validation/export.
+				store.markExperimentComplete(expId, winner.config != null ? winner.config.toString() : null,
+						"PENDING_FINAL_VALIDATION", "NOT_PUBLISHED");
 			} else {
 				store.markExperimentFailed(expId, "no usable candidate produced by autonomous search");
 			}
@@ -3610,6 +3686,27 @@ public class LLMDarwinEngine extends ADarwinEngine {
 	}
 
 	/** Resolves the durable experiments root under the workspace forge-output directory. */
+	/**
+	 * Overwrites the durable experiment metadata with the FINAL gate verdict and the actual
+	 * publication outcome. The search-completion placeholder is never a quality approval.
+	 */
+	private void recordFinalQualityGate(String experimentId,
+			eu.kalafatic.evolution.controller.quality.ForgeQualityGate gate, boolean published) {
+		if (experimentId == null || gate == null) {
+			return;
+		}
+		try {
+			ForgeExperimentStore store = new ForgeExperimentStore(resolveForgeExperimentsRoot());
+			store.markFinalQualityGate(experimentId, gate.getVerdict().name(),
+					published ? "PUBLISHED" : "NOT_PUBLISHED");
+			context.log("[FORGE][GATE] Experiment " + experimentId + " metadata updated: verdict="
+					+ gate.getVerdict().name() + " publicationState="
+					+ (published ? "PUBLISHED" : "NOT_PUBLISHED"));
+		} catch (Exception ex) {
+			context.log("[FORGE][GATE] Warning updating experiment metadata: " + ex.getMessage());
+		}
+	}
+
 	private Path resolveForgeExperimentsRoot() {
 		File workspaceDir;
 		String workspacePathStr = ProjectModelManager.getWorkspacePath();

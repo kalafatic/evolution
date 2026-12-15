@@ -38,6 +38,9 @@ import eu.kalafatic.evolution.controller.teip.dto.TeipExecutionStatusResponse;
 import eu.kalafatic.evolution.controller.teip.dto.TeipHealthResponse;
 import eu.kalafatic.evolution.controller.teip.store.TeipEventStore;
 import eu.kalafatic.evolution.controller.teip.store.TeipPersistenceStore;
+import eu.kalafatic.evolution.controller.providers.AiProviders;
+import eu.kalafatic.evolution.controller.providers.ProviderConfig;
+import eu.kalafatic.evolution.model.orchestration.AIProvider;
 import eu.kalafatic.evolution.model.orchestration.OrchestrationFactory;
 import eu.kalafatic.evolution.model.orchestration.Orchestrator;
 import eu.kalafatic.utils.log.Log;
@@ -391,7 +394,13 @@ public class TeipExecutionManager {
                 orchModel.getAiChat().setPromptInstructions(OrchestrationFactory.eINSTANCE.createPromptInstructions());
                 orchModel.setOllama(OrchestrationFactory.eINSTANCE.createOllama());
                 orchModel.getOllama().setUrl("http://localhost:11434");
-                orchModel.getOllama().setModel("llama3.2:3b");
+                String requestedModel = request.getModel();
+                if ((requestedModel == null || requestedModel.isBlank())
+                        && request.getParameters() != null
+                        && request.getParameters().get("model") != null) {
+                    requestedModel = String.valueOf(request.getParameters().get("model"));
+                }
+                configureRequestedModel(orchModel, requestedModel);
 
                 // A supervisor-assigned implementation task is executed by EVO's existing
                 // Developer/Darwin engine chain (DeveloperEngine delegates to the configured
@@ -413,6 +422,22 @@ public class TeipExecutionManager {
                     context.getMetadata().put("supervisorOwnedGit", Boolean.TRUE);
                     // The Supervisor is the sole decision authority: EVO must not block on
                     // interactive approval.
+                    context.setAutoApprove(true);
+                }
+                // Read-only analysis/planning requests must not enter a coding/Darwin
+                // engine that owns Git or modifies the workspace. The Supervisor asks
+                // for a proposal; the decision and any change remain Supervisor-owned.
+                boolean analysisOnly = request.getParameters() != null
+                        && (Boolean.parseBoolean(String.valueOf(
+                        request.getParameters().get("analysisOnly")))
+                        || Boolean.parseBoolean(String.valueOf(
+                        request.getParameters().get("readOnly")))
+                        || "PROJECT_ANALYSIS".equalsIgnoreCase(request.getCapability()));
+                if (analysisOnly) {
+                    context.getMetadata().put("analysisOnly", Boolean.TRUE);
+                    context.getMetadata().put("supervisorOwnedGit", Boolean.TRUE);
+                    context.getOrchestrationState().getMetadata()
+                            .put("analysisOnly", Boolean.TRUE);
                     context.setAutoApprove(true);
                 }
                 if (sessionContainer instanceof SessionContext) {
@@ -632,6 +657,74 @@ public class TeipExecutionManager {
         }
         Object caller = request.getCaller() == null ? null : request.getCaller().get("system");
         return caller != null && "EVO-SUPERVISOR".equalsIgnoreCase(String.valueOf(caller));
+    }
+
+    /**
+     * Configures the synthetic orchestrator for the requested model.
+     *
+     * <p>A bare model name keeps the historical Ollama behaviour. A
+     * provider-qualified model ({@code provider/model}, e.g.
+     * {@code deepseek/deepseek-flash}) is routed through EVO's existing
+     * OpenAI-compatible remote provider path using a custom {@link AIProvider}
+     * on the orchestrator and the provider's configured URL. The token is taken
+     * from an explicit system property or the provider's standard environment
+     * variable; if it is missing the request fails explicitly instead of
+     * silently falling back to a different local model.</p>
+     */
+    private static void configureRequestedModel(Orchestrator orchModel, String requestedModel) {
+        String model = requestedModel == null ? "" : requestedModel.trim();
+        if (model.contains("/")) {
+            int slash = model.indexOf('/');
+            String provider = model.substring(0, slash).trim().toLowerCase(java.util.Locale.ROOT);
+            String modelName = model.substring(slash + 1).trim();
+            if ("ollama".equals(provider)) {
+                orchModel.getOllama().setModel(modelName.isBlank() ? "llama3.2:3b" : modelName);
+                return;
+            }
+            ProviderConfig config = AiProviders.PROVIDERS.get(provider);
+            if (config != null && !config.isLocal()
+                    && "openai".equalsIgnoreCase(config.getFormat())) {
+                String token = resolveRemotePlanningToken(provider);
+                if (token == null || token.isBlank()) {
+                    throw new IllegalStateException("Planning model '" + model
+                            + "' requires an API token for provider '" + provider + "' (set "
+                            + provider.toUpperCase(java.util.Locale.ROOT).replace('-', '_')
+                            + "_API_KEY or -Devo.planning." + provider + ".token)");
+                }
+                AIProvider custom = OrchestrationFactory.eINSTANCE.createAIProvider();
+                custom.setName(provider);
+                custom.setUrl(config.getUrl());
+                custom.setApiKey(token);
+                custom.setFormat(config.getFormat());
+                custom.setDefaultModel(modelName);
+                custom.setLocal(false);
+                custom.setUseEnvVar(false);
+                orchModel.getAiProviders().add(custom);
+                orchModel.setAiMode(eu.kalafatic.evolution.model.orchestration.AiMode.REMOTE);
+                orchModel.setRemoteModel(provider);
+                orchModel.setOpenAiModel(modelName);
+                orchModel.setOpenAiToken(token);
+                return;
+            }
+            throw new IllegalStateException("Unsupported planning model provider '" + provider
+                    + "' for model '" + model + "'");
+        }
+        orchModel.getOllama().setModel(model.isEmpty() ? "llama3.2:3b" : model);
+    }
+
+    private static String resolveRemotePlanningToken(String provider) {
+        String property = System.getProperty("evo.planning." + provider + ".token");
+        if (property != null && !property.isBlank()) {
+            return property.trim();
+        }
+        String variable = provider.toUpperCase(java.util.Locale.ROOT).replace('-', '_')
+                + "_API_KEY";
+        String value = System.getenv(variable);
+        if (value != null && !value.isBlank()) {
+            return value.trim();
+        }
+        String generic = System.getenv("EVO_PLANNING_API_KEY");
+        return generic == null || generic.isBlank() ? null : generic.trim();
     }
 
     /** True when the request asks for code implementation. */

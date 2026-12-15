@@ -47,7 +47,7 @@ public final class TaskBacklog {
 
     private TaskBacklog(File sessionDir) {
         this.sessionDir = sessionDir;
-        this.file = new File(sessionDir, FILE_NAME);
+        this.file = sessionDir == null ? null : new File(sessionDir, FILE_NAME);
     }
 
     public static TaskBacklog load(File sessionDir) {
@@ -270,6 +270,10 @@ public final class TaskBacklog {
 
     private MergeResult mergeInto(DevelopmentTask existing, DevelopmentTask candidate) {
         TaskStatus status = existing.getStatus();
+        if (status == TaskStatus.CREATED) {
+            status = TaskStatus.PROPOSED;
+            existing.setStatus(status);
+        }
         String candidateSignature = signatureOf(candidate);
         boolean absenceConfirmed = Boolean.TRUE.equals(existing.getMetadata().get("absenceConfirmed"));
 
@@ -368,6 +372,8 @@ public final class TaskBacklog {
         }
         if (task.getStatus() == null) {
             task.setStatus(TaskStatus.PROPOSED);
+        } else if (task.getStatus() == TaskStatus.CREATED) {
+            task.setStatus(TaskStatus.PROPOSED);
         }
         if (task.getEvidenceSignature() == null || task.getEvidenceSignature().isBlank()) {
             task.setEvidenceSignature(signatureOf(task));
@@ -455,7 +461,7 @@ public final class TaskBacklog {
             task.setStatus(status);
             if (reason != null) {
                 if (status == TaskStatus.BLOCKED || status == TaskStatus.REJECTED
-                        || status == TaskStatus.SUPERSEDED) {
+                        || status == TaskStatus.SUPERSEDED || status == TaskStatus.DEFERRED) {
                     task.setBlockedReason(reason);
                 } else {
                     task.setBlockedReason(null);
@@ -525,6 +531,12 @@ public final class TaskBacklog {
         synchronized (lock) {
             for (DevelopmentTask task : tasks) {
                 if (task.getStatus() != TaskStatus.APPROVED) {
+                    continue;
+                }
+                if (Boolean.TRUE.equals(task.getMetadata().get("requiresEvidence"))
+                        && !"USER".equals(String.valueOf(task.getMetadata().get("decisionSource")))) {
+                    // Proposal-only work is recorded but not executed until project
+                    // evidence appears or the user explicitly approves it.
                     continue;
                 }
                 DevelopmentCategory category = task.categoryOrFallback();

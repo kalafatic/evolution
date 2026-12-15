@@ -8,6 +8,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
@@ -177,7 +178,46 @@ public final class AutonomyStrategy {
         if (map == null) {
             return strategy;
         }
-        strategy.update(map);
+        if (map.containsKey("enabled")) {
+            strategy.enabled = booleanValue(map.get("enabled"), strategy.enabled);
+        }
+        if (map.containsKey("autoPlan")) {
+            strategy.autoPlan = booleanValue(map.get("autoPlan"), strategy.autoPlan);
+        }
+        if (map.containsKey("allowOptimization")) {
+            strategy.allowOptimization = booleanValue(map.get("allowOptimization"),
+                    strategy.allowOptimization);
+        }
+        if (map.containsKey("allowRefactoring")) {
+            strategy.allowRefactoring = booleanValue(map.get("allowRefactoring"),
+                    strategy.allowRefactoring);
+        }
+        if (map.containsKey("maxDiscoveredTasksPerCycle")) {
+            strategy.maxDiscoveredTasksPerCycle = intValue(map.get("maxDiscoveredTasksPerCycle"),
+                    strategy.maxDiscoveredTasksPerCycle);
+        }
+        if (map.containsKey("maxPlanningAttemptsPerCycle")) {
+            strategy.maxPlanningAttemptsPerCycle = intValue(
+                    map.get("maxPlanningAttemptsPerCycle"),
+                    strategy.maxPlanningAttemptsPerCycle);
+        }
+        if (map.containsKey("maxPlanningAttempts")) {
+            strategy.maxPlanningAttempts = intValue(map.get("maxPlanningAttempts"),
+                    strategy.maxPlanningAttempts);
+        }
+        if (map.containsKey("maxTaskAttempts")) {
+            strategy.maxTaskAttempts = intValue(map.get("maxTaskAttempts"),
+                    strategy.maxTaskAttempts);
+        }
+        if (map.containsKey("minimumPriority")) {
+            strategy.minimumPriority = doubleValue(map.get("minimumPriority"),
+                    strategy.minimumPriority);
+        }
+        if (map.containsKey("planningTimeoutSeconds")) {
+            strategy.planningTimeoutSeconds = longValue(map.get("planningTimeoutSeconds"),
+                    strategy.planningTimeoutSeconds);
+        }
+        strategy.validate();
         return strategy;
     }
 

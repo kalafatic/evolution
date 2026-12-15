@@ -54,7 +54,21 @@ public final class SelfDevSession {
     private List<Map<String, Object>> taskQueue = new ArrayList<>();
     private List<String> baselineFailures = new ArrayList<>();
     private List<String> lastAcceptedFailures = new ArrayList<>();
+    /**
+     * Test-level outcomes (test id -> PASS/FAILURE/ERROR/SKIPPED) from the
+     * baseline and from the last accepted iteration. Used for identity-based
+     * regression comparison across Supervisor restarts.
+     */
+    private Map<String, String> baselineOutcomes = new LinkedHashMap<>();
+    private Map<String, String> lastAcceptedOutcomes = new LinkedHashMap<>();
     private String sourceHeadAtStart;
+    /**
+     * Handover identity of the EVO process that started this session. The
+     * Supervisor takes process ownership at the first stop and clears the hint.
+     */
+    private Long evoPid;
+    private Integer evoHttpPort;
+    private String evoCommandLine;
 
     @JsonIgnore
     private File sessionDir;
@@ -374,6 +388,54 @@ public final class SelfDevSession {
         this.sourceHeadAtStart = sourceHeadAtStart;
     }
 
+    /** Handover identity of the EVO process, or null when the Supervisor owns EVO. */
+    public DeploymentLifecycle.EvoProcessHint evoHint() {
+        if (evoPid == null || evoPid <= 0) {
+            return null;
+        }
+        return new DeploymentLifecycle.EvoProcessHint(evoPid,
+                evoHttpPort == null ? -1 : evoHttpPort,
+                evoCommandLine);
+    }
+
+    // Public accessors are required for Jackson session.json persistence: without
+    // them the handover identity is lost on a Supervisor restart and the handover
+    // EVO cannot be stopped (verified by the A18 real-source run).
+    public Long getEvoPid() {
+        return evoPid;
+    }
+
+    public void setEvoPid(Long evoPid) {
+        this.evoPid = evoPid;
+    }
+
+    public Integer getEvoHttpPort() {
+        return evoHttpPort;
+    }
+
+    public void setEvoHttpPort(Integer evoHttpPort) {
+        this.evoHttpPort = evoHttpPort;
+    }
+
+    public String getEvoCommandLine() {
+        return evoCommandLine;
+    }
+
+    public void setEvoCommandLine(String evoCommandLine) {
+        this.evoCommandLine = evoCommandLine;
+    }
+
+    public void setEvoHandover(Long pid, Integer httpPort, String commandLine) {
+        this.evoPid = pid != null && pid > 0 ? pid : null;
+        this.evoHttpPort = pid != null && pid > 0 ? httpPort : null;
+        this.evoCommandLine = pid != null && pid > 0 ? commandLine : null;
+    }
+
+    /** Clears the handover identity once the Supervisor owns the EVO process. */
+    public void clearEvoHandover() {
+        setEvoHandover(null, null, null);
+    }
+
     public synchronized void saveQuietly() {
         try {
             save();
@@ -384,5 +446,23 @@ public final class SelfDevSession {
 
     public void setLastAcceptedFailures(List<String> lastAcceptedFailures) {
         this.lastAcceptedFailures = lastAcceptedFailures == null ? new ArrayList<>() : lastAcceptedFailures;
+    }
+
+    public Map<String, String> getBaselineOutcomes() {
+        return baselineOutcomes == null ? new LinkedHashMap<>() : baselineOutcomes;
+    }
+
+    public void setBaselineOutcomes(Map<String, String> baselineOutcomes) {
+        this.baselineOutcomes = baselineOutcomes == null
+                ? new LinkedHashMap<>() : new LinkedHashMap<>(baselineOutcomes);
+    }
+
+    public Map<String, String> getLastAcceptedOutcomes() {
+        return lastAcceptedOutcomes == null ? new LinkedHashMap<>() : lastAcceptedOutcomes;
+    }
+
+    public void setLastAcceptedOutcomes(Map<String, String> lastAcceptedOutcomes) {
+        this.lastAcceptedOutcomes = lastAcceptedOutcomes == null
+                ? new LinkedHashMap<>() : new LinkedHashMap<>(lastAcceptedOutcomes);
     }
 }

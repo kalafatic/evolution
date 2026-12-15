@@ -107,6 +107,14 @@ public final class ProposalValidator {
                 }
             }
         }
+        if (proposal.getDependencies() != null) {
+            for (String dependency : proposal.getDependencies()) {
+                if (dependency != null && (dependency.equals(task.getId())
+                        || dependency.equals(task.getFingerprint()))) {
+                    reasons.add("a task cannot depend on itself: " + dependency);
+                }
+            }
+        }
 
         DevelopmentCategory category = task.categoryOrFallback();
         if (category.requiresMeasurement()) {
@@ -156,7 +164,18 @@ public final class ProposalValidator {
         boolean taskManual = task.getAcceptanceSpec() != null
                 && Boolean.parseBoolean(String.valueOf(
                 task.getAcceptanceSpec().getOrDefault("manualAcceptance", "false")));
-        if (machine.isEmpty() || taskManual) {
+        // Low-risk evidence-backed work (a TODO that must disappear, a failing test
+        // that must pass) has an objective verification signal: the Supervisor
+        // build/tests plus the evidence-resolution check. High-impact categories and
+        // tasks without a re-observable evidence signal still require manual review.
+        // A corrective task is objectively verified by the Supervisor's
+        // identity-based baseline/candidate comparison (no new failures/
+        // regressions and the listed regressions resolved), so it does not
+        // require manual acceptance merely because the proposal omitted
+        // machineAcceptance.
+        boolean evidenceResolvable = TaskEvidenceVerifier.isVerifiable(task)
+                || RejectionDiagnostics.isCorrection(task);
+        if (taskManual || (machine.isEmpty() && !evidenceResolvable)) {
             manual = true;
         }
         if (manual) {
@@ -171,8 +190,171 @@ public final class ProposalValidator {
             selfApprovalIgnored = true;
         }
 
+        if (RejectionDiagnostics.isCorrection(task)) {
+            validateCorrection(task, proposal, reasons);
+        }
+
         boolean accepted = reasons.isEmpty();
         return new Decision(accepted, manual, selfApprovalIgnored, reasons, machine);
+    }
+
+    /**
+     * A corrective proposal must address the actual rejection evidence, not an
+     * unrelated task: it must reference the rejected regression test(s),
+     * include a regression test plan and touch the rejected change or the
+     * regression test locations.
+     */
+    private static void validateCorrection(DevelopmentTask task, DevelopmentProposal proposal,
+                                           List<String> reasons) {
+        Map<String, Object> spec = task.getAcceptanceSpec() == null
+                ? Map.of() : task.getAcceptanceSpec();
+        List<String> regressions = RejectionDiagnostics.stringList(
+                spec.get("rejectionRegressions"));
+        List<String> extraFailures = new ArrayList<>();
+        extraFailures.addAll(RejectionDiagnostics.stringList(spec.get("rejectionNewFailures")));
+        extraFailures.addAll(RejectionDiagnostics.stringList(spec.get("rejectionNewErrors")));
+        List<String> targets = regressions.isEmpty() ? extraFailures : regressions;
+        String rejectionId = String.valueOf(spec.get("rejectionIterationId"));
+
+        String text = correctionText(proposal).toLowerCase(Locale.ROOT);
+        if (text.isBlank()) {
+            reasons.add("corrective proposal has no text describing the correction");
+        } else if (!targets.isEmpty()) {
+            boolean referenced = false;
+            for (String id : targets) {
+                if (referencesTest(text, id)) {
+                    referenced = true;
+                    break;
+                }
+            }
+            if (!referenced) {
+                reasons.add("corrective proposal does not reference any rejected failing test: "
+                        + targets);
+            }
+        } else if (rejectionId != null && !rejectionId.isBlank()
+                && !text.contains(rejectionId.toLowerCase(Locale.ROOT))) {
+            List<String> changed = RejectionDiagnostics.stringList(
+                    spec.get("rejectionChangedPaths"));
+            boolean referenced = false;
+            for (String path : changed) {
+                String name = new java.io.File(path).getName().toLowerCase(Locale.ROOT);
+                if (!name.isBlank() && text.contains(name)) {
+                    referenced = true;
+                    break;
+                }
+            }
+            if (!referenced) {
+                reasons.add("corrective proposal does not reference the rejected iteration "
+                        + rejectionId + " or its changed files");
+            }
+        }
+
+        if (proposal.getRegressionTestPlan() == null
+                || proposal.getRegressionTestPlan().isBlank()) {
+            reasons.add("corrective proposal must include a regressionTestPlan");
+        }
+
+        List<String> correctionComponents = RejectionDiagnostics.correctionComponents(task);
+        List<String> proposalComponents = proposal.getComponents() == null
+                ? List.of() : proposal.getComponents();
+        if (!correctionComponents.isEmpty() && !proposalComponents.isEmpty()) {
+            boolean related = false;
+            for (String component : proposalComponents) {
+                if (ComponentScope.related(component, correctionComponents)) {
+                    related = true;
+                    break;
+                }
+            }
+            if (!related) {
+                reasons.add("corrective proposal components do not touch the rejected change or"
+                        + " regression test locations: " + proposalComponents);
+            }
+        }
+    }
+
+    private static String correctionText(DevelopmentProposal proposal) {
+        StringBuilder sb = new StringBuilder();
+        append(sb, proposal.getSolution());
+        append(sb, proposal.getExpectedImprovement());
+        append(sb, proposal.getVerificationStrategy());
+        append(sb, proposal.getRegressionTestPlan());
+        append(sb, proposal.getMeasurementPlan());
+        append(sb, proposal.getBehaviourPreservationPlan());
+        append(sb, join(proposal.getImplementationSteps()));
+        append(sb, join(proposal.getAcceptanceCriteria()));
+        append(sb, join(proposal.getComponents()));
+        if (proposal.getMachineAcceptance() != null) {
+            append(sb, proposal.getMachineAcceptance().toString());
+        }
+        return sb.toString();
+    }
+
+    private static void append(StringBuilder sb, String value) {
+        if (value != null && !value.isBlank()) {
+            sb.append(value).append('\n');
+        }
+    }
+
+    private static String join(List<String> values) {
+        return values == null ? "" : String.join("\n", values);
+    }
+
+    private static boolean referencesTest(String lowerText, String testId) {
+        if (testId == null || testId.isBlank()) {
+            return false;
+        }
+        String lowerId = testId.toLowerCase(Locale.ROOT);
+        if (lowerText.contains(lowerId)) {
+            return true;
+        }
+        String className = testId;
+        String method = "";
+        int hash = testId.indexOf('#');
+        if (hash >= 0) {
+            className = testId.substring(0, hash);
+            method = testId.substring(hash + 1);
+        }
+        if (method.length() >= 4 && lowerText.contains(method.toLowerCase(Locale.ROOT))) {
+            return true;
+        }
+        int dot = className.lastIndexOf('.');
+        String simple = dot >= 0 ? className.substring(dot + 1) : className;
+        return simple.length() >= 6
+                && lowerText.contains(simple.toLowerCase(Locale.ROOT));
+    }
+
+    /** Relative-path scope comparison for corrective component overlap. */
+    private static final class ComponentScope {
+        static boolean related(String candidate, List<String> scopes) {
+            String a = normalize(candidate);
+            if (a.isEmpty()) {
+                return false;
+            }
+            for (String scope : scopes) {
+                String b = normalize(scope);
+                if (b.isEmpty()) {
+                    continue;
+                }
+                if (a.equals(b) || a.startsWith(b + "/") || b.startsWith(a + "/")) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static String normalize(String value) {
+            if (value == null) {
+                return "";
+            }
+            String normalized = value.trim().replace('\\', '/');
+            while (normalized.startsWith("./")) {
+                normalized = normalized.substring(2);
+            }
+            while (normalized.endsWith("/")) {
+                normalized = normalized.substring(0, normalized.length() - 1);
+            }
+            return normalized;
+        }
     }
 
     private static void require(String value, String field, List<String> reasons) {

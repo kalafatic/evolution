@@ -33,6 +33,21 @@ public class SupervisorRuntime implements ProcessLifecycle {
         }, "selfdev-owned-processes-cleanup"));
     }
 
+    /**
+     * The Supervisor must run on the same Java runtime as EVO (Java 25), not on
+     * whatever {@code java} happens to be first on PATH (which may be Java 8).
+     */
+    private static String javaExecutable() {
+        String home = System.getProperty("java.home");
+        if (home == null || home.isBlank()) {
+            return "java";
+        }
+        String os = System.getProperty("os.name", "").toLowerCase();
+        String name = os.contains("win") ? "java.exe" : "java";
+        File candidate = new File(new File(home, "bin"), name);
+        return candidate.isFile() ? candidate.getAbsolutePath() : "java";
+    }
+
     @Override
     public TaskResult start(SelfDevContext context) {
         long startTime = System.currentTimeMillis();
@@ -96,7 +111,7 @@ public class SupervisorRuntime implements ProcessLifecycle {
         }
 
         List<String> cmd = new ArrayList<>();
-        cmd.add("java");
+        cmd.add(javaExecutable());
         if (context.isDebugMode()) {
             cmd.add("-Devo.mode=debug");
             cmd.add("-Ddebug=true");
@@ -106,6 +121,10 @@ public class SupervisorRuntime implements ProcessLifecycle {
         // WP7: explicit child EVO HTTP port contract - the supervisor must use
         // this port for the EVO child instead of deriving offsets itself (D-26).
         cmd.add("-Devo.http.port=" + context.getEffectiveServerPort());
+        String planningModel = System.getProperty("evo.teip.planning.model");
+        if (planningModel != null && !planningModel.trim().isEmpty()) {
+            cmd.add("-Devo.teip.planning.model=" + planningModel.trim());
+        }
         // Explicit SELF-DEV source repository identity (never discovered). The
         // Supervisor re-validates it before cloning; a protected production
         // checkout is refused there.
@@ -119,6 +138,15 @@ public class SupervisorRuntime implements ProcessLifecycle {
         String teipToken = System.getProperty("evo.teip.auth.token");
         if (teipToken != null && teipToken.trim().isEmpty()) {
             teipToken = null;
+        }
+        // The Supervisor launches the replacement EVO itself; it must use the
+        // same TEIP transport mode the parent EVO uses for task delivery.
+        String teipMode = System.getProperty("evo.teip.security.mode");
+        if (teipMode == null || teipMode.trim().isEmpty()) {
+            teipMode = System.getenv("TEIP_SECURITY_MODE");
+        }
+        if (teipMode != null && !teipMode.trim().isEmpty()) {
+            cmd.add("-Devo.teip.security.mode=" + teipMode.trim());
         }
         cmd.add("-jar");
         cmd.add(jarFile.getAbsolutePath());
@@ -180,7 +208,7 @@ public class SupervisorRuntime implements ProcessLifecycle {
                 int uiControlPort = controlPort + 1;
 
                 List<String> cmdUi = new ArrayList<>();
-                cmdUi.add("java");
+                cmdUi.add(javaExecutable());
                 cmdUi.add("-Devo.mode=debug");
                 cmdUi.add("-Ddebug=true");
                 cmdUi.add("-Devo.supervisor.mode=ui");

@@ -1,5 +1,9 @@
 package eu.kalafatic.evolution.controller.orchestration.llm;
 
+import java.io.File;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -34,6 +38,15 @@ public class LlmRouter {
     private ILlmProvider ollamaProvider = new OllamaProvider();
     private ILlmProvider nativeEvoProvider = new NativeEvoProvider();
     private volatile ILlmProvider enrProvider;
+
+    /**
+     * Engine advertised by the unified direct catalog for each model identifier
+     * ({@code ollama} / {@code llama-cpp} / {@code evo native}). It is only consulted
+     * when an ENR selection must degrade onto the direct providers because the ENR
+     * bridge is unavailable, so the selected model is executed by the engine the
+     * catalog entry actually represents.
+     */
+    private final Map<String, String> unifiedCatalogEngines = new java.util.concurrent.ConcurrentHashMap<>();
 
     /**
      * Shared provider-model cache: initialized once per application, discovered once per
@@ -222,16 +235,19 @@ public class LlmRouter {
      * <li>{@code llama-cpp} — the local GGUF artifacts resolvable by the llama.cpp
      * integration</li>
      * <li>{@code enr} — the ENR unified model catalog (all registered Ollama models
-     * plus native {@code *.evo} and llama.cpp models, with origins retained)</li>
+     * plus native {@code *.evo} and llama.cpp models, with origins retained). When the
+     * ENR bridge is unavailable (bundle not installed/registered or its discovery
+     * fails), the same catalog is produced by the direct local providers instead of
+     * failing discovery.</li>
      * </ul>
      *
      * @param providerSelection The provider selection (display label or key).
      * @param orchestrator The orchestrator model (may be null); used to resolve the
      *        provider endpoint where applicable.
      * @return The discovered models, each carrying its inference identifier and origin.
-     * @throws IllegalStateException When the selected provider is not registered.
      * @throws IllegalArgumentException For an unrecognized provider selection.
-     * @throws Exception When the provider's discovery operation fails.
+     * @throws Exception When the provider's discovery operation fails (Ollama or
+     *         llama.cpp); ENR degrades to the unified direct catalog instead of failing.
      */
     public List<LocalModelDescriptor> discoverModels(String providerSelection,
             Orchestrator orchestrator) throws Exception {
@@ -248,13 +264,32 @@ public class LlmRouter {
                 if (enrProvider == null) {
                     ensureEnrBundleStarted();
                 }
-                if (enrProvider == null) {
-                    throw new IllegalStateException("ENR provider is not registered: "
-                            + describeEnrBundle());
+                if (enrProvider != null) {
+                    try {
+                        eu.kalafatic.utils.log.Log.log("[AI-CMD][DISCOVERY] ENR service registered; "
+                                + "delegating model discovery to ENR.");
+                        models = enrProvider.discoverModels(orchestrator);
+                        if (models == null || models.isEmpty()) {
+                            // Never leave the combo empty when the direct sources actually
+                            // hold models: complete the catalog through the fallback.
+                            eu.kalafatic.utils.log.Log.log("[AI-CMD][DISCOVERY] ENR returned no "
+                                    + "models; completing the catalog from the direct local sources.");
+                            models = discoverAllLocalModels(orchestrator);
+                        }
+                    } catch (Throwable t) {
+                        eu.kalafatic.utils.log.Log.log("[AI-CMD][DISCOVERY] ENR provider discovery failed ("
+                                + (t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage())
+                                + "); using the unified direct local catalog (Ollama + llama.cpp + native EVO).");
+                        models = discoverAllLocalModels(orchestrator);
+                    }
+                } else {
+                    // ENR is the intended single catalog owner, but the bundle may be absent
+                    // from a product/launch. Discovery must still fill the combo with every
+                    // LLM and EVO model instead of reporting "Provider discovery failed".
+                    eu.kalafatic.utils.log.Log.log("[AI-CMD][DISCOVERY] ENR provider is not registered; "
+                            + "using the unified direct local catalog (Ollama + llama.cpp + native EVO).");
+                    models = discoverAllLocalModels(orchestrator);
                 }
-                eu.kalafatic.utils.log.Log.log("[AI-CMD][DISCOVERY] ENR service registered; "
-                        + "delegating model discovery to ENR.");
-                models = enrProvider.discoverModels(orchestrator);
             }
             case "llama-cpp" -> models = eu.kalafatic.evolution.controller.manager.LlamaService
                     .discoverLlamaCppModels();
@@ -266,6 +301,144 @@ public class LlmRouter {
         eu.kalafatic.utils.log.Log.log("[AI-CMD][DISCOVERY] Provider discovery requested: "
                 + providerSelection + " -> key=" + key + ", models=" + models.size());
         return models;
+    }
+
+    /**
+     * Unified direct local catalog, used only when the ENR bridge is unavailable
+     * (bundle not installed/registered) or its discovery fails. It produces the same
+     * catalog ENR owns — every Ollama registry model, every llama.cpp GGUF artifact and
+     * every native {@code .evo} artifact — by reusing the existing direct providers and
+     * the same directory resolution the execution paths use. Each source failure is
+     * isolated so one unavailable source never hides the models of another source.
+     *
+     * <p>This is not a second catalog authority: it is the deterministic degradation of
+     * the same ENR catalog contract for launches where the ENR bundle is absent.</p>
+     */
+    private List<LocalModelDescriptor> discoverAllLocalModels(Orchestrator orchestrator) {
+        Map<String, LocalModelDescriptor> merged = new LinkedHashMap<>();
+
+        // 1. Ollama registry models.
+        try {
+            List<LocalModelDescriptor> ollama = ollamaProvider.discoverModels(orchestrator);
+            if (ollama != null) {
+                for (LocalModelDescriptor model : ollama) {
+                    putIfAbsent(merged, model);
+                }
+            }
+        } catch (Throwable t) {
+            eu.kalafatic.utils.log.Log.log("[AI-CMD][DISCOVERY] Fallback Ollama discovery unavailable: "
+                    + (t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage()));
+        }
+
+        // 2. llama.cpp GGUF artifacts.
+        try {
+            List<LocalModelDescriptor> llamaCpp =
+                    eu.kalafatic.evolution.controller.manager.LlamaService.discoverLlamaCppModels();
+            if (llamaCpp != null) {
+                for (LocalModelDescriptor model : llamaCpp) {
+                    putIfAbsent(merged, model);
+                }
+            }
+        } catch (Throwable t) {
+            eu.kalafatic.utils.log.Log.log("[AI-CMD][DISCOVERY] Fallback llama.cpp discovery unavailable: "
+                    + (t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage()));
+        }
+
+        // 3. Native .evo artifacts.
+        try {
+            for (LocalModelDescriptor model : discoverNativeEvoModels()) {
+                putIfAbsent(merged, model);
+            }
+        } catch (Throwable t) {
+            eu.kalafatic.utils.log.Log.log("[AI-CMD][DISCOVERY] Fallback native EVO discovery unavailable: "
+                    + (t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage()));
+        }
+
+        List<LocalModelDescriptor> models = new ArrayList<>(merged.values());
+        models.sort(Comparator.comparing(LocalModelDescriptor::id, String.CASE_INSENSITIVE_ORDER));
+        eu.kalafatic.utils.log.Log.log("[AI-CMD][DISCOVERY] Unified direct local catalog: "
+                + models.size() + " models (ollama="
+                + models.stream().filter(m -> LocalModelDescriptor.ORIGIN_OLLAMA.equals(m.origin())).count()
+                + ", evo-native="
+                + models.stream().filter(m -> LocalModelDescriptor.ORIGIN_EVO_NATIVE.equals(m.origin())).count()
+                + ", llama-cpp="
+                + models.stream().filter(m -> LocalModelDescriptor.ORIGIN_LLAMA_CPP.equals(m.origin())).count()
+                + ")");
+        return models;
+    }
+
+    private void putIfAbsent(Map<String, LocalModelDescriptor> merged,
+            LocalModelDescriptor model) {
+        if (model != null && model.id() != null && !model.id().isBlank()) {
+            merged.putIfAbsent(model.id(), model);
+            if (model.engine() != null && !model.engine().isBlank()) {
+                unifiedCatalogEngines.put(model.id(), model.engine());
+            }
+        }
+    }
+
+    /**
+     * Discovers native {@code .evo} artifacts from the same directories the native
+     * execution path resolves ({@link NativeEvoProvider#resolveEvoArtifactPath(String)}).
+     * Only artifacts that the execution path can actually resolve are exposed, so
+     * discovery and inference always agree.
+     */
+    private static List<LocalModelDescriptor> discoverNativeEvoModels() {
+        Map<String, File> found = new LinkedHashMap<>();
+        List<File> dirs = new ArrayList<>(
+                eu.kalafatic.evolution.controller.manager.LlamaService.resolveAllTargetModelDirs());
+        addModelDirs(dirs, eu.kalafatic.evolution.controller.manager.ProjectModelManager.getWorkspacePath());
+        addModelDirs(dirs, eu.kalafatic.evolution.controller.manager.ProjectModelManager.getCodebasePath());
+        addModelDirs(dirs, System.getProperty("user.dir", "."));
+
+        for (File dir : dirs) {
+            if (dir == null || !dir.isDirectory()) {
+                continue;
+            }
+            collectEvoFiles(dir, found);
+            // Nested artifacts (dist/forge-output/<name>/<artifact>.evo) are also
+            // collected; the resolver gate below keeps only those the execution path
+            // can actually resolve.
+            File[] children = dir.listFiles();
+            if (children != null) {
+                for (File child : children) {
+                    if (child.isDirectory()) {
+                        collectEvoFiles(child, found);
+                    }
+                }
+            }
+        }
+
+        List<LocalModelDescriptor> models = new ArrayList<>();
+        for (File file : found.values()) {
+            if (NativeEvoProvider.resolveEvoArtifactPath(file.getName()) == null) {
+                continue;
+            }
+            models.add(new LocalModelDescriptor(file.getName(), file.getName(),
+                    LocalModelDescriptor.ORIGIN_EVO_NATIVE, "evo native", true));
+        }
+        return models;
+    }
+
+    private static void collectEvoFiles(File dir, Map<String, File> found) {
+        File[] files = dir.listFiles((d, name) -> name.toLowerCase().endsWith(".evo"));
+        if (files == null) {
+            return;
+        }
+        for (File file : files) {
+            if (file.isFile()) {
+                found.putIfAbsent(file.getName(), file);
+            }
+        }
+    }
+
+    private static void addModelDirs(List<File> dirs, String base) {
+        if (base == null || base.isBlank()) {
+            return;
+        }
+        dirs.add(new File(base, "forge-output"));
+        dirs.add(new File(base, "forge-models"));
+        dirs.add(new File(base, "models"));
     }
 
     private List<LocalModelDescriptor> discoverModelsByKey(String providerKey,
@@ -396,11 +569,12 @@ public class LlmRouter {
                 if (enrProvider == null) {
                     ensureEnrBundleStarted();
                 }
-                if (enrProvider == null) {
-                    throw new IllegalStateException("ENR is selected as the default local provider ("
-                            + SYS_DEFAULT_LOCAL_PROVIDER + "=enr) but the ENR provider is not registered");
+                if (enrProvider != null) {
+                    return sendEnrRequest(orchestrator, prompt, temperature, proxyUrl, context);
                 }
-                return sendEnrRequest(orchestrator, prompt, temperature, proxyUrl, context);
+                eu.kalafatic.utils.log.Log.log("[AI-CMD][ROUTING] ENR is the configured local "
+                        + "provider but is not registered; delegating to the direct local providers.");
+                return sendDirectLocalRequest(orchestrator, prompt, temperature, proxyUrl, context);
             }
             case "native" -> {
                 return sendNativeEvoRequest(orchestrator, prompt, temperature, proxyUrl, context);
@@ -417,11 +591,16 @@ public class LlmRouter {
                     if (enrProvider == null) {
                         ensureEnrBundleStarted();
                     }
-                    if (enrProvider == null) {
-                        throw new IllegalStateException("ENR is selected as the local provider "
-                                + "but the ENR provider is not registered (ENR bundle not present)");
+                    if (enrProvider != null) {
+                        return sendEnrRequest(orchestrator, prompt, temperature, proxyUrl, context);
                     }
-                    return sendEnrRequest(orchestrator, prompt, temperature, proxyUrl, context);
+                    // ENR is selected by the user but the bridge is unavailable (bundle
+                    // not installed/registered or its activator failed). Degrade onto the
+                    // direct providers that back the unified catalog instead of failing
+                    // the request.
+                    eu.kalafatic.utils.log.Log.log("[AI-CMD][ROUTING] ENR selected but not "
+                            + "registered; delegating to the direct local providers.");
+                    return sendDirectLocalRequest(orchestrator, prompt, temperature, proxyUrl, context);
                 }
                 String overrideKey = "";
                 if (context != null && context.getMetadata() != null) {
@@ -452,6 +631,64 @@ public class LlmRouter {
             throw new IllegalStateException("ENR provider is not registered (ENR bundle not present)");
         }
         return enrProvider.sendRequest(orchestrator, prompt, temperature, proxyUrl, context);
+    }
+
+    /**
+     * Degrades an ENR selection onto the direct local providers when the ENR bridge is
+     * unavailable. The engine is taken from the unified catalog entry of the selected
+     * model, so a model discovered as native/llama.cpp/Ollama is executed by the
+     * matching direct path. The ENR marker is cleared before delegation so the direct
+     * providers never re-interpret the "EVO Native ENR" label as a native engine.
+     */
+    private String sendDirectLocalRequest(Orchestrator orchestrator, String prompt,
+            float temperature, String proxyUrl, TaskContext context) throws Exception {
+        String model = resolveModelName(orchestrator, context);
+        String engine = resolveDirectEngine(model);
+        if (context != null && context.getMetadata() != null) {
+            context.getMetadata().put("inferenceEngine", engine);
+            context.getMetadata().remove("provider");
+        }
+        eu.kalafatic.utils.log.Log.log("[AI-CMD][ROUTING] Direct local execution: model="
+                + model + ", engine=" + engine);
+        if ("evo native".equals(engine)) {
+            return sendNativeEvoRequest(orchestrator, prompt, temperature, proxyUrl, context);
+        }
+        return ollamaProvider.sendRequest(orchestrator, prompt, temperature, proxyUrl, context);
+    }
+
+    /**
+     * Resolves which direct engine owns a selected model: the engine recorded by the
+     * unified catalog when known, otherwise inferred from the identifier/artifact so a
+     * persisted selection or a model added after discovery still executes correctly.
+     */
+    private String resolveDirectEngine(String model) {
+        if (model == null || model.isBlank()) {
+            return "ollama";
+        }
+        String recorded = unifiedCatalogEngines.get(model);
+        if (recorded != null && !recorded.isBlank()) {
+            return recorded;
+        }
+        if (model.startsWith(LocalModelDescriptor.PREFIX_EVO_NATIVE)) {
+            return "evo native";
+        }
+        if (model.startsWith(LocalModelDescriptor.PREFIX_LLAMA_CPP)) {
+            return "llama-cpp";
+        }
+        String plain = LocalModelDescriptor.plainName(model);
+        if (plain.toLowerCase().endsWith(".evo") || isNativeEvoModel(plain)) {
+            return "evo native";
+        }
+        if (plain.toLowerCase().endsWith(".gguf")) {
+            return "llama-cpp";
+        }
+        // A GGUF artifact resolvable on disk (and not an Ollama tag) is a llama.cpp model.
+        if (!plain.contains(":")
+                && eu.kalafatic.evolution.controller.manager.LlamaService
+                        .resolveEvoModelPath(plain) != null) {
+            return "llama-cpp";
+        }
+        return "ollama";
     }
 
     static boolean isEnrRequested(Orchestrator orchestrator, TaskContext context) {

@@ -194,15 +194,31 @@ public class ProviderModelDiscoveryTest {
     }
 
     @Test
-    public void testEnrDiscoveryWithoutRegisteredProviderFailsExplicitly() throws Exception {
+    public void testEnrDiscoveryWithoutRegisteredProviderFallsBackToUnifiedCatalog() throws Exception {
+        // The ENR bridge may be absent from a launch (bundle not installed/registered)
+        // or its activator may have failed. Discovery must still populate the catalog
+        // from the direct local sources instead of surfacing "Provider discovery failed".
         LlmRouter router = new LlmRouter(); // ENR provider NOT registered
 
-        try {
-            router.discoverModels("EVO Native ENR", null);
-            fail("Expected IllegalStateException when ENR is not registered");
-        } catch (IllegalStateException expected) {
-            assertTrue(expected.getMessage().contains("ENR"));
-        }
+        java.io.File modelsDir = tempFolder.newFolder("enr-fallback-models");
+        assertTrue(new java.io.File(modelsDir, "fallback-model.evo").createNewFile());
+        assertTrue(new java.io.File(modelsDir, "fallback-model.gguf").createNewFile());
+        System.setProperty("evo.test.modelDirsOverride", modelsDir.getAbsolutePath());
+
+        Orchestrator orchestrator = OrchestrationFactory.eINSTANCE.createOrchestrator();
+        Ollama ollama = OrchestrationFactory.eINSTANCE.createOllama();
+        ollama.setUrl("http://127.0.0.1:1"); // unreachable: Ollama source is skipped, not fatal
+        orchestrator.setOllama(ollama);
+
+        List<LocalModelDescriptor> models = router.discoverModels("EVO Native ENR", orchestrator);
+
+        assertNotNull(models);
+        assertTrue("Fallback must list native .evo artifacts",
+                models.stream().anyMatch(m -> "fallback-model.evo".equals(m.id())
+                        && LocalModelDescriptor.ORIGIN_EVO_NATIVE.equals(m.origin())));
+        assertTrue("Fallback must list llama.cpp GGUF artifacts",
+                models.stream().anyMatch(m -> "fallback-model".equals(m.id())
+                        && LocalModelDescriptor.ORIGIN_LLAMA_CPP.equals(m.origin())));
     }
 
     @Test
@@ -396,5 +412,59 @@ public class ProviderModelDiscoveryTest {
         assertEquals("ollama-path", out);
         assertEquals(1, ollama.calls);
         assertEquals(0, nativeEvo.calls);
+    }
+
+    @Test
+    public void testEnrSelectionWithoutRegisteredProviderDegradesToDirectOllamaPath() throws Exception {
+        RecordingOllama ollama = new RecordingOllama();
+        RecordingNative nativeEvo = new RecordingNative();
+        LlmRouter router = new LlmRouter();
+        router.setLocalProvider(ollama);
+        router.setNativeEvoProvider(nativeEvo);
+
+        Orchestrator orchestrator = OrchestrationFactory.eINSTANCE.createOrchestrator();
+        Ollama model = OrchestrationFactory.eINSTANCE.createOllama();
+        model.setModel("llama3.2:3b");
+        orchestrator.setOllama(model);
+        orchestrator.setLocalModel("llama3.2:3b");
+
+        TaskContext context = new TaskContext(orchestrator,
+                new java.io.File(System.getProperty("user.dir")));
+        context.getMetadata().put("provider", "enr");
+        context.getMetadata().put("inferenceEngine", "EVO Native ENR");
+
+        String out = router.sendLocalRequest(orchestrator, "hello", 0.7f, null, context);
+
+        assertEquals("ollama-path", out);
+        assertEquals(1, ollama.calls);
+        assertEquals(0, nativeEvo.calls);
+        // The ENR marker is cleared so a later direct call is not re-routed to the
+        // unavailable ENR bridge.
+        assertEquals("ollama", context.getMetadata().get("inferenceEngine"));
+        assertFalse(context.getMetadata().containsKey("provider"));
+    }
+
+    @Test
+    public void testEnrSelectionWithNativeModelDegradesToNativeDirectPath() throws Exception {
+        RecordingOllama ollama = new RecordingOllama();
+        RecordingNative nativeEvo = new RecordingNative();
+        LlmRouter router = new LlmRouter();
+        router.setLocalProvider(ollama);
+        router.setNativeEvoProvider(nativeEvo);
+
+        Orchestrator orchestrator = OrchestrationFactory.eINSTANCE.createOrchestrator();
+        orchestrator.setLocalModel("my-model.evo");
+
+        TaskContext context = new TaskContext(orchestrator,
+                new java.io.File(System.getProperty("user.dir")));
+        context.getMetadata().put("provider", "enr");
+        context.getMetadata().put("inferenceEngine", "EVO Native ENR");
+
+        String out = router.sendLocalRequest(orchestrator, "hello", 0.7f, null, context);
+
+        assertEquals("native-path", out);
+        assertEquals(0, ollama.calls);
+        assertEquals(1, nativeEvo.calls);
+        assertEquals("evo native", context.getMetadata().get("inferenceEngine"));
     }
 }

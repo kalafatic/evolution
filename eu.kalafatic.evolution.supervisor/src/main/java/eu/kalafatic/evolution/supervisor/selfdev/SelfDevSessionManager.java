@@ -3,6 +3,7 @@ package eu.kalafatic.evolution.supervisor.selfdev;
 import java.io.File;
 import java.io.IOException;
 import java.security.SecureRandom;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -27,6 +28,8 @@ public final class SelfDevSessionManager {
     private final File sessionsRoot;
     private final SelfDevSessionEngine.BuildRunner buildRunner;
     private final TeipDelivery delivery;
+    private final EvoPlanner planner;
+    private final DeploymentLifecycle deployment;
     private final Map<String, SelfDevSessionEngine> engines = new ConcurrentHashMap<>();
     private final File sourceRepository;
 
@@ -41,11 +44,33 @@ public final class SelfDevSessionManager {
     public SelfDevSessionManager(File supervisorBaseDir, File sourceRepository,
                                  SelfDevSessionEngine.BuildRunner buildRunner,
                                  TeipDelivery delivery) {
+        this(supervisorBaseDir, sourceRepository, buildRunner, delivery,
+                delivery == null ? null : new TeipEvoPlanner(delivery));
+    }
+
+    /** Explicit planner seam: tests inject a deterministic EVO planner. */
+    public SelfDevSessionManager(File supervisorBaseDir, File sourceRepository,
+                                 SelfDevSessionEngine.BuildRunner buildRunner,
+                                 TeipDelivery delivery, EvoPlanner planner) {
+        this(supervisorBaseDir, sourceRepository, buildRunner, delivery, planner, null);
+    }
+
+    /**
+     * Explicit deployment seam. Production injects the Supervisor-owned
+     * stop/build/deploy/start lifecycle; tests that only exercise the session
+     * engine leave it null.
+     */
+    public SelfDevSessionManager(File supervisorBaseDir, File sourceRepository,
+                                 SelfDevSessionEngine.BuildRunner buildRunner,
+                                 TeipDelivery delivery, EvoPlanner planner,
+                                 DeploymentLifecycle deployment) {
         this.sessionsRoot = new File(supervisorBaseDir, "self-dev-run/sessions");
         this.sourceRepository = sourceRepository == null
                 ? RepositoryIdentity.configuredSourceRepository() : sourceRepository;
         this.buildRunner = buildRunner;
         this.delivery = delivery;
+        this.planner = planner;
+        this.deployment = deployment;
     }
 
     public File getSessionsRoot() {
@@ -79,7 +104,7 @@ public final class SelfDevSessionManager {
                 EventJournal journal = new EventJournal(dir, session.getSessionId());
                 CommandStore commands = new CommandStore(dir);
                 SelfDevSessionEngine engine = new SelfDevSessionEngine(session, journal, commands,
-                        buildRunner, delivery);
+                        buildRunner, delivery, planner, deployment);
                 engines.put(session.getSessionId(), engine);
 
                 SessionState state = session.stateEnum();
@@ -303,7 +328,13 @@ public final class SelfDevSessionManager {
                 return replay(existing);
             }
         }
-        RepositoryIdentity.Validation validation = RepositoryIdentity.validate(sourceRepository);
+        File requestedSource = sourceRepository;
+        String payloadSource = firstNonBlank(payload.get("sourceRepository"),
+                payload.get("repository"));
+        if (payloadSource != null) {
+            requestedSource = new File(payloadSource);
+        }
+        RepositoryIdentity.Validation validation = RepositoryIdentity.validate(requestedSource);
         if (!validation.isValid()) {
             return error("REPOSITORY_INVALID", validation.getReason());
         }
@@ -344,6 +375,12 @@ public final class SelfDevSessionManager {
             Map<String, Object> limitsMap = limitsPayload instanceof Map<?, ?> map
                     ? (Map<String, Object>) map : payload;
             session.setLimits(SessionLimits.fromMap(limitsMap));
+            // Handover identity: the EVO that started SELF-DEV is the executor
+            // until the first supervised stop/build/deploy/start cycle.
+            session.setEvoHandover(longValue(payload.get("evoPid")),
+                    intValue(payload.get("evoPort")),
+                    string(payload.get("evoCommandLine")));
+            applyAutonomy(payload, sessionDir);
             session.save();
             EventJournal journal = new EventJournal(sessionDir, sessionId);
             CommandStore store = new CommandStore(sessionDir);
@@ -353,8 +390,24 @@ public final class SelfDevSessionManager {
                             validation.getSource().getAbsolutePath(),
                             "limits", session.getLimits().toMap()));
             SelfDevSessionEngine engine = new SelfDevSessionEngine(session, journal, store,
-                    buildRunner, delivery);
+                    buildRunner, delivery, planner, deployment);
             engines.put(sessionId, engine);
+            String initialObjective = firstNonBlank(payload.get("objective"),
+                    payload.get("instruction"), payload.get("prompt"));
+            if (initialObjective != null) {
+                Map<String, Object> initialTask = new LinkedHashMap<>();
+                initialTask.put("objective", initialObjective);
+                initialTask.put("submittedAt", Instant.now().toString());
+                initialTask.put("source", "EVO_START");
+                synchronized (session) {
+                    session.getTaskQueue().add(initialTask);
+                    session.saveQuietly();
+                }
+                journal.append(SessionEventType.TASK_PREPARED, "INFO",
+                        "Initial SELF-DEV objective queued by the user", null, null, null,
+                        EventJournal.details("objective", initialObjective,
+                                "queueSize", session.getTaskQueue().size()));
+            }
             SelfDevCommand command = SelfDevCommand.create(sessionId,
                     SelfDevCommand.Type.START, payload, idempotencyKey);
             if (requestedCommandId != null && !requestedCommandId.isBlank()) {
@@ -375,6 +428,20 @@ public final class SelfDevSessionManager {
     private static String activeIteration(SelfDevSessionEngine engine) {
         Object value = engine.status().get("activeIterationId");
         return value == null ? null : String.valueOf(value);
+    }
+
+    /**
+     * Applies an optional autonomous-development strategy supplied with START.
+     * Absent settings keep autonomy disabled, preserving Phase 2 behaviour.
+     */
+    private static void applyAutonomy(Map<String, Object> payload, File sessionDir) {
+        Map<String, Object> patch = AutonomyStrategy.patchFromPayload(payload);
+        if (patch.isEmpty()) {
+            return;
+        }
+        AutonomyStrategy strategy = AutonomyStrategy.load(sessionDir);
+        strategy.update(patch);
+        strategy.saveQuietly(sessionDir);
     }
 
     private static SelfDevCommand withCommandId(SelfDevCommand command, String commandId) {
@@ -407,6 +474,49 @@ public final class SelfDevSessionManager {
 
     private static String string(Object value) {
         return value == null ? null : String.valueOf(value);
+    }
+
+    private static Long longValue(Object value) {
+        if (value instanceof Number number) {
+            return number.longValue();
+        }
+        String text = string(value);
+        if (text == null || text.isBlank()) {
+            return null;
+        }
+        try {
+            return Long.parseLong(text.trim());
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    private static Integer intValue(Object value) {
+        if (value instanceof Number number) {
+            return number.intValue();
+        }
+        String text = string(value);
+        if (text == null || text.isBlank()) {
+            return null;
+        }
+        try {
+            return Integer.parseInt(text.trim());
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    private static String firstNonBlank(Object... values) {
+        if (values == null) {
+            return null;
+        }
+        for (Object value : values) {
+            String text = string(value);
+            if (text != null && !text.isBlank()) {
+                return text.trim();
+            }
+        }
+        return null;
     }
 
     private static boolean validId(String value) {
@@ -455,16 +565,30 @@ public final class SelfDevSessionManager {
     public void stopAll() {
         for (SelfDevSessionEngine engine : engines.values()) {
             try {
-                engine.getSession().setState(SessionState.STOPPING.name());
-                engine.getSession().saveQuietly();
+                engine.requestStop();
             } catch (Exception ignored) {
             }
         }
         for (SelfDevSessionEngine engine : engines.values()) {
             try {
-                engine.getSession().setState(SessionState.STOPPED.name());
-                engine.getSession().setStateReason("Supervisor shutting down");
-                engine.getSession().saveQuietly();
+                engine.awaitTermination(3000L);
+                engine.closeDeployment();
+            } catch (Exception ignored) {
+            }
+        }
+        for (SelfDevSessionEngine engine : engines.values()) {
+            try {
+                SelfDevSession session = engine.getSession();
+                SessionState state = session.stateEnum();
+                if (state == SessionState.STOPPED || state == SessionState.COMPLETED
+                        || state == SessionState.FAILED) {
+                    continue;
+                }
+                session.setState(SessionState.STOPPING.name());
+                session.saveQuietly();
+                session.setState(SessionState.STOPPED.name());
+                session.setStateReason("Supervisor shutting down");
+                session.saveQuietly();
             } catch (Exception ignored) {
             }
         }

@@ -195,4 +195,148 @@ public class SupervisorClient {
                     "Could not transfer the SELF-DEV objective to the Supervisor: " + e.getMessage(), e);
         }
     }
+
+    /**
+     * Starts a persistent, autonomous SELF-DEV session on the Supervisor.
+     *
+     * <p>This is the authoritative EVO → Supervisor handoff: the Supervisor owns
+     * the persistent sandbox, evidence discovery, backlog, planning, iteration,
+     * acceptance, commit and rollback. The legacy {@code /selfdev/task}
+     * endpoint remains available for compatibility, but EVO uses the session API.</p>
+     *
+     * @param objective        optional initial objective; blank starts pure
+     *                         autonomous discovery from evidence
+     * @param sourceRepository optional explicit source repository
+     */
+    public TaskResult startSelfDevSession(String objective, String sourceRepository) {
+        return startSelfDevSession(objective, sourceRepository, null);
+    }
+
+    /**
+     * Starts the persistent session and transfers the EVO process identity.
+     *
+     * <p>The Supervisor must be able to stop the EVO under development before it
+     * builds, deploys and restarts it. Until the Supervisor has deployed its own
+     * EVO, the only authoritative handle is this process; the identity is
+     * verified by the Supervisor before it is terminated.</p>
+     */
+    public TaskResult startSelfDevSession(String objective, String sourceRepository,
+                                          SelfDevContext context) {
+        org.json.JSONObject payload = new org.json.JSONObject();
+        if (sourceRepository != null && !sourceRepository.trim().isEmpty()) {
+            payload.put("sourceRepository", sourceRepository.trim());
+        }
+        if (objective != null && !objective.trim().isEmpty()) {
+            payload.put("objective", objective.trim());
+        }
+        ProcessHandle self = ProcessHandle.current();
+        payload.put("evoPid", self.pid());
+        payload.put("evoPort", context != null ? context.getEffectiveServerPort()
+                : eu.kalafatic.evolution.controller.resource.PortRegistry.EVO_HTTP_PRIMARY.getDefaultPort());
+        self.info().commandLine().ifPresent(command -> payload.put("evoCommandLine", command));
+        org.json.JSONObject autonomy = new org.json.JSONObject();
+        autonomy.put("enabled", true);
+        autonomy.put("autoPlan", true);
+        payload.put("autonomy", autonomy);
+        return sendSessionCommand(null, "START", payload);
+    }
+
+    /**
+     * Sends one durable command to a persistent SELF-DEV session.
+     * Returns the parsed command response as diagnostics.
+     */
+    public TaskResult sendSessionCommand(String sessionId, String type,
+                                         org.json.JSONObject payload) {
+        long startTime = System.currentTimeMillis();
+        if (type == null || type.isBlank()) {
+            return TaskResult.failure("selfdev_session_command",
+                    "SELF-DEV session command type is empty", null);
+        }
+        try {
+            org.json.JSONObject body = new org.json.JSONObject();
+            body.put("type", type.trim().toUpperCase());
+            if (sessionId != null && !sessionId.isBlank()) {
+                body.put("sessionId", sessionId.trim());
+            }
+            body.put("payload", payload == null ? new org.json.JSONObject() : payload);
+            body.put("idempotencyKey", "evo-" + type.trim().toLowerCase()
+                    + "-" + System.nanoTime());
+
+            byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+            URL url = new URL(baseUrl + "/selfdev/session/command");
+            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(5000);
+            conn.setReadTimeout(30000);
+            conn.setInstanceFollowRedirects(false);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            conn.setFixedLengthStreamingMode(bytes.length);
+            try (java.io.OutputStream out = conn.getOutputStream()) {
+                out.write(bytes);
+            }
+
+            int responseCode = conn.getResponseCode();
+            StringBuilder responseBuffer = new StringBuilder();
+            java.io.InputStream stream = responseCode >= 200 && responseCode < 300
+                    ? conn.getInputStream() : conn.getErrorStream();
+            if (stream != null) {
+                try (BufferedReader br = new BufferedReader(
+                        new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        responseBuffer.append(line).append("\n");
+                    }
+                }
+            }
+            long duration = System.currentTimeMillis() - startTime;
+            String response = responseBuffer.toString().trim();
+            if (responseCode != 200 && responseCode != 202) {
+                return new TaskResult.Builder("selfdev_session_command")
+                        .status(TaskStatus.FAILED)
+                        .message("Supervisor session command failed (HTTP " + responseCode + "): "
+                                + response)
+                        .duration(duration)
+                        .exitCode(responseCode)
+                        .diagnostic("response", response)
+                        .build();
+            }
+
+            org.json.JSONObject json;
+            try {
+                json = new org.json.JSONObject(response);
+            } catch (Exception e) {
+                return new TaskResult.Builder("selfdev_session_command")
+                        .status(TaskStatus.FAILED)
+                        .message("Supervisor returned a non-JSON session response: " + response)
+                        .duration(duration)
+                        .exitCode(responseCode)
+                        .diagnostic("response", response)
+                        .build();
+            }
+            String commandStatus = json.optString("status", "");
+            boolean success = !("ERROR".equalsIgnoreCase(commandStatus)
+                    || "REJECTED".equalsIgnoreCase(commandStatus)
+                    || "FAILED".equalsIgnoreCase(commandStatus));
+            String returnedSessionId = json.optString("sessionId", sessionId);
+            String message = json.optString("message",
+                    success ? "SELF-DEV session command accepted" : "SELF-DEV session command rejected");
+            TaskResult.Builder builder = new TaskResult.Builder("selfdev_session_command")
+                    .status(success ? TaskStatus.SUCCESS : TaskStatus.FAILED)
+                    .message(message)
+                    .duration(duration)
+                    .exitCode(responseCode)
+                    .diagnostic("response", response)
+                    .diagnostic("sessionId", returnedSessionId)
+                    .diagnostic("commandStatus", commandStatus);
+            if (json.has("sessionStatus")) {
+                builder.diagnostic("sessionStatus", json.get("sessionStatus"));
+            }
+            return builder.build();
+        } catch (Exception e) {
+            long duration = System.currentTimeMillis() - startTime;
+            return TaskResult.failure("selfdev_session_command",
+                    "Could not reach the Supervisor session API: " + e.getMessage(), e);
+        }
+    }
 }

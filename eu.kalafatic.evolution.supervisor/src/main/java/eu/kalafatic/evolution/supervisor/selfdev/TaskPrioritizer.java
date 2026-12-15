@@ -49,6 +49,16 @@ public final class TaskPrioritizer {
             if (Boolean.TRUE.equals(metadata.get("userRequested"))) {
                 score += 50.0;
             }
+            if (Boolean.TRUE.equals(metadata.get("correction"))) {
+                // A corrective task for a rejected iteration must be planned and
+                // selected before unrelated work.
+                score += 100.0;
+            }
+        }
+        if (task.getAcceptanceSpec() != null
+                && "CORRECTION".equalsIgnoreCase(
+                        String.valueOf(task.getAcceptanceSpec().get("kind")))) {
+            score += 100.0;
         }
         score -= Math.min(task.getFailureCount(), 5) * 5.0;
         return Math.max(0.0, score);

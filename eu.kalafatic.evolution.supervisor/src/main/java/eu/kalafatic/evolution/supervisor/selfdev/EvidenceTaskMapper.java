@@ -219,6 +219,9 @@ public final class EvidenceTaskMapper {
             return String.valueOf(module);
         }
         Object path = item.getAttributes() == null ? null : item.getAttributes().get("path");
+        if (path == null && item.getAttributes() != null) {
+            path = item.getAttributes().get("document");
+        }
         String location = path == null ? item.getLocation() : String.valueOf(path);
         if (location == null || location.isBlank()) {
             return item.getSource();
@@ -245,8 +248,8 @@ public final class EvidenceTaskMapper {
         String lower = text.toLowerCase(Locale.ROOT);
         return lower.contains("regression") || lower.contains("slow")
                 || lower.contains("degrad") || lower.contains("timeout")
-                || lower.contains("exceeds") || lower.contains("p99")
-                || lower.contains("latency") || lower.contains("throughput");
+                || lower.contains("exceeds") || lower.contains("bottleneck")
+                || lower.contains("outlier") || lower.contains("exceeded");
     }
 
     private static String higherSeverity(String left, String right) {

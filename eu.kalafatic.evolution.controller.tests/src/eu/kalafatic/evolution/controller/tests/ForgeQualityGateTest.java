@@ -114,6 +114,34 @@ public class ForgeQualityGateTest {
     }
 
     @Test
+    public void summaryLabelDistinguishesVerifiedFailedAndUnverified() {
+        ForgeQualityGate unverified = ForgeQualityGate.evaluate(true, true, Boolean.TRUE, null);
+        assertEquals("NOT_VERIFIED", unverified.summaryLabel());
+
+        eu.kalafatic.evolution.controller.quality.SemanticQualityEvaluator.SetReport failedSet =
+                eu.kalafatic.evolution.controller.quality.SemanticQualityEvaluator.evaluateSet(
+                        java.util.Arrays.asList(
+                                "A transformer model predicts the next token by attending to earlier tokens in the sequence.",
+                                "Since in to this traer, that that the oric way of the model which in to a sequence."),
+                        java.util.Arrays.asList(
+                                "A transformer model learns patterns from text by using attention over the input sequence.",
+                                "Attention lets the model weigh earlier tokens when it predicts the next token."));
+        ForgeQualityGate failed = ForgeQualityGate.evaluateSet(true, true, Boolean.TRUE, failedSet);
+        assertEquals("FAILED", failed.summaryLabel());
+
+        eu.kalafatic.evolution.controller.quality.SemanticQualityEvaluator.SetReport verifiedSet =
+                eu.kalafatic.evolution.controller.quality.SemanticQualityEvaluator.evaluateSet(
+                        java.util.Arrays.asList(
+                                "A transformer model predicts the next token by attending to earlier tokens in the sequence.",
+                                "Attention lets the model weigh earlier tokens when it predicts the next token."),
+                        java.util.Arrays.asList(
+                                "A transformer model learns patterns from text by using attention over the input sequence.",
+                                "Attention lets the model weigh earlier tokens when it predicts the next token."));
+        ForgeQualityGate verified = ForgeQualityGate.evaluateSet(true, true, Boolean.TRUE, verifiedSet);
+        assertEquals("VERIFIED", verified.summaryLabel());
+    }
+
+    @Test
     public void describeListsEveryStageExplicitly() {
         ForgeQualityGate gate = ForgeQualityGate.evaluate(true, true, Boolean.TRUE, null);
         String description = gate.describe();

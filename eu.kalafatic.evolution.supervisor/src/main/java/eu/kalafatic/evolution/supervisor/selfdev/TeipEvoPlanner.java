@@ -33,47 +33,99 @@ public final class TeipEvoPlanner implements EvoPlanner {
                                        DevelopmentTask task, EvidenceReport evidence,
                                        String correlationId, long timeoutSeconds) throws Exception {
         cancelled.set(false);
-        if (delivery == null) {
-            throw new IOException("No TEIP transport is configured for EVO planning");
-        }
         String instruction = buildInstruction(task, evidence);
+        if (delivery == null) {
+            throw new PlanningFailureException(PlanningFailureException.Category.EXECUTION_FAILED,
+                    "No TEIP transport is configured for EVO planning", null,
+                    instruction, null, false);
+        }
         TeipDelivery.Submission submission;
         try {
             submission = delivery.submitAnalysis(workspace, sourceRepository, instruction,
                     correlationId);
         } catch (UnsupportedOperationException e) {
-            throw new IOException("The configured TEIP transport does not support analysis"
-                    + " submissions: " + e.getMessage(), e);
+            throw new PlanningFailureException(PlanningFailureException.Category.EXECUTION_FAILED,
+                    "The configured TEIP transport does not support analysis submissions: "
+                            + e.getMessage(), e, instruction, null, false);
+        } catch (Exception e) {
+            boolean retryable = !looksLikeModelUnavailable(String.valueOf(e.getMessage()));
+            throw new PlanningFailureException(
+                    retryable ? PlanningFailureException.Category.EXECUTION_FAILED
+                            : PlanningFailureException.Category.MODEL_UNAVAILABLE,
+                    "EVO analysis submission failed: " + e.getMessage(), e,
+                    instruction, null, retryable);
         }
         String executionId = submission.executionId();
         long deadline = System.currentTimeMillis() + Math.max(1L, timeoutSeconds) * 1000L;
         while (true) {
             if (cancelled.get()) {
                 cancelQuietly(executionId, "planning cancelled");
-                throw new IOException("EVO planning was cancelled");
+                throw new PlanningFailureException(PlanningFailureException.Category.CANCELLED,
+                        "EVO planning was cancelled", null, instruction, null, false);
             }
             if (System.currentTimeMillis() >= deadline) {
                 cancelQuietly(executionId, "planning timed out");
-                throw new IOException("EVO planning timed out after " + timeoutSeconds + "s");
+                throw new PlanningFailureException(PlanningFailureException.Category.TIMED_OUT,
+                        "EVO planning timed out after " + timeoutSeconds + "s", null,
+                        instruction, null, true);
             }
-            TeipDelivery.State state = delivery.poll(executionId);
+            TeipDelivery.State state;
+            try {
+                state = delivery.poll(executionId);
+            } catch (Exception e) {
+                throw new PlanningFailureException(
+                        PlanningFailureException.Category.EXECUTION_FAILED,
+                        "EVO planning status request failed: " + e.getMessage(), e,
+                        instruction, null, true);
+            }
             if (state != null && state.isTerminal()) {
                 if (!state.isCompleted()) {
-                    throw new IOException("EVO planning reported " + state.status()
+                    String message = "EVO planning reported " + state.status()
                             + (state.message() == null || state.message().isBlank()
-                            ? "" : ": " + state.message()));
+                            ? "" : ": " + state.message());
+                    boolean retryable = !looksLikeModelUnavailable(state.message());
+                    throw new PlanningFailureException(
+                            retryable ? PlanningFailureException.Category.EXECUTION_FAILED
+                                    : PlanningFailureException.Category.MODEL_UNAVAILABLE,
+                            message, null, instruction, state.message(), retryable);
                 }
-                String result = delivery.result(executionId);
-                return DevelopmentProposal.parse(result);
+                String result;
+                try {
+                    result = delivery.result(executionId);
+                } catch (Exception e) {
+                    throw new PlanningFailureException(
+                            PlanningFailureException.Category.EXECUTION_FAILED,
+                            "EVO planning result request failed: " + e.getMessage(), e,
+                            instruction, null, true);
+                }
+                try {
+                    return DevelopmentProposal.parseDetailed(result);
+                } catch (PlanningFailureException e) {
+                    throw e.withInstruction(instruction);
+                }
             }
             try {
                 Thread.sleep(POLL_INTERVAL_MS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 cancelQuietly(executionId, "planning interrupted");
-                throw new IOException("EVO planning was interrupted", e);
+                throw new PlanningFailureException(PlanningFailureException.Category.CANCELLED,
+                        "EVO planning was interrupted", e, instruction, null, false);
             }
         }
+    }
+
+    private static boolean looksLikeModelUnavailable(String message) {
+        if (message == null) {
+            return false;
+        }
+        String lower = message.toLowerCase(java.util.Locale.ROOT);
+        return lower.contains("api key") || lower.contains("api token")
+                || lower.contains("token is not configured") || lower.contains("access token")
+                || lower.contains("requires api") || lower.contains("model not found")
+                || lower.contains("model is not available")
+                || lower.contains("authentication failed")
+                || lower.contains("unauthorized");
     }
 
     @Override
@@ -126,6 +178,11 @@ public final class TeipEvoPlanner implements EvoPlanner {
             sb.append("- constraint: include a regression test for the defect.\n");
         }
         sb.append('\n');
+
+        String rejection = RejectionDiagnostics.format(task);
+        if (!rejection.isBlank()) {
+            sb.append(rejection).append('\n');
+        }
 
         if (evidence != null) {
             sb.append("EVIDENCE SUMMARY\n");

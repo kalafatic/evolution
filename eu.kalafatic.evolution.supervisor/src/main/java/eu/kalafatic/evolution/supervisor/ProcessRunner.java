@@ -8,7 +8,8 @@ import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 public class ProcessRunner {
-    private Process currentProcess;
+    private volatile Process currentProcess;
+    private volatile int lastChildPort = -1;
     private Boolean mockBuildResult;
     private Boolean mockRCPResult;
     private Boolean mockPatchResult;
@@ -108,42 +109,14 @@ public class ProcessRunner {
         // WP3: tests are enabled by default; skipping requires the explicit
         // smoke-build escape hatch (-Devo.build.skipTests=true).
         boolean skipTests = !forceTests && Boolean.getBoolean("evo.build.skipTests");
-        List<String> command = new ArrayList<>();
-        if (PlatformInfo.isWindows()) {
-            File mvnwCmd = new File(variantDir, "mvnw.cmd");
-            if (mvnwCmd.exists()) {
-                command.add(mvnwCmd.getAbsolutePath());
-            } else {
-                command.add("mvn.cmd");
-            }
-            command.add("clean");
-            command.add("verify");
-            command.add("-B");
-            command.add("-ntp");
-            if (skipTests) {
-                command.add("-DskipTests");
-            }
-            command.add("-Pwindows");
-        } else {
-            File mvnw = new File(variantDir, "mvnw");
-            if (mvnw.exists()) {
-                try {
-                    mvnw.setExecutable(true);
-                } catch (Exception e) {
-                    System.err.println("[BUILD] Could not set executable on mvnw: " + e.getMessage());
-                }
-                command.add("./mvnw");
-            } else {
-                command.add("mvn");
-            }
-            command.add("clean");
-            command.add("verify");
-            command.add("-B");
-            command.add("-ntp");
-            if (skipTests) {
-                command.add("-DskipTests");
-            }
-            command.add("-Plinux");
+        if (forceTests) {
+            cleanIgnoredGeneratedState(variantDir, logFile);
+        }
+        List<String> command = buildMavenCommand(variantDir, skipTests, forceTests);
+        File mavenUserHome = new File(System.getProperty("user.home", "."), ".m2");
+        File mavenRepo = new File(mavenUserHome, "repository");
+        if (mavenRepo.isDirectory()) {
+            command.add("-Dmaven.repo.local=" + mavenRepo.getAbsolutePath());
         }
 
         String commandLine = String.join(" ", command);
@@ -155,6 +128,8 @@ public class ProcessRunner {
         pb.directory(variantDir);
         pb.redirectErrorStream(true);
         pb.redirectOutput(ProcessBuilder.Redirect.appendTo(logFile));
+        configureJavaEnvironment(pb);
+        configureIsolatedBuildEnvironment(pb, variantDir, taskId, mavenUserHome);
 
         long start = System.currentTimeMillis();
         try {
@@ -211,6 +186,194 @@ public class ProcessRunner {
         }
     }
 
+    /**
+     * Ensures Maven and product processes run with the same Java runtime as the
+     * Supervisor. The environment's default JAVA_HOME can point at an older JDK
+     * (for example Java 8), which cannot build a Java 25 reactor. This is a
+     * correctness requirement, not a convenience: a build under the wrong JDK
+     * would fail for reasons unrelated to the change under verification.
+     */
+    /**
+     * The deployed product must run on the Supervisor's Java runtime (Java 25),
+     * never on whichever {@code java} happens to be first on the parent PATH.
+     */
+    private static String javaExecutable() {
+        String home = System.getProperty("java.home");
+        if (home == null || home.isBlank()) {
+            return "java";
+        }
+        String os = System.getProperty("os.name", "").toLowerCase();
+        String name = os.contains("win") ? "java.exe" : "java";
+        File candidate = new File(new File(home, "bin"), name);
+        return candidate.isFile() ? candidate.getAbsolutePath() : "java";
+    }
+
+    /**
+     * Removes Git-ignored generated state from the workspace clone so baseline,
+     * iteration and final verification builds start from the same generated-state
+     * condition (test SQLite databases and readiness markers are written relative
+     * to test working directories inside the clone). Only ignored files are
+     * removed; tracked and untracked source is untouched.
+     */
+    private void cleanIgnoredGeneratedState(File variantDir, File logFile) {
+        if (variantDir == null || !new File(variantDir, ".git").exists()) {
+            return;
+        }
+        try {
+            File root = variantDir.getParentFile() != null
+                    ? variantDir.getParentFile() : variantDir;
+            eu.kalafatic.evolution.supervisor.selfdev.SupervisorGit.GitResult result =
+                    new eu.kalafatic.evolution.supervisor.selfdev.SupervisorGit(root)
+                            .cleanIgnored(variantDir);
+            String message = "[BUILD] Clean generated ignored state: "
+                    + result.describe()
+                    + (result.getOutput().isBlank() ? "" : " | " + result.getOutput().trim());
+            System.out.println(message);
+            if (logFile != null) {
+                appendToLog(logFile, message);
+            }
+        } catch (Exception e) {
+            System.err.println("[BUILD] Could not clean ignored generated state: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Isolates each verification build's {@code user.home} so stateful tests
+     * (SQLite users, readiness markers, OpenCode harness state) cannot leak
+     * between the baseline and an iteration build. The Maven repository and
+     * wrapper distribution stay in the real ~/.m2, HOME/XDG provider
+     * configuration stays available to OpenCode via the process environment,
+     * and the configured evo.harness.* properties are passed to the build JVM
+     * so live harness smoke tests use the same configured provider/model.
+     */
+    static void configureIsolatedBuildEnvironment(ProcessBuilder pb, File variantDir,
+                                                  String taskId, File mavenUserHome) {
+        if (mavenUserHome != null && mavenUserHome.isDirectory()) {
+            pb.environment().put("MAVEN_USER_HOME", mavenUserHome.getAbsolutePath());
+        }
+        File sessionDir = variantDir == null ? null : variantDir.getParentFile();
+        if (sessionDir == null) {
+            return;
+        }
+        File buildHome;
+        try {
+            java.nio.file.Files.createDirectories(
+                    new File(sessionDir, "build-homes").toPath());
+            String safe = taskId == null ? "build" : taskId.replaceAll("[^A-Za-z0-9._-]", "_");
+            buildHome = new File(new File(sessionDir, "build-homes"),
+                    safe + "-" + System.nanoTime());
+            java.nio.file.Files.createDirectories(buildHome.toPath());
+        } catch (Exception e) {
+            System.err.println("[BUILD] Could not create isolated build home: " + e.getMessage());
+            return;
+        }
+        StringBuilder options = new StringBuilder();
+        String existing = pb.environment().get("JAVA_TOOL_OPTIONS");
+        if (existing != null && !existing.isBlank()) {
+            options.append(existing.trim());
+        }
+        appendJavaOption(options, "-Duser.home=" + buildHome.getAbsolutePath());
+        for (String name : System.getProperties().stringPropertyNames()) {
+            if (!name.startsWith("evo.harness.")) {
+                continue;
+            }
+            String value = System.getProperty(name);
+            if (value == null || value.contains(" ")) {
+                continue;
+            }
+            appendJavaOption(options, "-D" + name + "=" + value);
+        }
+        if (options.length() > 0) {
+            pb.environment().put("JAVA_TOOL_OPTIONS", options.toString());
+        }
+    }
+
+    private static void appendJavaOption(StringBuilder options, String option) {
+        if (options.length() > 0) {
+            options.append(' ');
+        }
+        options.append(option);
+    }
+
+    private static void configureJavaEnvironment(ProcessBuilder pb) {
+        if (pb == null) {
+            return;
+        }
+        String javaHome = System.getProperty("java.home");
+        if (javaHome == null || javaHome.isBlank()) {
+            return;
+        }
+        pb.environment().put("JAVA_HOME", javaHome);
+        String path = pb.environment().getOrDefault("PATH", "");
+        String javaBin = javaHome + File.separator + "bin";
+        if (!path.contains(javaBin)) {
+            pb.environment().put("PATH", javaBin + File.pathSeparator + path);
+        }
+    }
+
+    /**
+     * Builds the Maven reactor command for one verification build.
+     *
+     * <p>Supervisor-owned verification always executes the tests and continues
+     * the reactor to product packaging when tests fail
+     * ({@code -Dmaven.test.failure.ignore=true}). Build/package success and test
+     * success are separate conditions: the acceptance evaluator rejects any new
+     * failure using the parsed Surefire/Tycho reports. Without this, a project
+     * with pre-existing (known) test failures could never produce a deployable
+     * product and could never be developed autonomously.</p>
+     */
+    static List<String> buildMavenCommand(File variantDir, boolean skipTests, boolean forceTests) {
+        List<String> command = new ArrayList<>();
+        if (PlatformInfo.isWindows()) {
+            File mvnwCmd = new File(variantDir, "mvnw.cmd");
+            if (mvnwCmd.exists()) {
+                command.add(mvnwCmd.getAbsolutePath());
+            } else {
+                command.add("mvn.cmd");
+            }
+            command.add("clean");
+            command.add("verify");
+            command.add("-B");
+            command.add("-ntp");
+            if (skipTests) {
+                command.add("-DskipTests");
+            }
+            if (forceTests) {
+                command.add("-Dmaven.test.failure.ignore=true");
+                command.add("-Dsurefire.timeout=7200");
+            }
+            command.add("-Pwindows");
+        } else {
+            File mvnw = new File(variantDir, "mvnw");
+            if (mvnw.exists()) {
+                try {
+                    mvnw.setExecutable(true);
+                } catch (Exception e) {
+                    System.err.println("[BUILD] Could not set executable on mvnw: " + e.getMessage());
+                }
+                command.add("./mvnw");
+            } else {
+                command.add("mvn");
+            }
+            command.add("clean");
+            command.add("verify");
+            command.add("-B");
+            command.add("-ntp");
+            if (skipTests) {
+                command.add("-DskipTests");
+            }
+            if (forceTests) {
+                command.add("-Dmaven.test.failure.ignore=true");
+                // A non-hermetic test that blocks the fork must not block the whole
+                // lifecycle. The timeout is recorded as a test failure and the
+                // reactor continues; acceptance still compares the failure set.
+                command.add("-Dsurefire.timeout=7200");
+            }
+            command.add("-Plinux");
+        }
+        return command;
+    }
+
     public boolean runTests(File variantDir) {
         return runTests(variantDir, null);
     }
@@ -230,6 +393,7 @@ public class ProcessRunner {
         ProcessBuilder pb = new ProcessBuilder(mvnCmd, "test", "-B", "-ntp");
         pb.directory(variantDir);
         pb.redirectErrorStream(true);
+        configureJavaEnvironment(pb);
         pb.redirectOutput(ProcessBuilder.Redirect.appendTo(logFile));
 
         try {
@@ -306,6 +470,7 @@ public class ProcessRunner {
                 System.err.println("[RUN] No free child port available (port conflict). Aborting application startup.");
                 return false;
             }
+            lastChildPort = portToUse;
             boolean ready = prepareNetworkAndExecutableAccess(executable, portToUse);
             if (!ready) {
                 System.err.println("[RUN] Mandatory network readiness gate failed for executable: " + executable.getAbsolutePath() + ". Aborting application startup.");
@@ -320,6 +485,7 @@ public class ProcessRunner {
 
             ProcessBuilder pb = new ProcessBuilder(command);
             pb.directory(executable.getParentFile());
+            configureJavaEnvironment(pb);
             try {
                 Process p = pb.start();
                 boolean finished = p.waitFor(5, TimeUnit.SECONDS);
@@ -366,6 +532,15 @@ public class ProcessRunner {
             }
         } catch (Exception ignored) {}
         return null;
+    }
+
+    private static File findLauncherJar(File pluginsDir) {
+        if (pluginsDir == null || !pluginsDir.isDirectory()) {
+            return null;
+        }
+        File[] jars = pluginsDir.listFiles((dir, name) ->
+                name.startsWith("org.eclipse.equinox.launcher_") && name.endsWith(".jar"));
+        return jars != null && jars.length > 0 ? jars[0] : null;
     }
 
     public boolean verifyApplication(File variantDir) {
@@ -429,17 +604,39 @@ public class ProcessRunner {
     }
 
     public void stopRCP() {
-        if (currentProcess != null && currentProcess.isAlive()) {
+        Process process = currentProcess;
+        if (process != null && process.isAlive()) {
             System.out.println("[RUN] Stopping current RCP process...");
-            currentProcess.destroy();
+            // Terminate descendants first so a launcher-forked child cannot be
+            // orphaned after the launcher exits.
             try {
-                if (!currentProcess.waitFor(5, TimeUnit.SECONDS)) {
-                    currentProcess.destroyForcibly();
+                process.descendants().forEach(ProcessHandle::destroy);
+            } catch (Throwable ignored) {}
+            process.destroy();
+            try {
+                if (!process.waitFor(5, TimeUnit.SECONDS)) {
+                    try {
+                        process.descendants().forEach(ProcessHandle::destroyForcibly);
+                    } catch (Throwable ignored) {}
+                    process.destroyForcibly();
                 }
             } catch (InterruptedException e) {
-                currentProcess.destroyForcibly();
+                process.destroyForcibly();
+                Thread.currentThread().interrupt();
             }
         }
+        lastChildPort = -1;
+    }
+
+    /** Port used by the most recent child EVO/RCP launch, or -1. */
+    public int getLastChildPort() {
+        return lastChildPort;
+    }
+
+    /** PID of the currently owned child process, or -1. */
+    public long getCurrentPid() {
+        Process process = currentProcess;
+        return process == null || !process.isAlive() ? -1L : process.pid();
     }
 
     /**
@@ -455,6 +652,16 @@ public class ProcessRunner {
     }
 
     public boolean runRCP(File variantDir, String targetPath, String statePath, String taskId) {
+        return runRCP(variantDir, targetPath, statePath, taskId, null);
+    }
+
+    /**
+     * Launches the deployed EVO with an explicit child environment. The env is
+     * used for the TEIP security/token/harness contract without putting secrets
+     * on the command line or changing the Supervisor process environment.
+     */
+    public boolean runRCP(File variantDir, String targetPath, String statePath, String taskId,
+                          java.util.Map<String, String> childEnvironment) {
         if (mockRCPResult != null) {
             System.out.println("[MOCK RUN] Returning mock result: " + mockRCPResult);
             if (onRCPStart != null) {
@@ -462,6 +669,30 @@ public class ProcessRunner {
             }
             return mockRCPResult;
         }
+        return launchRCP(variantDir, targetPath, statePath, taskId, childEnvironment, true);
+    }
+
+    /**
+     * Launches the deployed product and returns as soon as the process is alive.
+     *
+     * <p>This is the lifecycle variant used by the Supervisor deployment cycle:
+     * a long-running EVO must not be awaited here. Readiness is verified by the
+     * caller against the product's HTTP endpoint.</p>
+     */
+    public boolean startRCP(File variantDir, String targetPath, String statePath, String taskId,
+                            java.util.Map<String, String> childEnvironment) {
+        if (mockRCPResult != null) {
+            System.out.println("[MOCK RUN] Returning mock result: " + mockRCPResult);
+            if (onRCPStart != null) {
+                onRCPStart.run();
+            }
+            return mockRCPResult;
+        }
+        return launchRCP(variantDir, targetPath, statePath, taskId, childEnvironment, false);
+    }
+
+    private boolean launchRCP(File variantDir, String targetPath, String statePath, String taskId,
+                              java.util.Map<String, String> childEnvironment, boolean waitForExit) {
         stopRCP();
         System.out.println("[RUN] Running RCP/EVO in " + variantDir.getAbsolutePath() + " with target: " + targetPath);
 
@@ -482,16 +713,33 @@ public class ProcessRunner {
         }
 
         List<String> command = new ArrayList<>();
-        boolean isExecutable = targetFile.getName().endsWith(".exe") || targetFile.getName().endsWith(".sh") || targetFile.getName().equalsIgnoreCase("evo");
 
-        File parentDir = targetFile.getParentFile();
-        File pluginsDir = parentDir != null ? new File(parentDir, "plugins") : null;
+        // The target may be a product directory (the deployment layout) or an
+        // executable. Resolve the real launcher before the readiness gate so the
+        // gate and the command always refer to the same artifact.
+        File productDir = targetFile.isDirectory() ? targetFile : targetFile.getParentFile();
+        File executable = null;
         File launcherJar = null;
-        if (pluginsDir != null && pluginsDir.exists()) {
-            File[] jars = pluginsDir.listFiles((dir, name) -> name.startsWith("org.eclipse.equinox.launcher_") && name.endsWith(".jar"));
-            if (jars != null && jars.length > 0) {
-                launcherJar = jars[0];
+        if (targetFile.isDirectory()) {
+            executable = findExecutableInDir(targetFile);
+            launcherJar = findLauncherJar(new File(targetFile, "plugins"));
+        } else {
+            boolean namedExecutable = targetFile.getName().endsWith(".exe")
+                    || targetFile.getName().endsWith(".sh")
+                    || targetFile.getName().equalsIgnoreCase("evo");
+            if (namedExecutable) {
+                executable = targetFile;
             }
+            launcherJar = productDir == null ? null : findLauncherJar(new File(productDir, "plugins"));
+        }
+        if (executable == null && (launcherJar == null || !launcherJar.exists())) {
+            File logDir = new File(variantDir, "self-dev-run");
+            File taskLogFile = new File(logDir, (taskId != null) ? "task_execution_" + taskId + ".log" : "evo_execution.log");
+            String errStr = "[RUN] No launchable executable or Equinox launcher found for target: "
+                    + targetFile.getAbsolutePath() + ". Aborting RCP launch.";
+            System.err.println(errStr);
+            appendToLog(taskLogFile, errStr);
+            return false;
         }
 
         int portToUse = resolveChildPort();
@@ -503,33 +751,35 @@ public class ProcessRunner {
             appendToLog(taskLogFile, errStr);
             return false;
         }
-        boolean ready = prepareNetworkAndExecutableAccess(targetFile, portToUse);
+        lastChildPort = portToUse;
+        File gateTarget = executable != null ? executable : launcherJar;
+        boolean ready = prepareNetworkAndExecutableAccess(gateTarget, portToUse);
         if (!ready) {
             File logDir = new File(variantDir, "self-dev-run");
             File taskLogFile = new File(logDir, (taskId != null) ? "task_execution_" + taskId + ".log" : "evo_execution.log");
-            String errStr = "[RUN] Mandatory network readiness gate failed for target: " + targetFile.getAbsolutePath() + ". Aborting RCP launch.";
+            String errStr = "[RUN] Mandatory network readiness gate failed for target: " + gateTarget.getAbsolutePath() + ". Aborting RCP launch.";
             System.err.println(errStr);
             appendToLog(taskLogFile, errStr);
             return false;
         }
 
-        if (isExecutable && targetFile.exists() && PlatformInfo.isValidExecutable(targetFile)) {
+        if (executable != null && executable.exists() && PlatformInfo.isValidExecutable(executable)) {
             if (!PlatformInfo.isWindows()) {
                 try {
-                    targetFile.setExecutable(true, false);
+                    executable.setExecutable(true, false);
                 } catch (Exception ignored) {}
             }
-            command.add(targetFile.getAbsolutePath());
+            command.add(executable.getAbsolutePath());
         } else if (launcherJar != null && launcherJar.exists()) {
-            System.out.println("[RUN] Executable invalid or missing companion shared library. Using Equinox Launcher JAR: " + launcherJar.getAbsolutePath());
-            command.add("java");
+            System.out.println("[RUN] Using Equinox Launcher JAR: " + launcherJar.getAbsolutePath());
+            command.add(javaExecutable());
             if (statePath != null) {
                 command.add("-Dstate=" + statePath);
             }
             command.add("-jar");
             command.add(launcherJar.getAbsolutePath());
         } else {
-            command.add("java");
+            command.add(javaExecutable());
             if (statePath != null) {
                 command.add("-Dstate=" + statePath);
             }
@@ -546,8 +796,16 @@ public class ProcessRunner {
         }
 
         ProcessBuilder pb = new ProcessBuilder(command);
-        File workDir = targetFile.getParentFile() != null && targetFile.getParentFile().exists() ? targetFile.getParentFile() : variantDir;
+        File workDir = productDir != null && productDir.exists() ? productDir : variantDir;
         pb.directory(workDir);
+        if (childEnvironment != null) {
+            for (java.util.Map.Entry<String, String> entry : childEnvironment.entrySet()) {
+                if (entry.getKey() != null && entry.getValue() != null) {
+                    pb.environment().put(entry.getKey(), entry.getValue());
+                }
+            }
+        }
+        configureJavaEnvironment(pb);
 
         File logDir = new File(variantDir, "self-dev-run");
         if (!logDir.exists()) {
@@ -568,6 +826,9 @@ public class ProcessRunner {
             Process process = currentProcess;
             System.out.println("[RUN] Process started successfully. PID: " + process.pid());
 
+            if (!waitForExit) {
+                return process.isAlive();
+            }
             boolean finished = process.waitFor(10, TimeUnit.MINUTES);
             if (!finished) {
                 System.err.println("[RUN] Timeout reached. Killing process PID: " + process.pid());

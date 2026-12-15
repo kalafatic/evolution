@@ -101,6 +101,7 @@ public final class SelfDevWorkspace {
                     + " into persistent session workspace: " + clone.describe()
                     + (clone.getOutput().isEmpty() ? "" : " | " + clone.getOutput().trim()));
         }
+        git.ensureSessionExcludes(cloneDir);
         String baseline = git.headCommit(cloneDir);
         if (baseline == null || baseline.isBlank()) {
             throw new IOException("Cloned session workspace has no baseline commit (source repository may be empty): "
@@ -126,6 +127,7 @@ public final class SelfDevWorkspace {
         if (baselineCommit == null || baselineCommit.isBlank()) {
             throw new IOException("Session baseline commit is missing");
         }
+        new SupervisorGit(runDir).ensureSessionExcludes(cloneDir);
         return new SelfDevWorkspace(runDir.getName(), runDir, cloneDir,
                 sourceRepository == null ? null : sourceRepository.getAbsoluteFile(), baselineCommit);
     }

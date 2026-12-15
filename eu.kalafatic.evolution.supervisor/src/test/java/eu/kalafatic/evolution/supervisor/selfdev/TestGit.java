@@ -70,10 +70,33 @@ final class TestGit {
         return output;
     }
 
-    /** Creates a synthetic Surefire report tree and returns the workspace root. */
+    /**
+     * Creates a synthetic but structurally realistic reactor workspace:
+     * root pom with one module, an eclipse-test-plugin module pom, coherent
+     * Surefire reports and a complete BUILD SUCCESS reactor log.
+     */
     static File surefire(File workspace, int tests, List<String> failingTestNames) throws IOException {
         File reports = new File(workspace, "module/target/surefire-reports");
         Files.createDirectories(reports.toPath());
+        File rootPom = new File(workspace, "pom.xml");
+        if (!rootPom.exists()) {
+            Files.writeString(rootPom.toPath(),
+                    "<project><modelVersion>4.0.0</modelVersion>"
+                            + "<groupId>fixture</groupId><artifactId>fixture-aggregator</artifactId>"
+                            + "<version>1</version><packaging>pom</packaging>"
+                            + "<modules><module>module</module></modules></project>",
+                    StandardCharsets.UTF_8);
+        }
+        File modulePom = new File(workspace, "module/pom.xml");
+        if (!modulePom.exists()) {
+            Files.createDirectories(modulePom.getParentFile().toPath());
+            Files.writeString(modulePom.toPath(),
+                    "<project><modelVersion>4.0.0</modelVersion>"
+                            + "<groupId>fixture</groupId><artifactId>module</artifactId>"
+                            + "<version>1</version><packaging>eclipse-test-plugin</packaging>"
+                            + "</project>",
+                    StandardCharsets.UTF_8);
+        }
         StringBuilder xml = new StringBuilder();
         xml.append("<testsuite tests=\"").append(tests)
                 .append("\" failures=\"").append(failingTestNames.size())
@@ -88,11 +111,25 @@ final class TestGit {
         }
         xml.append("</testsuite>");
         Files.writeString(new File(reports, "TEST-C.xml").toPath(), xml.toString(), StandardCharsets.UTF_8);
+        File log = new File(workspace, "build.log");
+        Files.writeString(log.toPath(),
+                "[INFO] --- tycho-surefire:5.0.4:test (default-test) @ module ---\n"
+                        + "Tests run: " + tests + ", Failures: " + failingTestNames.size()
+                        + ", Errors: 0, Skipped: 0\n"
+                        + "[INFO] Reactor Summary for fixture-aggregator 1:\n"
+                        + "[INFO] \n"
+                        + "[INFO] fixture-aggregator ............................... SUCCESS [  0.001 s]\n"
+                        + "[INFO] module ............................................ SUCCESS [  0.001 s]\n"
+                        + "[INFO] ------------------------------------------------------------------------\n"
+                        + "[INFO] BUILD SUCCESS\n"
+                        + "[INFO] ------------------------------------------------------------------------\n"
+                        + "[INFO] Total time:  0.001 s\n",
+                StandardCharsets.UTF_8);
         return workspace;
     }
 
     static BuildTestEvidence evidence(File workspace) {
-        return BuildTestEvidence.capture(workspace, null, "mvn clean verify",
-                BuildTestEvidence.Status.COMPLETED, 0, 1L);
+        return BuildTestEvidence.capture(workspace, new File(workspace, "build.log"),
+                "mvn clean verify", BuildTestEvidence.Status.COMPLETED, 0, 1L);
     }
 }

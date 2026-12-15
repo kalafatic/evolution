@@ -8,11 +8,12 @@ import eu.kalafatic.evolution.supervisor.DevelopmentTask;
 /**
  * Verifies that the evidence a task was created from is actually resolved.
  *
- * <p>Only re-observable project evidence (test reports, build evidence, TODO
- * markers, defect registers, performance documents) is checked. Logs and
- * rejected-iteration records are not required to disappear, because deleting a
- * log is not a fix. The check complements the generic build/test acceptance
- * contract; it does not replace it.</p>
+ * <p>Only evidence whose absence is a meaningful resolution signal is checked:
+ * a failing test report and a TODO/FIXME marker. Logs, historical build
+ * artefacts, defect registers and performance documents are not required to
+ * disappear (deleting a log or a measurement document is not a fix), so the
+ * generic build/test acceptance contract and the task-specific criteria apply.
+ * The check complements the acceptance contract; it does not replace it.</p>
  */
 public final class TaskEvidenceVerifier {
 
@@ -21,7 +22,7 @@ public final class TaskEvidenceVerifier {
         RESOLVED,
         /** The task's evidence is still present after the change. */
         STILL_PRESENT,
-        /** The evidence is not re-observable; the generic contract applies. */
+        /** The evidence is not a resolution signal; the generic contract applies. */
         NOT_APPLICABLE
     }
 
@@ -37,24 +38,58 @@ public final class TaskEvidenceVerifier {
 
     public Outcome verify(DevelopmentTask task, File workspace, File sessionDir,
                           String sourceHead) {
+        return verify(task, workspace, sessionDir, sourceHead, null);
+    }
+
+    public Outcome verify(DevelopmentTask task, File workspace, File sessionDir,
+                          String sourceHead, BuildTestEvidence acceptanceEvidence) {
         if (task == null || task.getFingerprint() == null || task.getFingerprint().isBlank()) {
             return Outcome.NOT_APPLICABLE;
         }
-        if (!isReobservable(task)) {
+        if (!isVerifiable(task)) {
             return Outcome.NOT_APPLICABLE;
+        }
+        String fingerprint = task.getFingerprint();
+        if (fingerprint.regionMatches(true, 0, "TEST|", 0, 5)
+                && acceptanceEvidence != null) {
+            String testId = fingerprint.substring(5);
+            return acceptanceEvidence.getFailingTests().contains(testId)
+                    ? Outcome.STILL_PRESENT : Outcome.RESOLVED;
         }
         if (workspace == null || !workspace.isDirectory()) {
             return Outcome.NOT_APPLICABLE;
         }
         EvidenceReport report = collector.collect(workspace, sessionDir, sourceHead);
         for (EvidenceItem item : report.getItems()) {
-            if (task.getFingerprint().equals(item.getFingerprint())) {
+            if (fingerprint.equals(item.getFingerprint())) {
                 return Outcome.STILL_PRESENT;
             }
         }
         return Outcome.RESOLVED;
     }
 
+    /**
+     * True only for evidence whose disappearance is a meaningful resolution:
+     * a failing test or a TODO/FIXME marker.
+     */
+    static boolean isVerifiable(DevelopmentTask task) {
+        if (task == null || task.getFingerprint() == null) {
+            return false;
+        }
+        DevelopmentCategory category = task.categoryOrFallback();
+        String upper = task.getFingerprint().toUpperCase(Locale.ROOT);
+        if (upper.startsWith("TEST|")) {
+            return category == DevelopmentCategory.CORRECTNESS
+                    || category == DevelopmentCategory.STABILIZATION;
+        }
+        if (upper.startsWith("TODO|")) {
+            return category == DevelopmentCategory.IMPROVEMENT
+                    || category == DevelopmentCategory.REFACTORING;
+        }
+        return false;
+    }
+
+    /** True when the evidence source is re-observed by the discovery cycle. */
     static boolean isReobservable(DevelopmentTask task) {
         if (task == null) {
             return false;

@@ -38,14 +38,14 @@ import org.w3c.dom.NodeList;
 public final class EvidenceCollector {
 
     private static final int MAX_ITEMS = 600;
-    private static final int MAX_FILES = 8000;
+    private static final int MAX_FILES = 20000;
     private static final long MAX_FILE_BYTES = 512 * 1024;
     private static final int MAX_DETAIL = 2000;
     private static final Set<String> SKIPPED_DIRECTORIES = Set.of(
             ".git", "node_modules", "dist", ".settings", "models", "backups");
     private static final Set<String> TEXT_EXTENSIONS = Set.of(
             "java", "kt", "kts", "xml", "properties", "json", "md", "txt", "yml", "yaml",
-            "js", "ts", "tsx", "jsx", "py", "c", "h", "cpp", "hpp", "gradle", "sh");
+            "js", "ts", "tsx", "jsx", "py", "c", "h", "cpp", "hpp", "gradle", "sh", "log");
     private static final Pattern TODO_PATTERN = Pattern.compile("\\b(TODO|FIXME|XXX|HACK)\\b");
     private static final Pattern LOG_ERROR_PATTERN = Pattern.compile(
             "(?i)\\b(ERROR|FATAL|SEVERE)\\b|Exception|OutOfMemoryError|timed out|BUILD FAILURE");
@@ -310,12 +310,14 @@ public final class EvidenceCollector {
         if (logs.isEmpty()) {
             return false;
         }
+        boolean found = false;
         Map<String, Integer> perFingerprint = new LinkedHashMap<>();
         for (File log : logs) {
             String text = readText(log, MAX_FILE_BYTES);
             if (text == null) {
                 continue;
             }
+            found = true;
             String relative = log.getAbsolutePath().startsWith(workspace.getAbsolutePath())
                     ? relative(workspace, log) : relative(sessionDir, log);
             String[] lines = text.split("\\R");
@@ -340,7 +342,7 @@ public final class EvidenceCollector {
                         sha256(log), Map.of("line", i + 1, "logFile", relative)));
             }
         }
-        return !report.getItems().isEmpty();
+        return found;
     }
 
     // ------------------------------------------------------------------
@@ -386,7 +388,7 @@ public final class EvidenceCollector {
 
     private boolean collectDefectDocuments(File workspace, EvidenceReport report) {
         List<File> docs = new ArrayList<>();
-        collectTextFiles(workspace, docs, 200);
+        collectTextFiles(workspace, docs, 4000);
         boolean found = false;
         int documents = 0;
         for (File file : docs) {
@@ -410,8 +412,9 @@ public final class EvidenceCollector {
                     continue;
                 }
                 String upper = line.toUpperCase(Locale.ROOT);
-                if (!(upper.contains("|OPEN|") || upper.contains("|CRITICAL|")
-                        || upper.contains("|HIGH|") || upper.contains("|REOPENED|"))) {
+                String pipeNormalized = upper.replaceAll("\\s*\\|\\s*", "|");
+                if (!(pipeNormalized.contains("|OPEN|") || pipeNormalized.contains("|CRITICAL|")
+                        || pipeNormalized.contains("|HIGH|") || pipeNormalized.contains("|REOPENED|"))) {
                     continue;
                 }
                 found = true;
@@ -463,7 +466,7 @@ public final class EvidenceCollector {
             itemBudget--;
             String relative = relative(workspace, file);
             report.add(EvidenceItem.of(EvidenceType.PERFORMANCE_MEASUREMENT, "LOW", relative,
-                    "file", "Performance measurement evidence: " + relative, truncate(text),
+                    relative, "Performance measurement evidence: " + relative, truncate(text),
                     "PERF|" + relative, sha256(file), Map.of("document", relative)));
         }
         return found;

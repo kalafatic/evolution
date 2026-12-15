@@ -34,10 +34,10 @@ public class OpenCodeCodingHarnessAdapter implements CodingHarnessAdapter {
     public static final String APPLICATION_NAME = "OpenCode CLI";
     public static final String APPLICATION_TYPE = "OPENCODE";
 
-    private volatile String binary = "opencode";
-    private volatile String agent = "build";
-    private volatile String model = "";
-    private volatile boolean autoApprove = false;
+    private volatile String binary = System.getProperty("evo.harness.opencode.binary", "opencode");
+    private volatile String agent = System.getProperty("evo.harness.opencode.agent", "build");
+    private volatile String model = System.getProperty("evo.harness.opencode.model", "");
+    private volatile boolean autoApprove = Boolean.getBoolean("evo.harness.opencode.autoApprove");
     private volatile long timeoutSeconds = 900L;
 
     @Override
@@ -156,11 +156,10 @@ public class OpenCodeCodingHarnessAdapter implements CodingHarnessAdapter {
             command.add(normalizeModel(model));
         }
         command.add("--print-logs");
-        // Explicit target directory: keeps OpenCode's project resolution on the intended
-        // development target (verified: without --dir, project fallback can redirect writes
-        // outside the requested directory).
-        command.add("--dir");
-        command.add(targetDir.getAbsolutePath());
+        // OpenCode CLI v2.4.0 runs in the ProcessBuilder working directory. The
+        // legacy --dir flag was removed from the CLI; passing it makes every
+        // execution fail. Target containment is enforced by pb.directory(targetDir)
+        // and by collectModifiedFiles() rejecting paths outside the target.
         if (autoApprove) {
             command.add("--auto");
         }

@@ -141,4 +141,21 @@ public class ForgeExperimentStoreTest {
         assertFalse(store.hasCandidateMetadata(expId, "cand-C"));
         assertFalse(store.listCandidates(expId).contains("cand-C"));
     }
+
+    @Test
+    public void finalQualityGateOverwritesSearchCompletionPlaceholder() throws Exception {
+        ForgeExperimentStore store = new ForgeExperimentStore(tempFolder.newFolder("experiments").toPath());
+        String expId = store.createExperiment("fp-gate", config());
+        // Search completion records a non-approval placeholder.
+        store.markExperimentComplete(expId, "cand-A", "PENDING_FINAL_VALIDATION", "NOT_PUBLISHED");
+        JSONObject afterSearch = store.loadExperiment(expId);
+        assertEquals("PENDING_FINAL_VALIDATION", afterSearch.optString("finalQualityGateResult"));
+
+        // The final gate overwrites it with the authoritative verdict and publication state.
+        store.markFinalQualityGate(expId, "FAILED", "NOT_PUBLISHED");
+        JSONObject afterGate = store.loadExperiment(expId);
+        assertEquals("FAILED", afterGate.optString("finalQualityGateResult"));
+        assertEquals("NOT_PUBLISHED", afterGate.optString("publicationState"));
+        assertEquals("COMPLETED", afterGate.optString("state"));
+    }
 }

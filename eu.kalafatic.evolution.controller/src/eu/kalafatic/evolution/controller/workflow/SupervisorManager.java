@@ -36,19 +36,19 @@ public class SupervisorManager {
             getEventBus().publish(new RuntimeEvent(
                 RuntimeEventType.MODE_CHANGED, context.getSessionId(), "SupervisorManager", "SELF_DEV_MODE"));
         }
-        // Lifecycle handoff: when the current request carries an objective, transfer
-        // it to the Supervisor, which becomes the sole lifecycle and Git authority.
+        // Lifecycle handoff: the Supervisor becomes the sole lifecycle and Git
+        // authority. A blank objective starts autonomous evidence-driven discovery;
+        // a non-blank objective is queued as the first user task.
         String objective = resolveObjective();
-        if (objective != null) {
-            TaskResult submission = controller.submitDevelopmentTask(objective);
-            if (submission != null && submission.isSuccess()) {
-                publishStatus("TASK_TRANSFERRED");
-            } else {
-                publishStatus("TASK_TRANSFER_FAILED");
-                if (context != null) {
-                    context.log("[SUPERVISOR] SELF-DEV objective transfer failed: "
-                            + (submission != null ? submission.getMessage() : "no response"));
-                }
+        TaskResult submission = controller.submitDevelopmentTask(
+                objective == null ? "" : objective);
+        if (submission != null && submission.isSuccess()) {
+            publishStatus(objective == null ? "AUTONOMOUS_SESSION_STARTED" : "TASK_TRANSFERRED");
+        } else {
+            publishStatus("SESSION_START_FAILED");
+            if (context != null) {
+                context.log("[SUPERVISOR] SELF-DEV session start failed: "
+                        + (submission != null ? submission.getMessage() : "no response"));
             }
         }
     }
@@ -80,7 +80,10 @@ public class SupervisorManager {
     }
 
     public void stop() {
-        if (controller != null) controller.stopBootstrap();
+        if (controller != null) {
+            controller.stopDevelopment();
+            controller.stopBootstrap();
+        }
         publishStatus("STOPPED");
     }
 

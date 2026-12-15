@@ -185,10 +185,10 @@ public class ReferenceEvoInferenceEngine implements EvoInferenceEngine {
         int maxSeqLen = model.getMaxSeqLen();
         int maxTokensToGenerate = request.getMaxTokens();
         Set<Integer> stopTokens = request.getStopTokenIds();
-        Random rng = new Random();
+        Random rng = request.getSeed() != null ? new Random(request.getSeed()) : new Random();
 
         List<Integer> generatedTokens = new ArrayList<>();
-        InferenceResult.TerminationReason terminationReason = InferenceResult.TerminationReason.MAX_TOKENS_REACHED;
+        InferenceResult.TerminationReason terminationReason = InferenceResult.TerminationReason.MAX_NEW_TOKENS;
         Tensor lastLogits = null;
 
         int eosTokenId = 2;
@@ -245,6 +245,12 @@ public class ReferenceEvoInferenceEngine implements EvoInferenceEngine {
                 System.out.printf("[EvoInferenceEngine] Generation cancelled at step %d/%d.%n", step, maxTokensToGenerate);
                 break;
             }
+            if (request.getTimeoutMs() > 0 && (System.currentTimeMillis() - startTime) >= request.getTimeoutMs()) {
+                terminationReason = InferenceResult.TerminationReason.TIMEOUT;
+                System.out.printf("[EvoInferenceEngine] Generation timed out after %d ms at step %d/%d.%n",
+                        request.getTimeoutMs(), step, maxTokensToGenerate);
+                break;
+            }
 
             if (step > 0) {
                 int lastToken = currentTokens.get(currentTokens.size() - 1);
@@ -271,23 +277,25 @@ public class ReferenceEvoInferenceEngine implements EvoInferenceEngine {
                         nextToken, piece.replace("\n", "\\n"), decodedChunk.replace("\n", "\\n"), cumulativeDecoded.replace("\n", "\\n"), step + 1, maxTokensToGenerate, tokPerSec);
             }
 
-            // Termination is a distinct concept from token classification. Only the
-            // EOS token (and any explicitly requested stop tokens) may terminate
-            // generation; <unk>, <bos> and other special tokens must NOT stop
-            // generation (a model emitting <unk> must keep decoding, not halt early).
-            boolean isEos = (eosTokenId != -1 && nextToken == eosTokenId)
-                    || (stopTokens != null && stopTokens.contains(nextToken));
-
-            if (isEos) {
+            // Termination is a distinct concept from token classification. EOS and explicit
+            // stop tokens are distinct reasons; <unk>, <bos> and other special tokens must NOT
+            // stop generation (a model emitting <unk> must keep decoding, not halt early).
+            if (eosTokenId != -1 && nextToken == eosTokenId) {
                 terminationReason = InferenceResult.TerminationReason.EOS_REACHED;
                 System.out.printf("[EvoInferenceEngine] Generation stopped. Reason: EOS_REACHED (tokenId=%d, eosTokenId=%d, piece='%s', step=%d)%n",
                         nextToken, eosTokenId, piece, step + 1);
                 break;
             }
+            if (stopTokens != null && stopTokens.contains(nextToken)) {
+                terminationReason = InferenceResult.TerminationReason.STOP_SEQUENCE;
+                System.out.printf("[EvoInferenceEngine] Generation stopped. Reason: STOP_SEQUENCE (tokenId=%d, piece='%s', step=%d)%n",
+                        nextToken, piece, step + 1);
+                break;
+            }
 
             if (currentTokens.size() >= maxSeqLen) {
-                terminationReason = InferenceResult.TerminationReason.MAX_TOKENS_REACHED;
-                System.out.printf("[EvoInferenceEngine] Generation stopped. Reason: MAX_SEQ_LEN_REACHED (seqLen=%d, maxSeqLen=%d)%n",
+                terminationReason = InferenceResult.TerminationReason.MAX_NEW_TOKENS;
+                System.out.printf("[EvoInferenceEngine] Generation stopped. Reason: MAX_NEW_TOKENS (context limit seqLen=%d, maxSeqLen=%d)%n",
                         currentTokens.size(), maxSeqLen);
                 break;
             }

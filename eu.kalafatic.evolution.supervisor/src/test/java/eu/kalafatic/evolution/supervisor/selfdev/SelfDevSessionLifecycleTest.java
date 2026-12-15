@@ -406,6 +406,11 @@ public class SelfDevSessionLifecycleTest {
             assertEquals("accepted commit must be preserved", commit, TestGit.head(workspace));
             assertTrue(new File(sessionDir, "final/summary.json").exists());
             assertTrue(new File(sessionDir, "final/summary.md").exists());
+            assertTrue(new File(sessionDir, "final/final-evidence.txt").exists());
+            @SuppressWarnings("unchecked")
+            Map<String, Object> summary = (Map<String, Object>) finalize.get("result");
+            assertEquals(Boolean.TRUE, summary.get("finalVerified"));
+            assertEquals("COMPLETED", summary.get("state"));
             assertTrue(new File(workspace, "final.txt").exists());
 
             Map<String, Object> pushAfterFinalize = new LinkedHashMap<>();
@@ -413,6 +418,44 @@ public class SelfDevSessionLifecycleTest {
             pushAfterFinalize.put("branch", "master");
             assertEquals("REJECTED",
                     harness.command(sessionId, Type.PUSH, pushAfterFinalize, null).get("status"));
+        }
+    }
+
+    @Test
+    public void finalizationRequiresAPassingFinalBuildAndTests() throws Exception {
+        File source = TestGit.initRepo(tempFolder.newFolder("source-11"));
+        File base = tempFolder.newFolder("base-11");
+        BuildTestEvidence passing = SessionTestHarness.evidence(
+                tempFolder.newFolder("p-11"), 2, List.of());
+        BuildTestEvidence failing = SessionTestHarness.evidence(
+                tempFolder.newFolder("f-11"), 2, List.of("t1"));
+
+        try (SessionTestHarness harness = new SessionTestHarness(base, source)) {
+            harness.build.reset(passing);
+            String sessionId = harness.startSession();
+            harness.awaitState(sessionId, SessionState.READY, 20000);
+            harness.delivery.onSubmit((iteration, workspace) ->
+                    SessionTestHarness.write(workspace, "accepted.txt", "accepted\n"));
+            harness.submit(sessionId, "Accepted work");
+            harness.awaitAccepted(sessionId, 1, 20000);
+
+            harness.build.enqueue(failing);
+            Map<String, Object> finalize = harness.command(sessionId, Type.FINALIZE,
+                    new LinkedHashMap<>(), null);
+            assertEquals(finalize.toString(), "FAILED", finalize.get("status"));
+            @SuppressWarnings("unchecked")
+            Map<String, Object> summary = (Map<String, Object>) finalize.get("result");
+            assertEquals(Boolean.FALSE, summary.get("finalVerified"));
+            assertTrue(String.valueOf(summary.get("finalVerificationFailure")),
+                    String.valueOf(summary.get("finalVerificationFailure"))
+                            .contains("regressions"));
+
+            File sessionDir = new File(base, "self-dev-run/sessions/" + sessionId);
+            assertTrue(new File(sessionDir, "final/final-evidence.txt").exists());
+            assertFalse("a failed final verification must not finalize the session",
+                    harness.engine(sessionId).getSession().isFinalized());
+            assertFalse(SessionState.COMPLETED.name()
+                    .equals(harness.engine(sessionId).status().get("state")));
         }
     }
 
@@ -467,6 +510,28 @@ public class SelfDevSessionLifecycleTest {
                     harness.engine(sessionId).status().get("lastAcceptedCommit"));
             assertEquals(acceptedCommit,
                     TestGit.run(remote, "git", "rev-parse", "refs/heads/master").trim());
+        }
+    }
+
+    @Test
+    public void abortedBaselineBuildFailsTheSessionInsteadOfRecordingPartialFailures() throws Exception {
+        File source = TestGit.initRepo(tempFolder.newFolder("source-aborted-baseline"));
+        File base = tempFolder.newFolder("base-aborted-baseline");
+        File evidenceDir = tempFolder.newFolder("aborted-baseline-evidence");
+        TestGit.surefire(evidenceDir, 2, List.of());
+        BuildTestEvidence aborted = BuildTestEvidence.capture(evidenceDir, null,
+                "mvn clean verify", BuildTestEvidence.Status.COMPLETED, 1, 1L);
+
+        try (SessionTestHarness harness = new SessionTestHarness(base, source)) {
+            harness.build.reset(aborted);
+            String sessionId = harness.startSession();
+            harness.awaitState(sessionId, SessionState.FAILED, 20000);
+
+            Map<String, Object> status = harness.engine(sessionId).status();
+            assertEquals(SessionState.FAILED.name(), status.get("state"));
+            String reason = String.valueOf(status.get("stateReason"));
+            assertTrue(reason, reason.contains(
+                    "Baseline verification build did not complete successfully"));
         }
     }
 

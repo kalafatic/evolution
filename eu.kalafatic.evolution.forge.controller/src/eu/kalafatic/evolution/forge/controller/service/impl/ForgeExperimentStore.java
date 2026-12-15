@@ -2,6 +2,7 @@ package eu.kalafatic.evolution.forge.controller.service.impl;
 
 import eu.kalafatic.evolution.forge.trainer.api.TrainingCheckpoint;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.IOException;
@@ -58,6 +59,8 @@ public final class ForgeExperimentStore {
     public static final String EXPERIMENT_METADATA = "experiment-metadata.json";
     public static final String CANDIDATE_METADATA = "candidate-metadata.json";
     public static final String METRICS_FILE = "metrics.json";
+    /** Append-only authoritative re-evaluation history (never rewrites historical metadata). */
+    public static final String QUALITY_REEVALUATIONS = "quality-reevaluations.json";
 
     private final Path root;
 
@@ -173,11 +176,138 @@ public final class ForgeExperimentStore {
         saveExperiment(experimentId, meta);
     }
 
+    /**
+     * Updates an existing experiment record with the FINAL quality-gate verdict and
+     * publication state. Search completion alone is not a quality approval: the gate result
+     * is only known after validation/export, so callers must overwrite the placeholder
+     * written at search time with the authoritative verdict.
+     */
+    public void markFinalQualityGate(String experimentId, String qualityGateResult, String publicationState) throws IOException {
+        JSONObject meta = loadExperiment(experimentId);
+        meta.put("finalQualityGateResult", qualityGateResult);
+        meta.put("publicationState", publicationState);
+        saveExperiment(experimentId, meta);
+    }
+
     public void markExperimentFailed(String experimentId, String reason) throws IOException {
         JSONObject meta = loadExperiment(experimentId);
         meta.put("state", "FAILED");
         meta.put("failureReason", reason);
         saveExperiment(experimentId, meta);
+    }
+
+    // ------------------------------------------------------------------
+    // Authoritative quality evaluation / re-evaluation
+    // ------------------------------------------------------------------
+
+    /** Reads the append-only re-evaluation record list for an experiment. */
+    public JSONArray loadQualityReEvaluations(String experimentId) throws IOException {
+        return readReEvaluationsFile(experimentDir(experimentId).resolve(QUALITY_REEVALUATIONS));
+    }
+
+    /**
+     * Appends an authoritative re-evaluation record while preserving the original historical
+     * experiment metadata untouched. The record must carry the evaluator verdict; the
+     * store fills the original historical verdict (read from experiment metadata) and the
+     * timestamp when absent. Repeated identical records (same evaluatorVersion, newVerdict
+     * and artifactHash) are de-duplicated so re-running an evaluator is idempotent.
+     */
+    public void recordQualityReEvaluation(String experimentId, JSONObject record) throws IOException {
+        if (record == null) {
+            throw new IllegalArgumentException("re-evaluation record cannot be null");
+        }
+        JSONObject entry = new JSONObject(record.toString());
+        JSONObject meta = loadExperiment(experimentId);
+        if (!entry.has("originalHistoricalVerdict")) {
+            entry.put("originalHistoricalVerdict", meta.optString("finalQualityGateResult", "UNKNOWN"));
+        }
+        if (!entry.has("publicationState")) {
+            entry.put("publicationState", meta.optString("publicationState", "NOT_PUBLISHED"));
+        }
+        if (!entry.has("evaluatedAt")) {
+            entry.put("evaluatedAt", System.currentTimeMillis());
+        }
+        JSONArray history = loadQualityReEvaluations(experimentId);
+        if (history.length() > 0) {
+            JSONObject last = history.getJSONObject(history.length() - 1);
+            if (entry.optString("evaluatorVersion").equals(last.optString("evaluatorVersion"))
+                    && entry.optString("newVerdict").equals(last.optString("newVerdict"))
+                    && entry.optString("artifactHash").equals(last.optString("artifactHash"))) {
+                return;
+            }
+        }
+        history.put(entry);
+        writeJsonAtomic(experimentDir(experimentId).resolve(QUALITY_REEVALUATIONS), new JSONObject()
+                .put("records", history));
+    }
+
+    private static JSONArray readReEvaluationsFile(Path file) throws IOException {
+        if (!Files.exists(file)) {
+            return new JSONArray();
+        }
+        String raw = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
+        if (raw.trim().isEmpty()) {
+            return new JSONArray();
+        }
+        JSONObject wrapper = new JSONObject(raw);
+        return wrapper.optJSONArray("records") != null ? wrapper.optJSONArray("records") : new JSONArray();
+    }
+
+    /** Overload-safe reader used by loadQualityReEvaluations (file is wrapped in {"records":[...]}). */
+    public JSONArray readQualityReEvaluations(String experimentId) throws IOException {
+        return readReEvaluationsFile(experimentDir(experimentId).resolve(QUALITY_REEVALUATIONS));
+    }
+
+    /**
+     * Authoritative current quality state of an experiment. A newer re-evaluation always
+     * supersedes the historical experiment-metadata verdict (a stale historical APPROVED can
+     * never override a newer FAILED/NOT_VERIFIED). Legacy "APPROVED" values are not treated
+     * as authoritative quality evidence; only PASS/QUALITY_VERIFIED are publishable.
+     */
+    public JSONObject getAuthoritativeQualityState(String experimentId) throws IOException {
+        JSONObject meta = loadExperiment(experimentId);
+        JSONArray history = readReEvaluationsFile(experimentDir(experimentId).resolve(QUALITY_REEVALUATIONS));
+        String historical = meta.optString("finalQualityGateResult", "UNKNOWN");
+        String publicationState = meta.optString("publicationState", "NOT_PUBLISHED");
+        JSONObject state = new JSONObject();
+        state.put("experimentId", experimentId);
+        state.put("publicationState", publicationState);
+        if (history.length() > 0) {
+            JSONObject latest = history.getJSONObject(history.length() - 1);
+            String verdict = latest.optString("newVerdict", "NOT_VERIFIED");
+            state.put("verdict", verdict);
+            state.put("source", "reevaluation");
+            state.put("originalHistoricalVerdict", historical);
+            state.put("evaluatorVersion", latest.optString("evaluatorVersion", ""));
+            state.put("evaluatedAt", latest.optLong("evaluatedAt", 0L));
+            state.put("artifactHash", latest.optString("artifactHash", ""));
+            state.put("reason", latest.optString("reason", ""));
+            state.put("publishable", isApprovedVerdict(verdict));
+        } else {
+            String normalised = historical;
+            boolean publishable = isApprovedVerdict(historical);
+            if ("APPROVED".equals(historical)) {
+                // Legacy search-time marker: never authoritative for publication unless a
+                // concrete evaluator produced PASS/QUALITY_VERIFIED.
+                normalised = "NOT_VERIFIED";
+                publishable = false;
+            }
+            state.put("verdict", normalised);
+            state.put("source", "gate");
+            state.put("originalHistoricalVerdict", historical);
+            state.put("publishable", publishable);
+        }
+        return state;
+    }
+
+    /** True only for authoritative quality-verified verdicts. */
+    public static boolean isApprovedVerdict(String verdict) {
+        return "PASS".equals(verdict) || "QUALITY_VERIFIED".equals(verdict);
+    }
+
+    /** Convenience for consumers deciding whether an experiment artifact may be published. */
+    public boolean isArtifactPublishable(String experimentId) throws IOException {
+        return getAuthoritativeQualityState(experimentId).optBoolean("publishable", false);
     }
 
     // ------------------------------------------------------------------

@@ -53,6 +53,30 @@ public class ConnectedApplicationRegistry {
         }
     }
 
+    /**
+     * Registers the product's built-in coding harnesses. This is idempotent and is
+     * required independently of ToolFactory initialization: Developer Mode may
+     * resolve a harness before any tool is requested.
+     */
+    public void registerBuiltInAdapters() {
+        registerAdapter(new OpenCodeCodingHarnessAdapter());
+        registerAdapter(new DStudioCodingHarnessAdapter());
+        registerAdapter(new DCodeCodingHarnessAdapter());
+        if (selectedApplicationId == null) {
+            selectApplication(DCodeCodingHarnessAdapter.APPLICATION_ID);
+        }
+    }
+
+    /**
+     * Lazy registration for the production registry only. Hermetic test registries
+     * intentionally remain empty so harness-resolution failure can be tested.
+     */
+    private void ensureBuiltIns() {
+        if (persistent && adapters.isEmpty()) {
+            registerBuiltInAdapters();
+        }
+    }
+
     public static ConnectedApplicationRegistry getInstance() {
         return INSTANCE;
     }
@@ -107,6 +131,7 @@ public class ConnectedApplicationRegistry {
     }
 
     public Optional<CodingHarnessAdapter> findAdapter(String applicationId) {
+        ensureBuiltIns();
         return Optional.ofNullable(adapters.get(applicationId));
     }
 
@@ -125,6 +150,7 @@ public class ConnectedApplicationRegistry {
      * explicit selection exists (keeps Developer Mode usable out of the box).
      */
     public Optional<CodingHarnessAdapter> findSelectedAdapter() {
+        ensureBuiltIns();
         CodingHarnessAdapter adapter = null;
         if (selectedApplicationId != null) {
             adapter = adapters.get(selectedApplicationId);

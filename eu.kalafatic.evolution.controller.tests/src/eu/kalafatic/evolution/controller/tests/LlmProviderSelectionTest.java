@@ -14,7 +14,9 @@ import eu.kalafatic.evolution.model.orchestration.Orchestrator;
  * Verifies that the local LLM provider is configurable (not hardcoded) and that
  * Ollama, ENR and native EVO are independent, selectable providers. The default
  * ({@code auto}) preserves the established inference path; Ollama remains the
- * fallback, and ENR becomes the default only via explicit configuration.
+ * fallback, and ENR becomes the default only via explicit configuration. When ENR is
+ * selected but its bridge is unavailable, the request degrades deterministically to
+ * the direct providers instead of failing the turn.
  */
 public class LlmProviderSelectionTest {
 
@@ -112,21 +114,21 @@ public class LlmProviderSelectionTest {
     }
 
     @Test
-    public void testEnrSelectedButNotRegisteredFailsExplicitly() throws Exception {
+    public void testEnrSelectedButNotRegisteredDegradesToDirectProvider() throws Exception {
         RecordingProvider ollama = new RecordingProvider("ollama");
         RecordingProvider nativeEvo = new RecordingProvider("native");
-        // ENR provider intentionally NOT registered.
+        // ENR provider intentionally NOT registered: the request must degrade to the
+        // direct providers instead of failing the turn.
         LlmRouter router = new LlmRouter();
         router.setLocalProvider(ollama);
         router.setNativeEvoProvider(nativeEvo);
         System.setProperty(LlmRouter.SYS_DEFAULT_LOCAL_PROVIDER, "enr");
 
-        try {
-            router.sendLocalRequest(null, "hello", 0.7f, null, null);
-            fail("Expected IllegalStateException when ENR selected but not registered");
-        } catch (IllegalStateException expected) {
-            assertTrue(expected.getMessage().contains("ENR"));
-        }
+        String out = router.sendLocalRequest(null, "hello", 0.7f, null, null);
+
+        assertEquals("ollama", out);
+        assertEquals(1, ollama.calls);
+        assertEquals(0, nativeEvo.calls);
     }
 
     @Test
@@ -151,7 +153,7 @@ public class LlmProviderSelectionTest {
     }
 
     @Test
-    public void testEnrMetadataWithoutProviderFailsExplicitly() throws Exception {
+    public void testEnrMetadataWithoutProviderDegradesToDirectProvider() throws Exception {
         RecordingProvider ollama = new RecordingProvider("ollama");
         RecordingProvider nativeEvo = new RecordingProvider("native");
         // ENR provider intentionally NOT registered.
@@ -162,13 +164,13 @@ public class LlmProviderSelectionTest {
         TaskContext context = new TaskContext(null, new java.io.File(System.getProperty("user.dir")));
         context.getMetadata().put("provider", "enr");
 
-        try {
-            router.sendLocalRequest(null, "hello", 0.7f, null, context);
-            fail("Expected IllegalStateException when ENR selected via metadata but not registered");
-        } catch (IllegalStateException expected) {
-            assertTrue(expected.getMessage().contains("ENR"));
-        }
-        assertEquals(0, ollama.calls);
+        String out = router.sendLocalRequest(null, "hello", 0.7f, null, context);
+
+        assertEquals("ollama", out);
+        assertEquals(1, ollama.calls);
+        // The ENR marker is cleared so subsequent direct routing is stable.
+        assertFalse(context.getMetadata().containsKey("provider"));
+        assertEquals("ollama", context.getMetadata().get("inferenceEngine"));
     }
 
     @Test

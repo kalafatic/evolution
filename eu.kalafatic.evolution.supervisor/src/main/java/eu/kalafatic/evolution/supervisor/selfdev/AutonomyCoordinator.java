@@ -111,21 +111,6 @@ public final class AutonomyCoordinator {
         }
     }
 
-    /** Runs discovery and planning without selecting a task. */
-    public Map<String, Object> discoverAndPlan(File workspace) {
-        synchronized (lock) {
-            EvidenceReport report = discoverLocked(workspace);
-            int approved = strategy.isAutoPlan() ? planPendingLocked(workspace) : 0;
-            Map<String, Object> result = new LinkedHashMap<>();
-            result.put("discovery", report == null ? null : report.summary());
-            result.put("approvedThisCycle", approved);
-            result.put("strategy", strategy.toMap());
-            result.put("backlog", backlog.countsByStatus());
-            result.put("waitingReason", waitingReason);
-            return result;
-        }
-    }
-
     // ------------------------------------------------------------------
     // Discovery
     // ------------------------------------------------------------------
@@ -227,23 +212,53 @@ public final class AutonomyCoordinator {
             if (task == null) {
                 return Map.of("status", "REJECTED", "message", "Unknown backlog task: " + taskId);
             }
+            if (task.isTerminal()) {
+                return Map.of("status", "REJECTED", "message",
+                        "Task " + taskId + " is already " + task.getStatus());
+            }
             return planOne(workspace, task);
         }
     }
 
     private List<DevelopmentTask> planningTargets() {
-        List<DevelopmentTask> targets = new ArrayList<>();
+        List<DevelopmentTask> pending = new ArrayList<>();
+        List<DevelopmentTask> corrections = new ArrayList<>();
         for (DevelopmentTask task : backlog.tasks()) {
-            if (planningPending(task)) {
-                targets.add(task);
+            if (!planningPending(task)) {
+                continue;
+            }
+            pending.add(task);
+            if (isCorrectionTask(task)) {
+                corrections.add(task);
             }
         }
+        // A corrective task for a rejected iteration must be planned before any
+        // unrelated work; it is never silently skipped.
+        List<DevelopmentTask> targets = corrections.isEmpty() ? pending : corrections;
         targets.sort(TaskPrioritizer.ORDER);
         int limit = strategy.getMaxPlanningAttemptsPerCycle();
         return targets.size() > limit ? new ArrayList<>(targets.subList(0, limit)) : targets;
     }
 
+    private static boolean isCorrectionTask(DevelopmentTask task) {
+        return task != null && RejectionDiagnostics.isCorrection(task);
+    }
+
+    private static boolean isTerminalTask(DevelopmentTask task) {
+        if (task == null || task.getStatus() == null) {
+            return false;
+        }
+        return switch (task.getStatus()) {
+            case COMPLETED, REJECTED, CANCELLED, SUPERSEDED, DUPLICATE -> true;
+            default -> false;
+        };
+    }
+
     private boolean planningPending(DevelopmentTask task) {
+        if (Boolean.TRUE.equals(task.getMetadata().get("requiresEvidence"))
+                && !"USER".equals(String.valueOf(task.getMetadata().get("decisionSource")))) {
+            return false;
+        }
         if (task.getPlanningAttempts() >= strategy.getMaxPlanningAttempts()) {
             return false;
         }
@@ -264,7 +279,8 @@ public final class AutonomyCoordinator {
                 "EVO proposal requested for " + task.effectiveDescription(),
                 null, null, task.getId(), EventJournal.details("taskId", task.getId(),
                         "category", task.categoryOrFallback().name(),
-                        "attempt", task.getPlanningAttempts()));
+                        "attempt", task.getPlanningAttempts(),
+                        "planningModel", System.getProperty("evo.teip.planning.model", "")));
 
         if (planner == null) {
             task.setStatus(TaskStatus.BLOCKED);
@@ -332,19 +348,94 @@ public final class AutonomyCoordinator {
             outcome.put("reasons", decision.getReasons());
             outcome.put("decisionSource", "SUPERVISOR");
             return outcome;
+        } catch (PlanningFailureException failure) {
+            return recordPlanningFailure(task, failure);
         } catch (Exception e) {
-            task.setStatus(TaskStatus.BLOCKED);
-            task.setBlockedReason("planning failed: " + e.getMessage());
-            task.touch();
-            backlog.saveQuietly();
-            journal.append(SessionEventType.PLANNING_FAILED, "WARNING",
-                    "EVO planning failed: " + e.getMessage(), null, null, task.getId(),
-                    EventJournal.details("taskId", task.getId(),
-                            "attempts", task.getPlanningAttempts()));
-            outcome.put("approved", false);
-            outcome.put("reasons", List.of("planning failed: " + e.getMessage()));
-            return outcome;
+            PlanningFailureException failure = new PlanningFailureException(
+                    PlanningFailureException.Category.EXECUTION_FAILED,
+                    e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage(),
+                    e, null, null, true);
+            return recordPlanningFailure(task, failure);
         }
+    }
+
+    /**
+     * Records a classified planning failure, preserves the complete request and
+     * response as artifacts and applies the bounded retry policy. Malformed
+     * output is never passed to the validator or accepted.
+     */
+    private Map<String, Object> recordPlanningFailure(DevelopmentTask task,
+                                                      PlanningFailureException failure) {
+        String safe = task.getId() == null || task.getId().isBlank() ? "task" : task.getId();
+        String attemptLabel = "attempt" + task.getPlanningAttempts();
+        File dir = new File(session.getSessionDir(), "planning");
+        File requestFile = new File(dir, safe + "-" + attemptLabel + "-request.txt");
+        File responseFile = new File(dir, safe + "-" + attemptLabel + "-response.txt");
+        File failureFile = new File(dir, safe + "-" + attemptLabel + "-failure.json");
+        boolean hasRequest = failure.getInstruction() != null;
+        boolean hasResponse = failure.getRawResponse() != null;
+        try {
+            Files.createDirectories(dir.toPath());
+            if (hasRequest) {
+                Files.writeString(requestFile.toPath(), failure.getInstruction(),
+                        StandardCharsets.UTF_8);
+            }
+            if (hasResponse) {
+                Files.writeString(responseFile.toPath(), failure.getRawResponse(),
+                        StandardCharsets.UTF_8);
+            }
+        } catch (IOException e) {
+            System.err.println("[SELF-DEV][AUTONOMY] Could not preserve planning artifacts: "
+                    + e.getMessage());
+        }
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("taskId", task.getId());
+        if (task.getAcceptanceSpec() != null) {
+            details.put("rejectionIterationId", task.getAcceptanceSpec().get("rejectionIterationId"));
+        }
+        details.put("attempt", task.getPlanningAttempts());
+        details.put("category", failure.getCategory().name());
+        details.put("retryable", failure.isRetryable());
+        details.put("message", String.valueOf(failure.getMessage()));
+        details.put("requestFile", hasRequest ? requestFile.getAbsolutePath() : "");
+        details.put("responseFile", hasResponse ? responseFile.getAbsolutePath() : "");
+        details.put("failureFile", failureFile.getAbsolutePath());
+        details.put("at", Instant.now().toString());
+        writeJson(failureFile, details);
+
+        task.setStatus(TaskStatus.BLOCKED);
+        task.setBlockedReason("planning failed [" + failure.getCategory().name() + "]: "
+                + failure.getMessage());
+        if (!failure.isRetryable()) {
+            // Non-retryable failures (e.g. unavailable model/token) are not retried;
+            // the session waits with the explicit reason instead of guessing.
+            task.setPlanningAttempts(strategy.getMaxPlanningAttempts());
+        }
+        task.touch();
+        task.getMetadata().put("lastPlanningFailure", new LinkedHashMap<>(details));
+        task.getMetadata().put("planningFailureCategory", failure.getCategory().name());
+        backlog.saveQuietly();
+        journal.append(SessionEventType.PLANNING_FAILED, "WARNING",
+                "EVO planning failed [" + failure.getCategory().name() + "]: "
+                        + failure.getMessage(), null, null, task.getId(),
+                EventJournal.details("taskId", task.getId(),
+                        "attempt", task.getPlanningAttempts(),
+                        "category", failure.getCategory().name(),
+                        "retryable", failure.isRetryable(),
+                        "requestFile", details.get("requestFile"),
+                        "responseFile", details.get("responseFile"),
+                        "failureFile", failureFile.getAbsolutePath()));
+        Map<String, Object> outcome = new LinkedHashMap<>();
+        outcome.put("approved", false);
+        outcome.put("taskId", task.getId());
+        outcome.put("failureCategory", failure.getCategory().name());
+        outcome.put("retryable", failure.isRetryable());
+        outcome.put("reasons", List.of("planning failed [" + failure.getCategory().name()
+                + "]: " + failure.getMessage()));
+        outcome.put("requestFile", details.get("requestFile"));
+        outcome.put("responseFile", details.get("responseFile"));
+        outcome.put("failureFile", failureFile.getAbsolutePath());
+        return outcome;
     }
 
     private void applyProposal(DevelopmentTask task, DevelopmentProposal proposal,
@@ -363,7 +454,14 @@ public final class AutonomyCoordinator {
         LinkedHashSet<String> criteria = new LinkedHashSet<>(task.getAcceptanceCriteria());
         criteria.addAll(proposal.getAcceptanceCriteria());
         task.setAcceptanceCriteria(new ArrayList<>(criteria));
-        task.setAcceptanceSpec(new LinkedHashMap<>(decision.getMachineAcceptance()));
+        // Preserve correction diagnostics (kind, rejected iteration, regressions,
+        // evidence paths) while applying the Supervisor's machine acceptance.
+        Map<String, Object> acceptanceSpec = new LinkedHashMap<>();
+        if (task.getAcceptanceSpec() != null) {
+            acceptanceSpec.putAll(task.getAcceptanceSpec());
+        }
+        acceptanceSpec.putAll(decision.getMachineAcceptance());
+        task.setAcceptanceSpec(acceptanceSpec);
         task.setStatus(TaskStatus.APPROVED);
         task.setBlockedReason(null);
         task.getMetadata().put("approvedBy", "SUPERVISOR");
@@ -374,13 +472,27 @@ public final class AutonomyCoordinator {
     }
 
     private void importAdditionalProblems(DevelopmentTask parent, DevelopmentProposal proposal) {
+        List<DevelopmentTask> existing = backlog.tasks();
         for (DevelopmentProposal.AdditionalProblem problem : proposal.getAdditionalProblems()) {
             if (problem.getDescription() == null || problem.getDescription().isBlank()) {
                 continue;
             }
             DevelopmentCategory category = problem.categoryEnum();
-            DevelopmentTask candidate = new DevelopmentTask();
             String description = problem.getDescription().trim();
+            DevelopmentTask duplicate = findLikelyDuplicate(description, problem.getComponents(),
+                    existing);
+            if (duplicate != null) {
+                journal.append(SessionEventType.ADDITIONAL_PROBLEM, "INFO",
+                        "EVO additional problem already covered by backlog task "
+                                + duplicate.getId(),
+                        null, null, duplicate.getId(),
+                        EventJournal.details("taskId", duplicate.getId(),
+                                "parentTask", parent.getId(),
+                                "description", description,
+                                "duplicateOf", duplicate.getId()));
+                continue;
+            }
+            DevelopmentTask candidate = new DevelopmentTask();
             candidate.setDescription(description);
             candidate.setObjective(description);
             candidate.setCategory(category);
@@ -399,13 +511,17 @@ public final class AutonomyCoordinator {
             if (category == DevelopmentCategory.OPTIMIZATION
                     || category == DevelopmentCategory.REFACTORING) {
                 acceptanceSpec.put("manualAcceptance", true);
-                acceptanceSpec.put("manualReason", "EVO-discovered " + category.name().toLowerCase(Locale.ROOT)
-                        + " work requires review");
+                acceptanceSpec.put("manualReason", "EVO-discovered "
+                        + category.name().toLowerCase(Locale.ROOT) + " work requires review");
             }
             candidate.setAcceptanceSpec(acceptanceSpec);
             Map<String, Object> metadata = new LinkedHashMap<>();
             metadata.put("reobservable", false);
             metadata.put("origin", "EVO_PROPOSAL");
+            // A proposal-only problem is recorded, but it is not automatically
+            // executable: without project evidence it would be invented work. It
+            // becomes eligible only after new evidence appears or a user approves it.
+            metadata.put("requiresEvidence", true);
             metadata.put("discoveredDuringTask", parent.getId());
             if (problem.getEvidenceSummary() != null) {
                 metadata.put("evidenceSummary", problem.getEvidenceSummary());
@@ -413,15 +529,62 @@ public final class AutonomyCoordinator {
             candidate.setMetadata(metadata);
             TaskPrioritizer.apply(candidate);
             TaskBacklog.MergeResult merge = backlog.merge(candidate);
+            existing.add(merge.task());
             if (merge.outcome() == TaskBacklog.MergeOutcome.CREATED) {
                 journal.append(SessionEventType.ADDITIONAL_PROBLEM, "INFO",
                         "EVO reported an additional problem: " + description,
                         null, null, merge.task().getId(),
                         EventJournal.details("taskId", merge.task().getId(),
                                 "parentTask", parent.getId(),
-                                "category", category.name()));
+                                "category", category.name(),
+                                "requiresEvidence", true));
             }
         }
+    }
+
+    private static DevelopmentTask findLikelyDuplicate(String description, List<String> components,
+                                                       List<DevelopmentTask> tasks) {
+        Set<String> words = significantWords(description);
+        if (words.size() < 2) {
+            return null;
+        }
+        for (DevelopmentTask task : tasks) {
+            if (task.getStatus() == TaskStatus.COMPLETED
+                    || task.getStatus() == TaskStatus.SUPERSEDED
+                    || task.getStatus() == TaskStatus.DUPLICATE) {
+                continue;
+            }
+            Set<String> other = significantWords(task.effectiveDescription());
+            int overlap = 0;
+            for (String word : words) {
+                if (other.contains(word)) {
+                    overlap++;
+                }
+            }
+            boolean componentsOverlap = components == null || components.isEmpty()
+                    || task.getComponents() == null || task.getComponents().isEmpty()
+                    || components.stream().anyMatch(task.getComponents()::contains);
+            if (overlap >= 2 && componentsOverlap) {
+                return task;
+            }
+        }
+        return null;
+    }
+
+    private static Set<String> significantWords(String text) {
+        Set<String> words = new LinkedHashSet<>();
+        if (text == null) {
+            return words;
+        }
+        for (String word : text.toLowerCase(Locale.ROOT).split("[^a-z0-9]+")) {
+            if (word.length() > 4 && !Set.of("should", "would", "could", "improve",
+                    "instead", "application", "configurable", "hardcoded", "configuration",
+                    "remove", "make", "made", "also", "this", "that", "with", "from",
+                    "there", "their", "which", "about", "into", "using").contains(word)) {
+                words.add(word);
+            }
+        }
+        return words;
     }
 
     private static String normalizeSeverity(String severity) {
@@ -469,6 +632,58 @@ public final class AutonomyCoordinator {
         }
     }
 
+    /**
+     * Builds the instruction delivered to EVO. The objective alone is not
+     * sufficient for autonomous work: the plan, components, verification
+     * contract and evidence fingerprint must reach the executor so that the
+     * change is attributable and verifiable.
+     */
+    private static String executionInstruction(DevelopmentTask task) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("Supervisor-assigned SELF-DEV task.\n");
+        sb.append("Objective: ").append(task.effectiveDescription()).append('\n');
+        sb.append("Category: ").append(task.categoryOrFallback().name()).append('\n');
+        if (task.getFingerprint() != null) {
+            sb.append("Evidence fingerprint: ").append(task.getFingerprint()).append('\n');
+        }
+        if (!task.getComponents().isEmpty()) {
+            sb.append("Components: ").append(task.getComponents()).append('\n');
+        }
+        if (task.getVerificationStrategy() != null) {
+            sb.append("Verification strategy: ").append(task.getVerificationStrategy()).append('\n');
+        }
+        DevelopmentProposal proposal = task.getProposal();
+        if (proposal != null) {
+            if (proposal.getSolution() != null) {
+                sb.append("Proposed solution: ").append(proposal.getSolution()).append('\n');
+            }
+            if (!proposal.getImplementationSteps().isEmpty()) {
+                sb.append("Implementation steps: ").append(proposal.getImplementationSteps()).append('\n');
+            }
+            if (!proposal.getAcceptanceCriteria().isEmpty()) {
+                sb.append("Acceptance criteria: ").append(proposal.getAcceptanceCriteria()).append('\n');
+            }
+            if (!proposal.getRisks().isEmpty()) {
+                sb.append("Risks: ").append(proposal.getRisks()).append('\n');
+            }
+        }
+        sb.append("Constraints:\n");
+        sb.append("- Work only inside the assigned workspace.\n");
+        sb.append("- Do not create, amend or move Git commits; the Supervisor owns Git.\n");
+        sb.append("- The change must be minimal and must not weaken or delete existing tests.\n");
+        if (task.getFingerprint() != null
+                && (task.getFingerprint().startsWith("TODO|")
+                || task.getFingerprint().startsWith("TEST|"))) {
+            sb.append("- The observed evidence must be resolved: the TODO/FIXME marker"
+                    + " must be removed, or the failing test must pass.\n");
+        }
+        String rejection = RejectionDiagnostics.format(task);
+        if (!rejection.isBlank()) {
+            sb.append('\n').append(rejection);
+        }
+        return sb.toString();
+    }
+
     /** True when at least one approved task is currently eligible. */
     public boolean hasEligibleTask() {
         synchronized (lock) {
@@ -491,10 +706,10 @@ public final class AutonomyCoordinator {
         payload.put("category", task.categoryOrFallback().name());
         payload.put("taskFingerprint", task.getFingerprint());
         payload.put("verificationStrategy", task.getVerificationStrategy());
-        payload.put("acceptanceCriteria", task.getAcceptanceCriteria());
         payload.put("components", task.getComponents());
         payload.put("source", "AUTONOMY");
         payload.put("submittedAt", Instant.now().toString());
+        payload.put("instruction", executionInstruction(task));
         Map<String, Object> spec = task.getAcceptanceSpec();
         if (spec != null) {
             for (Map.Entry<String, Object> entry : spec.entrySet()) {
@@ -513,6 +728,29 @@ public final class AutonomyCoordinator {
 
     private DevelopmentTask selectNextLocked() {
         List<DevelopmentTask> eligible = backlog.eligible(backlog.completedTaskIds(), strategy);
+        List<DevelopmentTask> openCorrections = new ArrayList<>();
+        for (DevelopmentTask task : backlog.tasks()) {
+            if (isCorrectionTask(task) && !isTerminalTask(task)) {
+                openCorrections.add(task);
+            }
+        }
+        if (!openCorrections.isEmpty()) {
+            // Never silently skip an unresolved corrective task and select
+            // unrelated work instead.
+            eligible.removeIf(task -> !isCorrectionTask(task));
+            if (eligible.isEmpty()) {
+                DevelopmentTask latest = openCorrections.get(openCorrections.size() - 1);
+                String failure = latest.getBlockedReason();
+                Object iteration = latest.getAcceptanceSpec() == null ? null
+                        : latest.getAcceptanceSpec().get("rejectionIterationId");
+                waitingReason = "Corrective task " + latest.getId() + " for rejected iteration "
+                        + String.valueOf(iteration) + " is "
+                        + String.valueOf(latest.getStatus()).toLowerCase(Locale.ROOT)
+                        + (failure == null || failure.isBlank() ? "" : " (" + failure + ")")
+                        + "; unrelated tasks are not selected while the correction is unresolved";
+                return null;
+            }
+        }
         if (eligible.isEmpty()) {
             return null;
         }
@@ -569,10 +807,195 @@ public final class AutonomyCoordinator {
     }
 
     /**
+     * Creates a corrective backlog task from a rejected iteration and its real
+     * diagnostics (record, diff, baseline/candidate outcomes, build log, events).
+     * The task is prioritized and planned before unrelated work; it is never
+     * silently skipped.
+     */
+    public String recordIterationRejection(String iterationId, File iterationDir,
+                                           String baseCommit, String reason,
+                                           List<String> changedPaths,
+                                           BuildTestEvidence acceptance,
+                                           String backlogTaskId, String originalObjective,
+                                           File workspace,
+                                           DeploymentLifecycle.Deployment deployment) {
+        synchronized (lock) {
+            if (iterationId == null || iterationId.isBlank()) {
+                return null;
+            }
+            String fingerprint = "REJECTION|" + iterationId;
+            List<String> regressions = new ArrayList<>();
+            List<String> newFailures = new ArrayList<>();
+            List<String> newErrors = new ArrayList<>();
+            List<String> notExecuted = new ArrayList<>();
+            List<String> resolved = new ArrayList<>();
+            if (acceptance != null) {
+                Map<String, String> reference = session.getLastAcceptedOutcomes();
+                if (reference == null || reference.isEmpty()) {
+                    reference = session.getBaselineOutcomes();
+                }
+                if (reference != null && !reference.isEmpty()) {
+                    AcceptanceEvaluator.Comparison comparison =
+                            AcceptanceEvaluator.compareOutcomes(reference, acceptance);
+                    regressions.addAll(comparison.getRegressions());
+                    newFailures.addAll(comparison.getNewFailures());
+                    newErrors.addAll(comparison.getNewErrors());
+                    notExecuted.addAll(comparison.getNotExecuted());
+                    resolved.addAll(comparison.getResolved());
+                } else {
+                    newFailures.addAll(acceptance.getFailingTests());
+                }
+            }
+            List<String> components = new ArrayList<>();
+            if (changedPaths != null) {
+                for (String path : changedPaths) {
+                    if (path != null && !path.isBlank() && !components.contains(path)) {
+                        components.add(path);
+                    }
+                }
+            }
+            Map<String, String> sourceLocations = new LinkedHashMap<>();
+            List<String> failingIds = new ArrayList<>();
+            failingIds.addAll(regressions);
+            failingIds.addAll(newFailures);
+            failingIds.addAll(newErrors);
+            for (String id : failingIds) {
+                String location = findTestSource(workspace, id);
+                if (location != null) {
+                    sourceLocations.put(id, location);
+                    if (!components.contains(location)) {
+                        components.add(location);
+                    }
+                }
+            }
+            File sessionDir = session.getSessionDir();
+            Map<String, Object> spec = new LinkedHashMap<>();
+            spec.put("kind", "CORRECTION");
+            spec.put("rejectionIterationId", iterationId);
+            spec.put("rejectionIterationDir",
+                    iterationDir == null ? null : iterationDir.getAbsolutePath());
+            spec.put("rejectionBaseCommit", baseCommit);
+            spec.put("rejectionReason", reason);
+            spec.put("rejectionOriginalObjective", originalObjective);
+            spec.put("rejectionChangedPaths",
+                    changedPaths == null ? new ArrayList<>() : new ArrayList<>(changedPaths));
+            spec.put("rejectionRegressions", regressions);
+            spec.put("rejectionNewFailures", newFailures);
+            spec.put("rejectionNewErrors", newErrors);
+            spec.put("rejectionNotExecuted", notExecuted);
+            spec.put("rejectionResolved", resolved);
+            spec.put("rejectionSourceLocations", sourceLocations);
+            spec.put("rejectionRecordPath",
+                    iterationDir == null ? null
+                            : new File(iterationDir, "record.json").getAbsolutePath());
+            spec.put("rejectionDiffPath",
+                    iterationDir == null ? null
+                            : new File(iterationDir, "review.diff").getAbsolutePath());
+            spec.put("rejectionAcceptanceEvidencePath",
+                    iterationDir == null ? null
+                            : new File(iterationDir, "acceptance-evidence.txt").getAbsolutePath());
+            spec.put("rejectionDecisionPath",
+                    iterationDir == null ? null
+                            : new File(iterationDir, "decision.txt").getAbsolutePath());
+            spec.put("rejectionBaselineEvidencePath",
+                    new File(sessionDir, "evidence/baseline-evidence.txt").getAbsolutePath());
+            spec.put("rejectionEventsPath",
+                    new File(sessionDir, "events.jsonl").getAbsolutePath());
+            spec.put("rejectionBuildLogPath",
+                    new File(sessionDir, "logs/task_execution_" + iterationId + ".log")
+                            .getAbsolutePath());
+            if (deployment == null) {
+                spec.put("rejectionDeployment", "not_deployed");
+            } else {
+                Map<String, Object> deployed = new LinkedHashMap<>();
+                deployed.put("deploymentId", deployment.deploymentId());
+                deployed.put("port", deployment.port());
+                deployed.put("product", deployment.productDir() == null ? ""
+                        : deployment.productDir().getAbsolutePath());
+                spec.put("rejectionDeployment", deployed);
+            }
+            spec.put("rejectionRestore",
+                    "last accepted version rebuilt/restored and runtime-verified; see events");
+
+            String shortReason = reason == null ? "" : reason;
+            if (shortReason.length() > 200) {
+                shortReason = shortReason.substring(0, 200) + "...";
+            }
+            DevelopmentTask correction = new DevelopmentTask();
+            correction.setDescription("Correct rejected iteration " + iterationId + ": "
+                    + shortReason);
+            correction.setObjective(correction.getDescription());
+            correction.setCategory(DevelopmentCategory.STABILIZATION);
+            correction.setSeverity("HIGH");
+            correction.setSource("REJECTION");
+            correction.setStatus(TaskStatus.PROPOSED);
+            correction.setFingerprint(fingerprint);
+            correction.setComponents(components);
+            correction.setEvidenceIds(List.of("REJECTION|" + iterationId));
+            correction.setVerificationStrategy(TaskBacklog.defaultVerification(
+                    DevelopmentCategory.STABILIZATION)
+                    + "; every listed regression must pass and no baseline-passing test may fail");
+            correction.setAcceptanceCriteria(new ArrayList<>(List.of(
+                    "All regression tests in the rejection diagnostics pass/fail no longer;"
+                            + " no new failures, errors or regressions; complete reactor evidence;"
+                            + " deployment and runtime verification succeed")));
+            correction.setAcceptanceSpec(spec);
+            Map<String, Object> metadata = new LinkedHashMap<>();
+            metadata.put("correction", true);
+            metadata.put("rejectionIterationId", iterationId);
+            metadata.put("rejectionRegressions", regressions);
+            metadata.put("decisionSource", "SUPERVISOR");
+            correction.setMetadata(metadata);
+            correction.setCreatedAt(Instant.now().toString());
+            correction.touch();
+            TaskPrioritizer.apply(correction);
+            TaskBacklog.MergeResult merge = backlog.merge(correction);
+            backlog.saveQuietly();
+            String id = merge.task().getId();
+            journal.append(SessionEventType.TASK_PROPOSED, "INFO",
+                    "Corrective task created for rejected iteration " + iterationId,
+                    iterationId, null, id,
+                    EventJournal.details("taskId", id, "rejectionIterationId", iterationId,
+                            "regressions", regressions.size(), "newFailures", newFailures.size(),
+                            "newErrors", newErrors.size(), "notExecuted", notExecuted.size(),
+                            "rejectedTaskId", backlogTaskId == null ? "" : backlogTaskId));
+            return id;
+        }
+    }
+
+    private static String findTestSource(File workspace, String testId) {
+        if (workspace == null || !workspace.isDirectory() || testId == null || testId.isBlank()) {
+            return null;
+        }
+        String className = testId.contains("#") ? testId.substring(0, testId.indexOf('#')) : testId;
+        int dot = className.lastIndexOf('.');
+        String simple = dot >= 0 ? className.substring(dot + 1) : className;
+        if (!simple.endsWith(".java")) {
+            simple = simple + ".java";
+        }
+        String wanted = simple;
+        try (java.util.stream.Stream<java.nio.file.Path> stream =
+                     Files.walk(workspace.toPath(), 12)) {
+            return stream.filter(Files::isRegularFile)
+                    .filter(path -> path.getFileName().toString().equals(wanted))
+                    .filter(path -> {
+                        String normalized = path.toString().replace('\\', '/');
+                        return !normalized.contains("/target/")
+                                && !normalized.contains("/.git/");
+                    })
+                    .map(path -> workspace.toPath().relativize(path).toString().replace('\\', '/'))
+                    .findFirst().orElse(null);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /**
      * Verifies that a completed change actually resolved the task's evidence.
      * Called by the engine before committing.
      */
-    public TaskEvidenceVerifier.Outcome verifyEvidenceResolved(String taskId, File workspace) {
+    public TaskEvidenceVerifier.Outcome verifyEvidenceResolved(String taskId, File workspace,
+                                                               BuildTestEvidence acceptance) {
         if (taskId == null || taskId.isBlank()) {
             return TaskEvidenceVerifier.Outcome.NOT_APPLICABLE;
         }
@@ -581,7 +1004,7 @@ public final class AutonomyCoordinator {
             task = backlog.find(taskId);
         }
         return evidenceVerifier.verify(task, workspace, session.getSessionDir(),
-                session.getSourceHeadAtStart());
+                session.getSourceHeadAtStart(), acceptance);
     }
 
     // ------------------------------------------------------------------
@@ -612,6 +1035,7 @@ public final class AutonomyCoordinator {
             }
             task.setStatus(TaskStatus.APPROVED);
             task.setBlockedReason(null);
+            task.getMetadata().put("requiresEvidence", false);
             task.getMetadata().put("approvedBy", "USER");
             task.getMetadata().put("approvedAt", Instant.now().toString());
             task.getMetadata().put("decisionSource", "USER");
@@ -691,54 +1115,48 @@ public final class AutonomyCoordinator {
     }
 
     public Map<String, Object> backlogSummary() {
-        synchronized (lock) {
-            Map<String, Object> map = new LinkedHashMap<>();
-            map.put("strategy", strategy.toMap());
-            map.put("countsByStatus", backlog.countsByStatus());
-            map.put("size", backlog.size());
-            map.put("waitingReason", waitingReason);
-            map.put("tasks", taskMaps());
-            return map;
-        }
+        Map<String, Object> map = new LinkedHashMap<>();
+        map.put("strategy", strategy.toMap());
+        map.put("countsByStatus", backlog.countsByStatus());
+        map.put("size", backlog.size());
+        map.put("waitingReason", waitingReason);
+        map.put("tasks", taskMaps());
+        return map;
     }
 
     public Map<String, Object> problems() {
-        synchronized (lock) {
-            EvidenceReport report = lastReport;
-            Map<String, Object> map = new LinkedHashMap<>();
-            if (report == null) {
-                map.put("report", null);
-                map.put("evidence", List.of());
-                map.put("message", "No evidence has been collected yet; run DISCOVER");
-                return map;
-            }
-            map.put("report", report.summary());
-            List<Map<String, Object>> items = new ArrayList<>();
-            int limit = Math.min(report.getItems().size(), 200);
-            for (int i = 0; i < limit; i++) {
-                items.add(report.getItems().get(i).toMap());
-            }
-            map.put("evidence", items);
-            if (report.getItems().size() > limit) {
-                map.put("omittedEvidence", report.getItems().size() - limit);
-            }
+        EvidenceReport report = lastReport;
+        Map<String, Object> map = new LinkedHashMap<>();
+        if (report == null) {
+            map.put("report", null);
+            map.put("evidence", List.of());
+            map.put("message", "No evidence has been collected yet; run DISCOVER");
             return map;
         }
+        map.put("report", report.summary());
+        List<Map<String, Object>> items = new ArrayList<>();
+        int limit = Math.min(report.getItems().size(), 200);
+        for (int i = 0; i < limit; i++) {
+            items.add(report.getItems().get(i).toMap());
+        }
+        map.put("evidence", items);
+        if (report.getItems().size() > limit) {
+            map.put("omittedEvidence", report.getItems().size() - limit);
+        }
+        return map;
     }
 
     public Map<String, Object> status() {
-        synchronized (lock) {
-            Map<String, Object> map = new LinkedHashMap<>();
-            map.put("enabled", strategy.isEnabled());
-            map.put("strategy", strategy.toMap());
-            map.put("waitingReason", waitingReason);
-            map.put("backlogSize", backlog.size());
-            map.put("backlogCounts", backlog.countsByStatus());
-            map.put("lastDiscovery", lastReport == null ? null : lastReport.summary());
-            map.put("lastProposal", lastProposal);
-            map.put("planningPending", countPlanningPending());
-            return map;
-        }
+        Map<String, Object> map = new LinkedHashMap<>();
+        map.put("enabled", strategy.isEnabled());
+        map.put("strategy", strategy.toMap());
+        map.put("waitingReason", waitingReason);
+        map.put("backlogSize", backlog.size());
+        map.put("backlogCounts", backlog.countsByStatus());
+        map.put("lastDiscovery", lastReport == null ? null : lastReport.summary());
+        map.put("lastProposal", lastProposal);
+        map.put("planningPending", countPlanningPending());
+        return map;
     }
 
     private int countPlanningPending() {
@@ -771,6 +1189,16 @@ public final class AutonomyCoordinator {
     }
 
     private String buildWaitingReason() {
+        for (DevelopmentTask task : backlog.tasks()) {
+            if (isCorrectionTask(task) && !isTerminalTask(task)) {
+                Object iteration = task.getAcceptanceSpec() == null ? null
+                        : task.getAcceptanceSpec().get("rejectionIterationId");
+                String failure = task.getBlockedReason();
+                return "Corrective task " + task.getId() + " for rejected iteration "
+                        + String.valueOf(iteration) + " is " + task.getStatus()
+                        + (failure == null || failure.isBlank() ? "" : ": " + failure);
+            }
+        }
         Map<String, Integer> counts = backlog.countsByStatus();
         int proposed = counts.getOrDefault("PROPOSED", 0);
         int approved = counts.getOrDefault("APPROVED", 0);

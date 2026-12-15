@@ -170,7 +170,7 @@ public class PadPlaceholderTokenRegressionTest {
 
         InferenceResult result = engine.generate(model, req, tokenizer);
         assertEquals("Generation must not stop early on <unk>",
-                InferenceResult.TerminationReason.MAX_TOKENS_REACHED, result.getTerminationReason());
+                InferenceResult.TerminationReason.MAX_NEW_TOKENS, result.getTerminationReason());
         assertEquals("All 8 steps must produce tokens (unk must not terminate)",
                 8, result.getGeneratedTokenCount());
     }

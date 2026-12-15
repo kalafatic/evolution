@@ -61,6 +61,26 @@ public class SessionPersistenceTest {
     }
 
     @Test
+    public void handoverIdentitySurvivesReload() throws Exception {
+        File dir = tempFolder.newFolder("session-handover");
+        SelfDevSession session = SelfDevSession.create(dir, "/home/petr/git/evo");
+        session.setEvoHandover(4242L, 29280, "java -jar evo.jar --port=29280");
+        session.setBaselineOutcomes(Map.of("C#t0", "PASS", "C#t1", "FAILURE"));
+        session.setLastAcceptedOutcomes(Map.of("C#t0", "PASS", "C#t1", "FAILURE",
+                "C#t2", "PASS"));
+        session.save();
+
+        SelfDevSession loaded = SelfDevSession.load(dir);
+        DeploymentLifecycle.EvoProcessHint hint = loaded.evoHint();
+        assertNotNull("the handover EVO identity must survive a Supervisor restart", hint);
+        assertEquals(4242L, hint.pid());
+        assertEquals(29280, hint.port());
+        assertEquals("java -jar evo.jar --port=29280", hint.commandLine());
+        assertEquals("FAILURE", loaded.getBaselineOutcomes().get("C#t1"));
+        assertEquals("PASS", loaded.getLastAcceptedOutcomes().get("C#t2"));
+    }
+
+    @Test
     public void eventJournalContinuesSequenceAfterReload() throws Exception {
         File dir = tempFolder.newFolder("session-b");
         SelfDevSession.create(dir, "/home/petr/git/evo");

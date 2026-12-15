@@ -12,6 +12,7 @@ import eu.kalafatic.evolution.model.orchestration.Orchestrator;
 public class SelfDevBootstrapController {
 
     private final SelfDevOrchestrator orchestrator;
+    private volatile String developmentSessionId;
 
     public SelfDevBootstrapController(File projectRoot, Orchestrator orchestrator) {
         this.orchestrator = new SelfDevOrchestrator(projectRoot, orchestrator);
@@ -36,8 +37,7 @@ public class SelfDevBootstrapController {
 
     /**
      * Starts the Supervisor and transfers lifecycle control of a SELF-DEV
-     * objective to it. The Supervisor creates the disposable workspace, runs the
-     * baseline, delivers the task through TEIP, verifies and commits or rolls back.
+     * objective to a persistent, autonomous Supervisor session.
      */
     public TaskResult startDevelopment(String objective) {
         TaskResult start = orchestrator.startSupervisor();
@@ -49,14 +49,23 @@ public class SelfDevBootstrapController {
     }
 
     /**
-     * Submits an objective to an already-running Supervisor. Polls the Supervisor
-     * briefly because process startup and HTTP binding are asynchronous.
+     * Starts the Supervisor and an autonomous session with no initial objective.
+     * EVO discovers the first task from real project evidence.
+     */
+    public TaskResult startAutonomousSession() {
+        return startDevelopment("");
+    }
+
+    /**
+     * Starts (or submits to) the authoritative persistent SELF-DEV session.
+     *
+     * <p>The Supervisor owns the persistent sandbox, evidence discovery,
+     * backlog, planning, iteration, acceptance, commit and rollback. An empty
+     * objective starts pure autonomous discovery; a non-empty objective is
+     * queued as the first user task and autonomy continues afterwards.</p>
      */
     public TaskResult submitDevelopmentTask(String objective) {
-        if (objective == null || objective.trim().isEmpty()) {
-            return TaskResult.failure("submit_development",
-                    "SELF-DEV objective is empty; nothing to transfer", null);
-        }
+        String normalized = objective == null ? "" : objective.trim();
         SupervisorClient client = new SupervisorClient(orchestrator.getContext());
         for (int attempt = 0; attempt < 6; attempt++) {
             if (client.ping()) {
@@ -70,7 +79,51 @@ public class SelfDevBootstrapController {
             }
         }
         String configuredSource = System.getProperty("evo.selfdev.repository");
-        return client.submitSelfDevTask(objective, configuredSource);
+        TaskResult result = client.startSelfDevSession(normalized, configuredSource,
+                orchestrator.getContext());
+        if (result != null && result.isSuccess()) {
+            String sessionId = result.getDiagnostic("sessionId", null);
+            if (sessionId != null && !sessionId.isBlank() && !"null".equals(sessionId)) {
+                developmentSessionId = sessionId;
+            }
+        }
+        return result;
+    }
+
+    public String getDevelopmentSessionId() {
+        return developmentSessionId;
+    }
+
+    /** Returns the authoritative persistent session status. */
+    public TaskResult developmentStatus() {
+        return sessionCommand("STATUS");
+    }
+
+    public TaskResult pauseDevelopment() {
+        return sessionCommand("PAUSE");
+    }
+
+    public TaskResult resumeDevelopment() {
+        return sessionCommand("RESUME");
+    }
+
+    /** Stops the persistent development session (Supervisor process stays up). */
+    public TaskResult stopDevelopment() {
+        return sessionCommand("STOP");
+    }
+
+    /** Finalizes the persistent session without any remote push. */
+    public TaskResult finalizeDevelopment() {
+        return sessionCommand("FINALIZE");
+    }
+
+    private TaskResult sessionCommand(String type) {
+        if (developmentSessionId == null || developmentSessionId.isBlank()) {
+            return TaskResult.failure("selfdev_session_" + type.toLowerCase(),
+                    "No persistent SELF-DEV session has been started by this controller", null);
+        }
+        SupervisorClient client = new SupervisorClient(orchestrator.getContext());
+        return client.sendSessionCommand(developmentSessionId, type, new org.json.JSONObject());
     }
 
     public void stopBootstrap() {

@@ -126,6 +126,70 @@ public class SessionHttpApiTest {
         }
     }
 
+    @Test
+    public void selfDevTaskEndpointStartsPersistentAutonomousSessionWithExplicitSource() throws Exception {
+        File defaultSource = TestGit.initRepo(tempFolder.newFolder("source-handoff-default"));
+        File requestedSource = TestGit.initRepo(tempFolder.newFolder("source-handoff-requested"));
+        String requestedHead = TestGit.head(requestedSource);
+        File base = tempFolder.newFolder("base-handoff");
+        BuildTestEvidence passing = SessionTestHarness.evidence(
+                tempFolder.newFolder("p-handoff"), 2, List.of());
+
+        SessionTestHarness.MutableBuild build = new SessionTestHarness.MutableBuild();
+        build.reset(passing);
+        SessionTestHarness.MutableDelivery delivery = new SessionTestHarness.MutableDelivery();
+        delivery.onSubmit((iteration, workspace) ->
+                SessionTestHarness.write(workspace, "handoff.txt", "handoff\n"));
+
+        SelfDevSessionManager manager = new SelfDevSessionManager(base, defaultSource, build, delivery);
+        manager.recoverOnStartup();
+        SelfDevSupervisor supervisor = new SelfDevSupervisor(base, null, manager);
+
+        int port = freePort();
+        SupervisorMain.EVOSupervisorServer server =
+                new SupervisorMain.EVOSupervisorServer(port, base, supervisor);
+        server.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false);
+        try {
+            String body = "{\"objective\":\"Handoff task\",\"sourceRepository\":\""
+                    + requestedSource.getAbsolutePath().replace("\\", "/") + "\"}";
+            HttpResult submit = post("/selfdev/task", body, port);
+            assertEquals(submit.body, 202, submit.code);
+            Map<String, Object> submitJson = json(submit.body);
+            String sessionId = String.valueOf(submitJson.get("sessionId"));
+            assertTrue("sessionId must be returned: " + submit.body,
+                    sessionId != null && !"null".equals(sessionId));
+            assertEquals(Boolean.TRUE, submitJson.get("autonomy"));
+
+            waitFor(manager, sessionId, status ->
+                    number(status.get("acceptedIterations")) >= 1, 20000);
+
+            Map<String, Object> status = manager.engine(sessionId).status();
+            assertEquals(requestedSource.getCanonicalPath(),
+                    new File(String.valueOf(status.get("sourceRepository"))).getCanonicalPath());
+            assertEquals(requestedHead, status.get("baselineCommit"));
+            assertEquals("a queued handoff task must be committed",
+                    "1", TestGit.run(new File(String.valueOf(status.get("workspace"))),
+                            "git", "rev-list", "--count",
+                            requestedHead + "..HEAD").trim());
+
+            HttpResult current = get("/selfdev/current", port);
+            assertEquals(200, current.code);
+            @SuppressWarnings("unchecked")
+            Map<String, Object> currentTask = (Map<String, Object>)
+                    json(current.body).get("currentTask");
+            assertNotNull(currentTask);
+            assertEquals(sessionId, currentTask.get("sessionId"));
+            assertEquals(requestedHead, currentTask.get("baselineCommit"));
+
+            assertEquals("the source repository must remain unchanged",
+                    requestedHead, TestGit.head(requestedSource));
+            assertTrue(TestGit.status(requestedSource).isEmpty());
+        } finally {
+            server.stop();
+            manager.stopAll();
+        }
+    }
+
     private void waitFor(SelfDevSessionManager manager, String sessionId,
                          java.util.function.Predicate<Map<String, Object>> condition,
                          long timeoutMs) throws Exception {

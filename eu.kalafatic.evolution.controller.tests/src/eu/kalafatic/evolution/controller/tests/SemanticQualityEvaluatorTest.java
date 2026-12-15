@@ -126,6 +126,26 @@ public class SemanticQualityEvaluatorTest {
     }
 
     @Test
+    public void truncatedCoherentContinuationIsAcceptedOnlyWhenCallerFlagsTruncation() {
+        // A continuation cut off by a fixed token cap cannot always reach a sentence boundary
+        // (math/LaTeX sentences routinely exceed the cap). It must fail WITHOUT the flag and
+        // pass WITH the flag when all other criteria (topical overlap, structure) hold.
+        String generated = "A transformer model predicts the next token by attending to earlier tokens in the sequence";
+        SemanticQualityEvaluator.Report strict = SemanticQualityEvaluator.evaluate(generated, REFERENCE);
+        assertEquals("without truncation flag a missing sentence boundary must fail: " + strict,
+                SemanticQualityEvaluator.Status.FAILED, strict.status);
+        SemanticQualityEvaluator.Report truncated = SemanticQualityEvaluator.evaluate(generated, REFERENCE, true);
+        assertEquals("a coherent, on-topic continuation truncated by the token cap must verify: " + truncated,
+                SemanticQualityEvaluator.Status.VERIFIED, truncated.status);
+
+        // Relevance and structure checks still apply when truncated.
+        String salad = "Since in to this traer, that that the oric way of the model which in to a";
+        SemanticQualityEvaluator.Report saladReport = SemanticQualityEvaluator.evaluate(salad, REFERENCE, true);
+        assertEquals("truncation flag must not excuse a semantically unrelated continuation: " + saladReport,
+                SemanticQualityEvaluator.Status.FAILED, saladReport.status);
+    }
+
+    @Test
     public void setEvaluationRequiresMultipleVerifiedCases() {
         List<String> references = Arrays.asList(
                 REFERENCE,

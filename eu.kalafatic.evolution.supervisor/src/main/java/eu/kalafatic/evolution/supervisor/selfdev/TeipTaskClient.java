@@ -149,6 +149,10 @@ public final class TeipTaskClient implements TeipDelivery {
         parameters.put("autoApprove", true);
         parameters.put("readOnly", true);
         parameters.put("analysisOnly", true);
+        String planningModel = System.getProperty("evo.teip.planning.model");
+        if (planningModel != null && !planningModel.isBlank()) {
+            parameters.put("model", planningModel.trim());
+        }
 
         body.remove("grantedToolScopes");
         var array = body.putArray("grantedToolScopes");

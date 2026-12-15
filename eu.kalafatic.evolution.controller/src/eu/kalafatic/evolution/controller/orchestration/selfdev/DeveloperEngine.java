@@ -23,6 +23,7 @@ import eu.kalafatic.evolution.controller.orchestration.PlatformType;
 import eu.kalafatic.evolution.controller.orchestration.ResultType;
 import eu.kalafatic.evolution.controller.orchestration.SystemState;
 import eu.kalafatic.evolution.controller.orchestration.TaskContext;
+import eu.kalafatic.evolution.controller.orchestration.TaskRequest;
 import eu.kalafatic.evolution.controller.orchestration.intent.EvolutionAssessment;
 import eu.kalafatic.evolution.controller.review.service.PeerReviewService;
 import eu.kalafatic.evolution.controller.tools.EclipseGitEvoTool;
@@ -58,6 +59,22 @@ public class DeveloperEngine extends CodingEngine {
 		return PlatformType.DEVELOPER;
 	}
 
+	/**
+	 * The authoritative kernel entry point. In a supervisor-owned workspace the
+	 * inherited evolutionary orchestration must not run: it initializes Git and
+	 * explores variants, both of which belong to the Supervisor. Delegate directly
+	 * to the harness iteration instead.
+	 */
+	@Override
+	public OrchestratorResponse orchestrateEvolution(TaskRequest taskRequest,
+			IterationManager iterationManager) throws Exception {
+		if (Boolean.TRUE.equals(context.getMetadata().get("supervisorOwnedGit"))) {
+			return evolve(taskRequest == null ? "" : taskRequest.getPrompt(),
+					iterationManager, null);
+		}
+		return super.orchestrateEvolution(taskRequest, iterationManager);
+	}
+
 	@Override
 	public OrchestratorResponse evolve(String request, IterationManager iterationManager,
 			EvolutionAssessment initialAssessment) throws Exception {
@@ -71,6 +88,37 @@ public class DeveloperEngine extends CodingEngine {
 		String devContext = contextProvider.buildInitialContext(targetRoot, context, request);
 		context.getOrchestrationState().getMetadata().put("projectStructure", devContext);
 		context.log("[DEVELOPER] Injected progressive target context:\n" + devContext);
+
+		// Supervisor-owned workspace: the Supervisor is the sole Git authority.
+		// Skiping the outer Darwin Git/variant orchestration is required, not an
+		// optimization: ensureInitialCommit/branch/commit are forbidden in the EVO
+		// worker process. Developer Mode delegates the change to the harness and the
+		// Supervisor independently verifies and commits it.
+		if (Boolean.TRUE.equals(context.getMetadata().get("supervisorOwnedGit"))) {
+			context.log("[DEVELOPER] Supervisor-owned workspace: bypassing Darwin Git"
+					+ " orchestration and mediated export; delegating to the harness.");
+			EvaluationResult harnessResult = runDarwinIteration(context, iterationManager);
+			OrchestratorResponse response = new OrchestratorResponse();
+			boolean success = harnessResult != null && harnessResult.isSuccess();
+			String summary;
+			if (harnessResult == null) {
+				summary = "Developer iteration produced no result";
+			} else if (success) {
+				summary = "Developer harness completed the requested change";
+			} else {
+				summary = String.join("; ", harnessResult.getErrors());
+				if (summary.isBlank()) {
+					summary = "Developer harness failed";
+				}
+			}
+			response.setResultType(success ? ResultType.CODE : ResultType.ERROR);
+			response.setSummary(summary);
+			response.setContent(summary);
+			response.getMetadata().put("supervisorOwnedGit", Boolean.TRUE);
+			response.getMetadata().put("developerHarnessId",
+					context.getOrchestrationState().getMetadata().get("developerHarnessId"));
+			return response;
+		}
 
 		// Execute core Darwin evolutionary loop
 		OrchestratorResponse response = super.evolve(request, iterationManager, initialAssessment);
@@ -253,28 +301,33 @@ public class DeveloperEngine extends CodingEngine {
 				}
 			}
 
-			EvaluationResult buildTestResult = manager.getFitnessEngine().evaluate(targetRoot, context,
-					eu.kalafatic.evolution.controller.orchestration.selfdev.RealityLevel.HEAVY);
-			if (buildTestResult != null && !buildTestResult.isSuccess()) {
-				String failureMsg = String.join("; ", buildTestResult.getErrors());
-				context.log("[DEVELOPER][PHASE-4] Verification found build or test issues: " + failureMsg);
-				if (evalResult != null) {
-					evalResult.getErrors().addAll(buildTestResult.getErrors());
-					evalResult.setSuccess(false);
-					evalResult.setDecision(eu.kalafatic.evolution.model.orchestration.SelfDevDecision.CONTINUE);
-				}
-				// Feed verification failure directly back into the Darwin context for repair in next iteration
-				context.getOrchestrationState().getMetadata().put("lastVerificationFailure", failureMsg);
-				if (context.getOrchestrator() != null && context.getOrchestrator().getTasks() != null) {
-					for (eu.kalafatic.evolution.model.orchestration.Task t : context.getOrchestrator().getTasks()) {
-						if (t != null) {
-							t.setFeedback("Verification failure requiring repair: " + failureMsg);
+			if (Boolean.TRUE.equals(context.getMetadata().get("supervisorOwnedGit"))) {
+				context.log("[DEVELOPER][PHASE-4] Supervisor-owned workspace: internal Maven"
+						+ " fitness build skipped; the Supervisor performs independent verification.");
+			} else {
+				EvaluationResult buildTestResult = manager.getFitnessEngine().evaluate(targetRoot, context,
+						eu.kalafatic.evolution.controller.orchestration.selfdev.RealityLevel.HEAVY);
+				if (buildTestResult != null && !buildTestResult.isSuccess()) {
+					String failureMsg = String.join("; ", buildTestResult.getErrors());
+					context.log("[DEVELOPER][PHASE-4] Verification found build or test issues: " + failureMsg);
+					if (evalResult != null) {
+						evalResult.getErrors().addAll(buildTestResult.getErrors());
+						evalResult.setSuccess(false);
+						evalResult.setDecision(eu.kalafatic.evolution.model.orchestration.SelfDevDecision.CONTINUE);
+					}
+					// Feed verification failure directly back into the Darwin context for repair in next iteration
+					context.getOrchestrationState().getMetadata().put("lastVerificationFailure", failureMsg);
+					if (context.getOrchestrator() != null && context.getOrchestrator().getTasks() != null) {
+						for (eu.kalafatic.evolution.model.orchestration.Task t : context.getOrchestrator().getTasks()) {
+							if (t != null) {
+								t.setFeedback("Verification failure requiring repair: " + failureMsg);
+							}
 						}
 					}
+				} else {
+					context.log("[DEVELOPER][PHASE-4] Verification passed successfully.");
+					context.getOrchestrationState().getMetadata().remove("lastVerificationFailure");
 				}
-			} else {
-				context.log("[DEVELOPER][PHASE-4] Verification passed successfully.");
-				context.getOrchestrationState().getMetadata().remove("lastVerificationFailure");
 			}
 		} catch (Throwable t) {
 			context.log("[DEVELOPER][PHASE-4] Warning during verification: " + t.getMessage());

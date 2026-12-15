@@ -168,6 +168,7 @@ public class SupervisorMain {
         private final File runDir;
         private final int port;
         private final SelfDevSupervisor supervisor;
+        private volatile String lastSelfDevSessionId;
         private static volatile Process activeEvoProcess;
 
         /**
@@ -175,6 +176,43 @@ public class SupervisorMain {
          */
         public static boolean isActiveEvoRunning() {
             return activeEvoProcess != null && activeEvoProcess.isAlive();
+        }
+
+        /**
+         * Stops the EVO child owned by the {@code /start-evo} endpoint, if any.
+         *
+         * <p>Shared with the SELF-DEV deployment lifecycle so the Supervisor has
+         * exactly one authority for the EVO process it owns. Descendants are
+         * terminated first so launcher-forked children cannot leak.</p>
+         */
+        public static boolean stopActiveEvo() {
+            Process process = activeEvoProcess;
+            if (process == null || !process.isAlive()) {
+                activeEvoProcess = null;
+                return false;
+            }
+            System.out.println("[HTTP] Gracefully stopping active EVO process (descendants first)...");
+            try {
+                process.descendants().forEach(ph -> {
+                    try { ph.destroy(); } catch (Throwable ignored) {}
+                });
+            } catch (Throwable ignored) {}
+            process.destroy();
+            try {
+                if (!process.waitFor(3, TimeUnit.SECONDS)) {
+                    process.destroyForcibly();
+                    try {
+                        process.descendants().forEach(ph -> {
+                            try { ph.destroyForcibly(); } catch (Throwable ignored) {}
+                        });
+                    } catch (Throwable ignored) {}
+                    process.waitFor(2, TimeUnit.SECONDS);
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            activeEvoProcess = null;
+            return true;
         }
         
         public EVOSupervisorServer(int port, File baseDir) {
@@ -504,29 +542,54 @@ public class SupervisorMain {
                 return jsonResponse(status, errorJson(code, validation.getReason()));
             }
 
-            DevelopmentTask task = new DevelopmentTask(
-                    "sd-" + System.currentTimeMillis() + "-" + Integer.toHexString((int) (Math.random() * 0xFFFF)),
-                    objective.trim());
-            task.setStatus(TaskStatus.READY);
-            task.getMetadata().put("workflow", SelfDevSupervisor.SUPERVISOR_OWNED_WORKFLOW);
-            task.getMetadata().put("sourceRepository", validation.getSource().getAbsolutePath());
             long timeoutSeconds = json.path("timeoutSeconds").asLong(0);
-            if (timeoutSeconds > 0) {
-                task.getMetadata().put("timeoutSeconds", timeoutSeconds);
-            }
 
+            // The authoritative SELF-DEV path is the persistent autonomous session.
+            // The legacy per-task queue is retained for compatibility only and is not
+            // used by EVO's SELF-DEV bootstrap.
+            Map<String, Object> startRequest = new LinkedHashMap<>();
+            startRequest.put("type", "START");
+            startRequest.put("idempotencyKey", "selfdev-task-" + System.nanoTime());
+            Map<String, Object> startPayload = new LinkedHashMap<>();
+            startPayload.put("sourceRepository", validation.getSource().getAbsolutePath());
+            startPayload.put("objective", objective.trim());
+            startPayload.put("autonomy", Map.of("enabled", true, "autoPlan", true));
+            if (timeoutSeconds > 0) {
+                startPayload.put("limits", Map.of("maxIterationDurationSeconds", timeoutSeconds));
+            }
+            startRequest.put("payload", startPayload);
+
+            Map<String, Object> sessionResult;
             try {
-                supervisor.submitTask(task);
+                sessionResult = supervisor.getSessionManager().handleCommand(startRequest);
             } catch (Exception e) {
                 return jsonResponse(Response.Status.INTERNAL_ERROR,
-                        errorJson("SUBMISSION_FAILED", "Could not queue task: " + e.getMessage()));
+                        errorJson("SESSION_START_FAILED",
+                                "Could not start the persistent SELF-DEV session: " + e.getMessage()));
             }
+            if (sessionResult == null
+                    || "ERROR".equals(String.valueOf(sessionResult.get("status")))) {
+                String code = sessionResult == null ? "SESSION_START_FAILED"
+                        : String.valueOf(sessionResult.getOrDefault("code", "SESSION_START_FAILED"));
+                String message = sessionResult == null ? "No response from the session manager"
+                        : String.valueOf(sessionResult.getOrDefault("message",
+                        "The persistent session could not be started"));
+                return jsonResponse(Response.Status.BAD_REQUEST, errorJson(code, message));
+            }
+            String sessionId = stringOrNull(sessionResult, "sessionId");
+            if (sessionId == null) {
+                return jsonResponse(Response.Status.INTERNAL_ERROR,
+                        errorJson("SESSION_START_FAILED",
+                                "The session manager did not return a sessionId"));
+            }
+            lastSelfDevSessionId = sessionId;
 
             Map<String, Object> response = new LinkedHashMap<>();
             response.put("status", "ACCEPTED");
-            response.put("taskId", task.getId());
+            response.put("sessionId", sessionId);
             response.put("workflow", SelfDevSupervisor.SUPERVISOR_OWNED_WORKFLOW);
             response.put("sourceRepository", validation.getSource().getAbsolutePath());
+            response.put("autonomy", true);
             try {
                 return jsonResponse(Response.Status.ACCEPTED, mapper.writeValueAsString(response));
             } catch (Exception e) {
@@ -541,8 +604,40 @@ public class SupervisorMain {
                         errorJson("SUPERVISOR_UNAVAILABLE",
                                 "Supervisor lifecycle is not attached to the HTTP endpoint"));
             }
-            DevelopmentTask current = supervisor.getState().getCurrentTask();
             Map<String, Object> response = new LinkedHashMap<>();
+            String sessionId = lastSelfDevSessionId;
+            if (sessionId != null && supervisor.getSessionManager() != null) {
+                eu.kalafatic.evolution.supervisor.selfdev.SelfDevSessionEngine engine =
+                        supervisor.getSessionManager().engine(sessionId);
+                if (engine != null) {
+                    Map<String, Object> status = engine.status();
+                    Map<String, Object> summary = new LinkedHashMap<>();
+                    summary.put("sessionId", sessionId);
+                    Object active = status.get("activeIterationId");
+                    summary.put("taskId", active != null ? active : status.get("lastIterationId"));
+                    summary.put("objective", status.get("stateReason"));
+                    summary.put("status", status.get("state"));
+                    summary.put("attempts", status.get("iterationCounter"));
+                    summary.put("failureReason", status.get("terminationReason"));
+                    summary.put("workflow", SelfDevSupervisor.SUPERVISOR_OWNED_WORKFLOW);
+                    summary.put("sourceRepository", status.get("sourceRepository"));
+                    summary.put("workspace", status.get("workspace"));
+                    summary.put("baselineCommit", status.get("baselineCommit"));
+                    summary.put("lastAcceptedCommit", status.get("lastAcceptedCommit"));
+                    summary.put("acceptedIterations", status.get("acceptedIterations"));
+                    summary.put("rejectedIterations", status.get("rejectedIterations"));
+                    summary.put("autonomy", status.get("autonomy"));
+                    response.put("currentTask", summary);
+                    try {
+                        return jsonResponse(Response.Status.OK,
+                                new ObjectMapper().writeValueAsString(response));
+                    } catch (Exception e) {
+                        return jsonResponse(Response.Status.INTERNAL_ERROR,
+                                errorJson("SERIALIZATION_FAILED", e.getMessage()));
+                    }
+                }
+            }
+            DevelopmentTask current = supervisor.getState().getCurrentTask();
             if (current == null) {
                 response.put("currentTask", null);
             } else {
@@ -583,6 +678,18 @@ public class SupervisorMain {
             }
             String value = json.get(field).asText();
             return value == null || value.isBlank() ? null : value;
+        }
+
+        private static String stringOrNull(Map<String, Object> map, String key) {
+            if (map == null) {
+                return null;
+            }
+            Object value = map.get(key);
+            if (value == null) {
+                return null;
+            }
+            String text = String.valueOf(value);
+            return text.isBlank() || "null".equals(text) ? null : text;
         }
 
         private Response jsonResponse(Response.Status status, String body) {
@@ -1359,34 +1466,11 @@ public class SupervisorMain {
                 java.nio.file.Files.write(controlFile.toPath(), 
                     control.getBytes(java.nio.charset.StandardCharsets.UTF_8));
                 
-                if (activeEvoProcess != null && activeEvoProcess.isAlive()) {
-                    System.out.println("[HTTP] Gracefully stopping active EVO process (descendants first)...");
-                    // WP5: terminate descendants first so launcher-forked children
-                    // cannot leak (D-21).
-                    try {
-                        activeEvoProcess.descendants().forEach(ph -> {
-                            try { ph.destroy(); } catch (Throwable ignored) {}
-                        });
-                    } catch (Throwable ignored) {}
-                    activeEvoProcess.destroy();
-                    try {
-                        boolean exited = activeEvoProcess.waitFor(3, TimeUnit.SECONDS);
-                        if (!exited) {
-                            activeEvoProcess.destroyForcibly();
-                            try {
-                                activeEvoProcess.descendants().forEach(ph -> {
-                                    try { ph.destroyForcibly(); } catch (Throwable ignored) {}
-                                });
-                            } catch (Throwable ignored) {}
-                            activeEvoProcess.waitFor(2, TimeUnit.SECONDS);
-                        }
-                    } catch (InterruptedException ignored) {}
-                    activeEvoProcess = null;
+                if (stopActiveEvo()) {
                     return newFixedLengthResponse(Response.Status.OK, "application/json",
                         "{\"status\":\"OK\",\"message\":\"SUCCESS: Stopped running product.\"}");
                 }
 
-                activeEvoProcess = null;
                 return newFixedLengthResponse(Response.Status.OK, "application/json", 
                     "{\"status\":\"OK\",\"message\":\"READY (Stopped) - Product was not running.\"}");
             } catch (IOException e) {
@@ -1459,6 +1543,16 @@ public class SupervisorMain {
                             String body = new String(is.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
                             if (body.contains("RUNNING")) {
                                 return true;
+                            }
+                            // Current headless EVO reports its status document
+                            // without a RUNNING marker; a valid document on the
+                            // expected port is the established readiness signal.
+                            try {
+                                JsonNode status = new ObjectMapper().readTree(body);
+                                if (status.isObject() && status.path("port").asInt(-1) == port) {
+                                    return true;
+                                }
+                            } catch (Exception ignored) {
                             }
                         }
                     }

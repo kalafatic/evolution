@@ -47,6 +47,7 @@ public final class SelfDevSessionEngine {
     private final BuildRunner buildRunner;
     private final TeipDelivery delivery;
     private final AutonomyCoordinator autonomy;
+    private final DeploymentLifecycle deployment;
     private final Object lock = new Object();
 
     private volatile SelfDevWorkspace workspace;
@@ -57,27 +58,43 @@ public final class SelfDevSessionEngine {
     private volatile String activeExecutionId;
     private volatile String activeIterationId;
     private volatile String activeBacklogTaskId;
+    private volatile String activeObjective;
     private volatile long sessionStartedAt;
     private volatile long iterationStartedAt;
     private volatile Map<String, Object> pendingIteration;
     private volatile BuildTestEvidence lastAcceptanceEvidence;
+    private volatile DeploymentLifecycle.Deployment activeDeployment;
     private volatile SessionLock sessionLock;
     private volatile boolean ownershipDenied;
+    /**
+     * Set once the iteration has stopped/replaced the running EVO. Rejection then
+     * restores the last accepted deployment; rejections that happen before the
+     * stop (scope, integrity, delivery) must not restart an unchanged EVO.
+     */
+    private volatile boolean deploymentReplacedThisIteration;
 
     public SelfDevSessionEngine(SelfDevSession session, EventJournal journal,
                                 CommandStore commands, BuildRunner buildRunner,
                                 TeipDelivery delivery) {
-        this(session, journal, commands, buildRunner, delivery, null);
+        this(session, journal, commands, buildRunner, delivery, null, null);
     }
 
     public SelfDevSessionEngine(SelfDevSession session, EventJournal journal,
                                 CommandStore commands, BuildRunner buildRunner,
                                 TeipDelivery delivery, EvoPlanner planner) {
+        this(session, journal, commands, buildRunner, delivery, planner, null);
+    }
+
+    public SelfDevSessionEngine(SelfDevSession session, EventJournal journal,
+                                CommandStore commands, BuildRunner buildRunner,
+                                TeipDelivery delivery, EvoPlanner planner,
+                                DeploymentLifecycle deployment) {
         this.session = session;
         this.journal = journal;
         this.commands = commands;
         this.buildRunner = buildRunner;
         this.delivery = delivery;
+        this.deployment = deployment;
         this.autonomy = new AutonomyCoordinator(session, journal, planner);
         this.sessionStartedAt = parseCreatedAt(session.getCreatedAt());
         this.pendingIteration = loadPendingIteration();
@@ -156,6 +173,30 @@ public final class SelfDevSessionEngine {
         }
     }
 
+    /**
+     * Requests a cooperative shutdown of this engine. The engine stops at the
+     * next safe checkpoint; an in-flight iteration is rolled back. The caller
+     * may then wait with {@link #awaitTermination(long)}.
+     */
+    public void requestStop() {
+        stopRequested = true;
+        autonomy.cancel();
+        wake();
+    }
+
+    /** Waits for the engine thread to finish, bounded by the timeout. */
+    public void awaitTermination(long timeoutMillis) {
+        Thread thread = loopThread;
+        if (thread == null || thread == Thread.currentThread()) {
+            return;
+        }
+        try {
+            thread.join(Math.max(0L, timeoutMillis));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
     // ------------------------------------------------------------------
     // Initialization and loop
     // ------------------------------------------------------------------
@@ -222,8 +263,27 @@ public final class SelfDevSessionEngine {
             failSession("Baseline verification did not produce build and test evidence", null);
             return;
         }
+        if (!baseline.isBuildSuccess()) {
+            // A killed/aborted reactor (e.g. a per-module test timeout) can finish the
+            // process and emit reports for only the modules it reached. Such a baseline
+            // omits later modules' pre-existing failures, which would then be
+            // misclassified as new failures on every later build. A valid baseline must
+            // have completed the reactor successfully (pre-existing test failures are
+            // tolerated by the test-failure-ignore flag and recorded as known failures).
+            failSession("Baseline verification build did not complete successfully: "
+                    + baseline.summary(), null);
+            return;
+        }
+        List<String> baselineProblems = baseline.validationProblems();
+        if (!baselineProblems.isEmpty()) {
+            failSession("Baseline verification evidence is incomplete: "
+                    + String.join("; ", baselineProblems), null);
+            return;
+        }
         session.setBaselineFailures(new ArrayList<>(baseline.getFailingTests()));
         session.setLastAcceptedFailures(new ArrayList<>(baseline.getFailingTests()));
+        session.setBaselineOutcomes(outcomeStrings(baseline));
+        session.setLastAcceptedOutcomes(outcomeStrings(baseline));
         session.save();
         journal.append(SessionEventType.BASELINE_COMPLETED, "INFO",
                 "Baseline verified: " + baseline.summary(), null, null, null,
@@ -231,6 +291,10 @@ public final class SelfDevSessionEngine {
                         "failures", baseline.getFailures(), "errors", baseline.getErrors(),
                         "failingTests", new ArrayList<>(baseline.getFailingTests())));
 
+        // The EVO that handed control over remains the executor until the first
+        // completed iteration. The required lifecycle order is task → implementation
+        // → completion → stop EVO → build → deploy → start → verify, so the
+        // handover process is not stopped here.
         transition(SessionState.READY, "baseline complete");
         journal.append(SessionEventType.LOOP_STARTED, "INFO",
                 "Development loop started", null, null, null, null);
@@ -380,6 +444,9 @@ public final class SelfDevSessionEngine {
 
     private void pauseAtCheckpoint() {
         pauseRequested = false;
+        if (session.stateEnum() == SessionState.PAUSED) {
+            return;
+        }
         try {
             transition(SessionState.PAUSING, "pause requested");
             transition(SessionState.PAUSED, "paused at safe checkpoint");
@@ -440,6 +507,8 @@ public final class SelfDevSessionEngine {
         String iterationId = "it-" + (session.getIterationCounter() + 1) + "-"
                 + UUID.randomUUID().toString().substring(0, 8);
         activeIterationId = iterationId;
+        activeDeployment = null;
+        deploymentReplacedThisIteration = false;
         iterationStartedAt = System.currentTimeMillis();
         session.incrementIterationCounter();
         session.setLastIterationId(iterationId);
@@ -449,6 +518,7 @@ public final class SelfDevSessionEngine {
 
         String objective = stringValue(task.get("objective"));
         String baseCommit = session.getLastAcceptedCommit();
+        activeObjective = objective;
         String backlogTaskId = stringValue(task.get("backlogTaskId"));
         activeBacklogTaskId = backlogTaskId;
         if (backlogTaskId != null) {
@@ -473,10 +543,14 @@ public final class SelfDevSessionEngine {
 
             transition(SessionState.TASK_DELIVERY, "deliver iteration " + iterationId);
             String correlationId = session.getSessionId() + "-" + iterationId + "-" + UUID.randomUUID();
+            String deliveryInstruction = stringValue(task.get("instruction"));
+            if (deliveryInstruction == null || deliveryInstruction.isBlank()) {
+                deliveryInstruction = objective;
+            }
             TeipDelivery.Submission submission;
             try {
                 submission = delivery.submit(workspace.getCloneDir(),
-                        new File(session.getSourceRepository()), objective, correlationId);
+                        new File(session.getSourceRepository()), deliveryInstruction, correlationId);
             } catch (Exception e) {
                 rejectIteration(iterationId, iterationDir, "TEIP delivery failed: " + e.getMessage(),
                         null, List.of(), null, Set.of());
@@ -527,13 +601,59 @@ public final class SelfDevSessionEngine {
             writeText(new File(session.getSessionDir(), "reviews/" + iterationId + ".diff"),
                     reviewedDiff == null ? "" : reviewedDiff);
 
+            DevelopmentTask scopedTask = backlogTaskId == null ? null
+                    : autonomy.task(backlogTaskId);
+            TaskScopeValidator.Result scope = TaskScopeValidator.validate(scopedTask, changedPaths);
+            if (!scope.allowed()) {
+                rejectIteration(iterationId, iterationDir,
+                        "changed paths outside the approved task scope: "
+                                + scope.violations(),
+                        null, changedPaths, reviewedDiff, Set.of());
+                return;
+            }
+
             BuildTestEvidence acceptance;
-            try {
-                acceptance = buildRunner.run(workspace.getCloneDir(),
-                        session.getSessionId() + "-" + iterationId + "-acceptance",
-                        session.getLimits().getMaxIterationDurationSeconds());
-            } catch (Exception e) {
-                acceptance = null;
+            DeploymentLifecycle.Deployment runningDeployment = null;
+            if (deployment != null && deployment.isEnabled()) {
+                try {
+                    // The process lifecycle is Supervisor-owned from this point on.
+                    deploymentReplacedThisIteration = true;
+                    deployment.stopEvo(session.evoHint());
+                    if (session.evoHint() != null) {
+                        session.clearEvoHandover();
+                        session.saveQuietly();
+                    }
+                    journal.append(SessionEventType.BUILD_COMPLETED, "INFO",
+                            "EVO stopped; Supervisor build/deploy/start in progress",
+                            iterationId, null, null, null);
+                    DeploymentLifecycle.Deployment prepared = deployment.buildAndDeploy(
+                            workspace.getCloneDir(), iterationId,
+                            session.getLimits().getMaxIterationDurationSeconds());
+                    runningDeployment = deployment.startAndVerify(prepared, 120L);
+                    activeDeployment = runningDeployment;
+                    acceptance = runningDeployment.evidence();
+                    journal.append(SessionEventType.BUILD_COMPLETED, "INFO",
+                            "Supervisor stop/build/deploy/start/verify completed",
+                            iterationId, null, null,
+                            EventJournal.details("deploymentId",
+                                    runningDeployment.deploymentId(),
+                                    "product", runningDeployment.productDir().getAbsolutePath(),
+                                    "port", runningDeployment.port()));
+                } catch (Exception e) {
+                    rejectIteration(iterationId, iterationDir,
+                            "Supervisor stop/build/deploy/start/verify failed: "
+                                    + e.getMessage(),
+                            null, changedPaths, reviewedDiff, Set.of());
+                    return;
+                }
+            } else {
+                try {
+                    acceptance = buildRunner.run(workspace.getCloneDir(),
+                            session.getSessionId() + "-" + iterationId + "-acceptance",
+                            session.getLimits().getMaxIterationDurationSeconds());
+                } catch (Exception e) {
+                    acceptance = null;
+                }
             }
             writeEvidence(iterationDir, "acceptance-evidence.txt", acceptance);
             journal.append(SessionEventType.BUILD_COMPLETED, "INFO",
@@ -548,9 +668,12 @@ public final class SelfDevSessionEngine {
                         iterationId, null, null, null);
             }
 
-            Set<String> knownFailures = knownFailures();
-            AcceptanceEvaluator.Decision decision = AcceptanceEvaluator.evaluateWithKnownFailures(
-                    knownFailures, acceptance, changedPaths);
+            Map<String, String> referenceOutcomes = referenceOutcomes();
+            AcceptanceEvaluator.Decision decision = referenceOutcomes.isEmpty()
+                    ? AcceptanceEvaluator.evaluateWithKnownFailures(
+                            knownFailures(), acceptance, changedPaths)
+                    : AcceptanceEvaluator.evaluateOutcomes(
+                            referenceOutcomes, acceptance, changedPaths);
             AcceptanceCriteria criteria = AcceptanceCriteria.fromMap(task);
             AcceptanceCriteria.Evaluation criteriaEval = criteria.evaluate(
                     workspace.getCloneDir(), changedPaths, reviewedDiff);
@@ -567,7 +690,8 @@ public final class SelfDevSessionEngine {
             }
             if (backlogTaskId != null && autonomy.isEnabled()) {
                 TaskEvidenceVerifier.Outcome evidenceOutcome =
-                        autonomy.verifyEvidenceResolved(backlogTaskId, workspace.getCloneDir());
+                        autonomy.verifyEvidenceResolved(backlogTaskId, workspace.getCloneDir(),
+                                acceptance);
                 if (evidenceOutcome == TaskEvidenceVerifier.Outcome.STILL_PRESENT) {
                     rejectIteration(iterationId, iterationDir,
                             "task evidence is still present after the change;"
@@ -618,6 +742,8 @@ public final class SelfDevSessionEngine {
             session.setLastAcceptedFailures(acceptance == null
                     ? new ArrayList<>()
                     : new ArrayList<>(acceptance.getFailingTests()));
+            session.setLastAcceptedOutcomes(acceptance == null
+                    ? new LinkedHashMap<>() : outcomeStrings(acceptance));
             session.incrementAcceptedIterations();
             session.setConsecutiveFailures(0);
             session.saveQuietly();
@@ -625,11 +751,26 @@ public final class SelfDevSessionEngine {
             if (backlogTaskId != null) {
                 autonomy.recordAccepted(backlogTaskId, iterationId);
             }
+            if (runningDeployment != null) {
+                try {
+                    deployment.recordAccepted(runningDeployment, commitHash);
+                } catch (Exception e) {
+                    journal.append(SessionEventType.RECOVERY_FAILED, "WARNING",
+                            "Accepted deployment record could not be written: "
+                                    + e.getMessage(), iterationId, null, null, null);
+                }
+            }
 
             Map<String, Object> record = iterationRecord(iterationId, objective, baseCommit,
                     commitHash, "ACCEPTED", changedPaths, decision, criteria, acceptance);
             record.put("executionId", activeExecutionId);
             record.put("backlogTaskId", backlogTaskId);
+            if (runningDeployment != null) {
+                record.put("deploymentId", runningDeployment.deploymentId());
+                record.put("deploymentPort", runningDeployment.port());
+                record.put("deploymentProduct",
+                        runningDeployment.productDir().getAbsolutePath());
+            }
             writeJson(new File(iterationDir, "record.json"), record);
             journal.append(SessionEventType.ITERATION_ACCEPTED, "INFO",
                     "Iteration accepted", iterationId, null, null,
@@ -643,11 +784,16 @@ public final class SelfDevSessionEngine {
                 terminateForLimit(evaluateLimits());
             }
         } catch (Throwable t) {
+            if (backlogTaskId != null) {
+                autonomy.recordRejected(backlogTaskId, iterationId,
+                        "iteration failed: " + t.getMessage());
+            }
             failSession("Iteration " + iterationId + " failed: " + t.getMessage(), t);
         } finally {
             activeIterationId = null;
             activeExecutionId = null;
             activeBacklogTaskId = null;
+            activeObjective = null;
         }
     }
 
@@ -683,13 +829,26 @@ public final class SelfDevSessionEngine {
             }
 
             Map<String, Object> record = iterationRecord(iterationId,
-                    stringValue(pendingIteration == null ? null : pendingIteration.get("objective")),
-                    baseCommit, null, "REJECTED", changedPaths,
+                    objectiveForRecord(), baseCommit, null, "REJECTED", changedPaths,
                     null, null, acceptance);
             record.put("reason", reason);
             record.put("newFailures", new ArrayList<>(newFailures));
             record.put("executionId", activeExecutionId);
             record.put("backlogTaskId", backlogTaskId);
+            if (acceptance != null) {
+                record.put("acceptanceEvidence", acceptance.summary());
+                record.put("testsRun", acceptance.getTestsRun());
+                record.put("failures", acceptance.getFailures());
+                record.put("errors", acceptance.getErrors());
+            }
+            if (activeDeployment != null) {
+                record.put("deploymentId", activeDeployment.deploymentId());
+                record.put("deploymentPort", activeDeployment.port());
+                if (activeDeployment.productDir() != null) {
+                    record.put("deploymentProduct",
+                            activeDeployment.productDir().getAbsolutePath());
+                }
+            }
             writeJson(new File(iterationDir, "record.json"), record);
             journal.append(SessionEventType.ROLLBACK_COMPLETED, "WARNING",
                     "Iteration rolled back to the last accepted commit", iterationId, null, null,
@@ -701,6 +860,43 @@ public final class SelfDevSessionEngine {
             File pendingFile = new File(iterationDir, "pending.json");
             if (pendingFile.exists()) {
                 pendingFile.delete();
+            }
+            if (deploymentReplacedThisIteration && deployment != null && deployment.isEnabled()) {
+                try {
+                    deployment.restoreAndStart(workspace.getCloneDir(), baseCommit,
+                            iterationId + "-restore",
+                            session.getLimits().getMaxIterationDurationSeconds());
+                    journal.append(SessionEventType.SESSION_RECOVERED, "INFO",
+                            "Last accepted EVO rebuilt, deployed and restarted after rejection",
+                            iterationId, null, null,
+                            EventJournal.details("commit", baseCommit));
+                } catch (Exception e) {
+                    journal.append(SessionEventType.RECOVERY_FAILED, "ERROR",
+                            "Last accepted EVO could not be restored: " + e.getMessage(),
+                            iterationId, null, null, null);
+                    failSession("Last accepted EVO could not be restored: "
+                            + e.getMessage(), e);
+                    return;
+                }
+            }
+            try {
+                String correctiveTaskId = autonomy.recordIterationRejection(
+                        iterationId, iterationDir, baseCommit, reason, changedPaths,
+                        acceptance, backlogTaskId, objectiveForRecord(),
+                        workspace == null ? null : workspace.getCloneDir(),
+                        activeDeployment);
+                if (correctiveTaskId != null) {
+                    journal.append(SessionEventType.TASK_PREPARED, "INFO",
+                            "Corrective backlog task prepared for rejected iteration "
+                                    + iterationId, iterationId, null, correctiveTaskId,
+                            EventJournal.details("taskId", correctiveTaskId,
+                                    "rejectionIterationId", iterationId));
+                }
+            } catch (Exception e) {
+                journal.append(SessionEventType.RECOVERY_FAILED, "WARNING",
+                        "Could not create corrective task for rejected iteration "
+                                + iterationId + ": " + e.getMessage(),
+                        iterationId, null, null, null);
             }
             String limit = evaluateLimits();
             if (limit != null) {
@@ -936,6 +1132,8 @@ public final class SelfDevSessionEngine {
                 "Task queued: " + truncate(objective, 120), null,
                 command.getCommandId(), null,
                 EventJournal.details("queueSize", session.getTaskQueue().size()));
+        // A recovered READY session has no loop thread until something starts it.
+        ensureRunning();
         return response(SelfDevCommand.Status.COMPLETED, "Task queued",
                 Map.of("queueSize", session.getTaskQueue().size(), "objective", objective));
     }
@@ -972,6 +1170,9 @@ public final class SelfDevSessionEngine {
         }
         if (state == SessionState.READY) {
             wake();
+            // After a Supervisor restart the session is recovered in READY without a
+            // loop thread; CONTINUE must actually resume scheduling work.
+            ensureRunning();
             return response(SelfDevCommand.Status.COMPLETED, "Session already running", status());
         }
         if (state == SessionState.RECOVERY_REQUIRED) {
@@ -1132,13 +1333,109 @@ public final class SelfDevSessionEngine {
                     finalSummary());
         }
         try {
-            Map<String, Object> summary = buildFinalSummary();
             File finalDir = new File(session.getSessionDir(), "final");
             finalDir.mkdirs();
+
+            // Final BUILD and TEST are mandatory: a summary without a completed
+            // verification is not a finalized session. The evidence is recorded even
+            // when verification fails so the failure is inspectable.
+            BuildTestEvidence finalEvidence = null;
+            String finalFailure = null;
+            if (workspace == null) {
+                finalFailure = "session workspace is not initialized";
+            } else {
+                try {
+                    finalEvidence = buildRunner.run(workspace.getCloneDir(),
+                            session.getSessionId() + "-final",
+                            session.getLimits().getMaxIterationDurationSeconds());
+                } catch (Exception e) {
+                    finalFailure = "final verification could not be executed: " + e.getMessage();
+                }
+                if (finalEvidence == null) {
+                    finalFailure = finalFailure == null
+                            ? "final verification produced no evidence" : finalFailure;
+                } else if (finalEvidence.isUnknown()) {
+                    finalFailure = "final verification did not complete (status "
+                            + finalEvidence.getStatus() + ")";
+                } else if (!finalEvidence.isBuildSuccess()) {
+                    finalFailure = "final build failed (exit " + finalEvidence.getExitCode() + ")";
+                } else if (!finalEvidence.areTestsExecuted()) {
+                    finalFailure = "final tests were not executed (no Surefire/Tycho reports)";
+                } else {
+                    List<String> finalProblems = finalEvidence.validationProblems();
+                    Map<String, String> referenceOutcomes = referenceOutcomes();
+                    if (!finalProblems.isEmpty()) {
+                        finalFailure = "final verification evidence is incomplete: "
+                                + String.join("; ", finalProblems);
+                    } else if (!referenceOutcomes.isEmpty()) {
+                        AcceptanceEvaluator.Comparison comparison =
+                                AcceptanceEvaluator.compareOutcomes(referenceOutcomes, finalEvidence);
+                        if (!comparison.isAccepted()) {
+                            finalFailure = "final tests are not accepted: "
+                                    + String.join("; ", comparison.getReasons());
+                        }
+                    } else {
+                        Set<String> newFailures = new java.util.TreeSet<>(
+                                finalEvidence.getFailingTests());
+                        newFailures.removeAll(knownFailures());
+                        if (!newFailures.isEmpty()) {
+                            finalFailure = "final tests introduced new failures: " + newFailures;
+                        }
+                    }
+                }
+            }
+            writeEvidence(finalDir, "final-evidence.txt", finalEvidence);
+
+            DeploymentLifecycle.Deployment finalDeployment = null;
+            if (finalFailure == null && deployment != null && deployment.isEnabled()) {
+                try {
+                    deployment.stopEvo(session.evoHint());
+                    if (session.evoHint() != null) {
+                        session.clearEvoHandover();
+                        session.saveQuietly();
+                    }
+                    finalDeployment = deployment.deployExisting(workspace.getCloneDir(),
+                            "final", session.getLastAcceptedCommit(), finalEvidence);
+                    finalDeployment = deployment.startAndVerify(finalDeployment, 120L);
+                    deployment.recordAccepted(finalDeployment, session.getLastAcceptedCommit());
+                } catch (Exception e) {
+                    finalFailure = "final deployment/start/verification failed: "
+                            + e.getMessage();
+                }
+            }
+
+            Map<String, Object> summary = buildFinalSummary();
+            summary.put("finalVerification",
+                    finalEvidence == null ? null : finalEvidence.summary());
+            summary.put("finalDeployment", finalDeployment == null ? null
+                    : Map.of("deploymentId", finalDeployment.deploymentId(),
+                    "product", finalDeployment.productDir().getAbsolutePath(),
+                    "port", finalDeployment.port(),
+                    "commit", String.valueOf(session.getLastAcceptedCommit())));
+            boolean finalVerified = finalFailure == null;
+            summary.put("finalVerified", finalVerified);
+            if (!finalVerified) {
+                summary.put("finalVerificationFailure", finalFailure);
+            }
             writeJson(new File(finalDir, "summary.json"), summary);
             writeText(new File(finalDir, "summary.md"), finalSummaryMarkdown(summary));
-            session.setFinalized(true);
             session.setFinalSummaryPath(new File(finalDir, "summary.json").getAbsolutePath());
+
+            if (!finalVerified) {
+                session.setTerminationReason("Final verification failed: " + finalFailure);
+                session.saveQuietly();
+                journal.append(SessionEventType.SESSION_FAILED, "ERROR",
+                        "Final verification failed: " + finalFailure, null, null, null,
+                        EventJournal.details("finalVerification",
+                                finalEvidence == null ? null : finalEvidence.summary(),
+                                "finalVerified", false));
+                wake();
+                return response(SelfDevCommand.Status.FAILED,
+                        "Final verification failed; session was not finalized: " + finalFailure,
+                        summary);
+            }
+
+            session.setFinalized(true);
             session.setTerminationReason("Finalized by user without push");
             session.saveQuietly();
             if (state == SessionState.PAUSED || state == SessionState.AWAITING_USER_DECISION
@@ -1146,10 +1443,18 @@ public final class SelfDevSessionEngine {
                     || state == SessionState.PUSHED || state == SessionState.FAILED) {
                 transition(SessionState.COMPLETED, "finalized by user without push");
             }
+            // The summary was built before the transition; persist the final state so
+            // the stored report cannot disagree with the authoritative session state.
+            summary.put("state", session.getState());
+            summary.put("finalized", session.isFinalized());
+            writeJson(new File(finalDir, "summary.json"), summary);
+            writeText(new File(finalDir, "summary.md"), finalSummaryMarkdown(summary));
             journal.append(SessionEventType.SESSION_COMPLETED, "INFO",
-                    "Session finalized without push; workspace and accepted commits preserved",
+                    "Session finalized without push; final build/tests verified;"
+                            + " workspace and accepted commits preserved",
                     null, null, null, EventJournal.details("summary",
-                            new File(finalDir, "summary.json").getAbsolutePath()));
+                            new File(finalDir, "summary.json").getAbsolutePath(),
+                            "finalVerification", finalEvidence.summary()));
             wake();
             return response(SelfDevCommand.Status.COMPLETED,
                     "Session finalized without push", summary);
@@ -1206,10 +1511,15 @@ public final class SelfDevSessionEngine {
             return response(SelfDevCommand.Status.REJECTED,
                     "Session workspace is not initialized", null);
         }
-        Map<String, Object> result = autonomy.discoverAndPlan(workspace.getCloneDir());
+        EvidenceReport report = autonomy.discover(workspace.getCloneDir());
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("discovery", report == null ? null : report.summary());
+        result.put("strategy", autonomy.strategy().toMap());
+        result.put("backlog", autonomy.status().get("backlogCounts"));
+        result.put("waitingReason", autonomy.waitingReason());
         resumeAutonomyIfPossible();
         return response(SelfDevCommand.Status.COMPLETED,
-                "Read-only evidence discovery and planning completed", result);
+                "Read-only evidence discovery completed", result);
     }
 
     private Map<String, Object> planCommand(SelfDevCommand command) {
@@ -1466,6 +1776,7 @@ public final class SelfDevSessionEngine {
         status.put("consecutiveFailures", session.getConsecutiveFailures());
         status.put("queuedTasks", session.getTaskQueue().size());
         status.put("activeIterationId", activeIterationId);
+        status.put("lastIterationId", session.getLastIterationId());
         status.put("activeExecutionId", activeExecutionId);
         status.put("pendingManualAcceptance", pendingIteration != null);
         status.put("finalized", session.isFinalized());
@@ -1665,6 +1976,9 @@ public final class SelfDevSessionEngine {
             synchronized (lock) {
                 lock.notifyAll();
             }
+            if (deployment != null) {
+                deployment.close();
+            }
         } catch (Exception e) {
             System.err.println("[SELF-DEV][SESSION] Failed to record session failure: " + e.getMessage());
         }
@@ -1683,9 +1997,19 @@ public final class SelfDevSessionEngine {
                         "Session stopped; accepted commits preserved", null, null, null, null);
             }
             wake();
+            if (deployment != null) {
+                deployment.close();
+            }
         } catch (Exception e) {
             journal.append(SessionEventType.COMMAND_FAILED, "ERROR",
                     "Stop failed: " + e.getMessage(), null, null, null, null);
+        }
+    }
+
+    /** Stops the Supervisor-owned EVO process, if this engine owns one. */
+    public void closeDeployment() {
+        if (deployment != null) {
+            deployment.close();
         }
     }
 
@@ -1727,6 +2051,26 @@ public final class SelfDevSessionEngine {
         Set<String> known = new LinkedHashSet<>(session.getBaselineFailures());
         known.addAll(session.getLastAcceptedFailures());
         return known;
+    }
+
+    private Map<String, String> referenceOutcomes() {
+        Map<String, String> last = session.getLastAcceptedOutcomes();
+        if (last != null && !last.isEmpty()) {
+            return last;
+        }
+        Map<String, String> baseline = session.getBaselineOutcomes();
+        return baseline == null ? new LinkedHashMap<>() : baseline;
+    }
+
+    private static Map<String, String> outcomeStrings(BuildTestEvidence evidence) {
+        Map<String, String> outcomes = new LinkedHashMap<>();
+        if (evidence != null) {
+            for (Map.Entry<String, BuildTestEvidence.TestOutcome> entry
+                    : evidence.getOutcomes().entrySet()) {
+                outcomes.put(entry.getKey(), entry.getValue().name());
+            }
+        }
+        return outcomes;
     }
 
     private static List<String> effectiveChanges(List<String> after, List<String> before) {
@@ -1853,6 +2197,16 @@ public final class SelfDevSessionEngine {
             delivery.cancel(executionId, reason);
         } catch (Exception ignored) {
         }
+    }
+
+    private String objectiveForRecord() {
+        if (pendingIteration != null) {
+            String pendingObjective = stringValue(pendingIteration.get("objective"));
+            if (pendingObjective != null) {
+                return pendingObjective;
+            }
+        }
+        return activeObjective;
     }
 
     private static String stringValue(Object value) {
