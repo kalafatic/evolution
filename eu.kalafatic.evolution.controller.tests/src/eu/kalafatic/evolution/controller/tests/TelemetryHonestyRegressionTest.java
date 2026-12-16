@@ -131,6 +131,7 @@ public class TelemetryHonestyRegressionTest {
                 + "Native model artifacts are exported to the portable EVO format and GGUF.\n");
 
         ForgeJob job = new ForgeJob("eval-honesty-session");
+        job.setAllowQualifiedWithWarnings(true);
         job.setSourcePaths(List.of(dataFile.toAbsolutePath().toString()));
         job.getModelConfig().setModelSize("NANO");
         job.getModelConfig().setHiddenSize(64);

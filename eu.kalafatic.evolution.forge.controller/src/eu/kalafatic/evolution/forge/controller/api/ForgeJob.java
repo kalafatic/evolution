@@ -306,6 +306,11 @@ public class ForgeJob {
     private String failureReason;
     private volatile int progressPercent = 0;
     private volatile String currentStageDescription = "";
+    /**
+     * Explicit admission policy: admit datasets whose qualification verdict is
+     * QUALIFIED_WITH_WARNINGS. Defaults to false; warnings are never auto-accepted.
+     */
+    private boolean allowQualifiedWithWarnings = false;
 
     public ForgeJob(String jobId) {
         this.jobId = jobId;
@@ -410,4 +415,7 @@ public class ForgeJob {
 
     public String getCurrentStageDescription() { return currentStageDescription; }
     public void setCurrentStageDescription(String currentStageDescription) { this.currentStageDescription = currentStageDescription; }
+
+    public boolean isAllowQualifiedWithWarnings() { return allowQualifiedWithWarnings; }
+    public void setAllowQualifiedWithWarnings(boolean allowQualifiedWithWarnings) { this.allowQualifiedWithWarnings = allowQualifiedWithWarnings; }
 }

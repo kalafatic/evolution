@@ -50,6 +50,9 @@ public class ForgeWorkflowE2ETest {
             sampleFile2.toAbsolutePath().toString(),
             dataDir.toAbsolutePath().toString()
         ));
+        // Synthetic smoke corpus has no validation records; explicitly opt in to the
+        // documented warning-admission policy (warnings are never auto-accepted).
+        job.setAllowQualifiedWithWarnings(true);
 
         // Use Nano size for fast test execution
         job.getModelConfig().setModelSize("NANO");

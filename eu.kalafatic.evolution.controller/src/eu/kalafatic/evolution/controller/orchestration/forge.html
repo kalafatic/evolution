@@ -1581,6 +1581,12 @@
                     <label class="check-row"><input type="checkbox" id="assistance-qa" checked onchange="persistUiState('assistance_qa', this.checked)"> Verified QA Pair Generation</label>
                     <label class="check-row"><input type="checkbox" id="assistance-quality" checked onchange="persistUiState('assistance_quality', this.checked)"> Dataset Quality Review Agent</label>
                 </div>
+                <hr class="divider">
+                <div class="control-group">
+                    <label>Dataset Qualification Admission</label>
+                    <label class="check-row"><input type="checkbox" id="dataset-allow-warnings" onchange="persistUiState('datasetAllowQualifiedWithWarnings', this.checked)"> Admit QUALIFIED_WITH_WARNINGS (explicit warning policy; default blocks warnings)</label>
+                    <div style="font-size:11px; color:var(--text-secondary)">QUALIFIED and REQUIRES_REVIEW/REJECTED/NOT_EVALUATED/missing/invalid admission decisions remain authoritative.</div>
+                </div>
             </div>
 
             <!-- DATASET PANEL -->
@@ -2410,6 +2416,11 @@
                     document.getElementById('assistance-extraction').checked = uiState.assistance_extraction !== false;
                     document.getElementById('assistance-qa').checked = uiState.assistance_qa !== false;
                     document.getElementById('assistance-quality').checked = uiState.assistance_quality !== false;
+                    if (document.getElementById('dataset-allow-warnings')) {
+                        document.getElementById('dataset-allow-warnings').checked =
+                            uiState.datasetAllowQualifiedWithWarnings === true
+                            || uiState.datasetAllowQualifiedWithWarnings === 'true';
+                    }
                 }
 
                 const dynamic = document.getElementById('dynamic-properties');

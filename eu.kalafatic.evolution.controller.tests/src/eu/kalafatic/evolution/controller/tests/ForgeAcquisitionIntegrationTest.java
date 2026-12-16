@@ -241,6 +241,7 @@ public class ForgeAcquisitionIntegrationTest {
         Files.writeString(sampleFile, "Short text sample.");
 
         ForgeJob job = new ForgeJob("forge-insufficient-data-test");
+        job.setAllowQualifiedWithWarnings(true);
         job.setObjective(ModelObjective.GENERAL);
         job.setSourcePaths(List.of(sampleFile.toAbsolutePath().toString()));
         job.setRequestedMinimumUsableBytes(500_000_000L); // Require 500 MB
@@ -285,6 +286,7 @@ public class ForgeAcquisitionIntegrationTest {
         long fileSize = Files.size(sampleFile);
 
         ForgeJob job = new ForgeJob("forge-sufficient-data-test");
+        job.setAllowQualifiedWithWarnings(true);
         job.setObjective(ModelObjective.GENERAL);
         job.setSourcePaths(List.of(sampleFile.toAbsolutePath().toString()));
         job.setRequestedMinimumUsableBytes(fileSize / 2); // Requested target is less than local file size

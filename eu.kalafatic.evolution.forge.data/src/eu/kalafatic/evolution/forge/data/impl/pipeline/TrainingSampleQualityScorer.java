@@ -211,6 +211,18 @@ public class TrainingSampleQualityScorer implements DataFilter {
     public double getMinQualityScore() { return minQualityScore; }
     public void setMinQualityScore(double minQualityScore) { this.minQualityScore = minQualityScore; }
 
+    /**
+     * Returns an independent scorer with the same configuration but a different minimum
+     * quality threshold. Used to honour per-request preferences without mutating the shared
+     * service instance (safe for concurrent acquisitions).
+     */
+    public TrainingSampleQualityScorer copyWithMinQuality(double minScore) {
+        TrainingSampleQualityScorer copy = new TrainingSampleQualityScorer(minScore);
+        copy.allowedLanguages = this.allowedLanguages;
+        copy.languageFilterEnabled = this.languageFilterEnabled;
+        return copy;
+    }
+
     public boolean isLanguageFilterEnabled() { return languageFilterEnabled; }
     public void setLanguageFilterEnabled(boolean languageFilterEnabled) { this.languageFilterEnabled = languageFilterEnabled; }
 

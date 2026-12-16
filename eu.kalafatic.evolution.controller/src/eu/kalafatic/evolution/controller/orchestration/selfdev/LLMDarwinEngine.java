@@ -1031,6 +1031,55 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				(autoConfig != null ? "AUTO (derived from dataset)" : selectedPreset.name() + " (" + selectedPreset.getDisplayName() + ")"),
 				pVocabSize, pEmbedSize, pLayers, pHeads, pDff, pMaxSeqLen, pEpochs, userEpochOverride));
 
+		// ------------------------------------------------------------------
+		// Dataset qualification + tokenizer compatibility admission gate.
+		// Preparation success is NOT training suitability: Forge may proceed only when
+		// the canonical .evodata carries a valid QUALIFIED report (or an explicitly
+		// configured policy allowing QUALIFIED_WITH_WARNINGS). Missing, malformed,
+		// NOT_EVALUATED, REQUIRES_REVIEW and REJECTED reports are blocked.
+		// ------------------------------------------------------------------
+		try {
+			SimpleBPETokenizer qualificationTokenizer = getOrCreateCachedTokenizer(cleanCorpus, pVocabSize, modelSource);
+			java.util.List<String> specialTokens = java.util.Arrays.asList(
+					"<unk>", "<s>", "</s>", "<pad>", "<eos>", "<bos>",
+					"<|im_start|>", "<|im_end|>", "<|endoftext|>");
+			org.json.JSONObject updatedReport = evodataFile != null && evodataFile.exists()
+					? eu.kalafatic.evolution.forge.data.impl.service.DatasetQualificationEvaluator
+							.evaluateTokenizerAndUpdateArtifact(evodataFile, qualificationTokenizer,
+									"SimpleBPETokenizer", "2.0", specialTokens, pMaxSeqLen)
+					: null;
+			if (prepResult != null && prepResult.getArtifact() != null) {
+				if (updatedReport != null) {
+					prepResult.getArtifact().setQualificationReport(updatedReport);
+				}
+				prepResult.getArtifact().setTokenizerIdentity("SimpleBPETokenizer", "2.0",
+						qualificationTokenizer.getVocabSize(), specialTokens);
+			}
+		} catch (Exception qe) {
+			context.log("[FORGE-QUALIFICATION] Tokenizer compatibility evaluation failed: " + qe.getMessage());
+		}
+
+		boolean allowQualifiedWithWarnings = uiState.optBoolean("datasetAllowQualifiedWithWarnings", false)
+				|| eu.kalafatic.evolution.forge.data.api.artifact.DatasetAdmissionGate.allowWarningsFromSystemPolicy();
+		eu.kalafatic.evolution.forge.data.api.artifact.DatasetAdmissionGate.Result qualificationAdmission =
+				eu.kalafatic.evolution.forge.data.api.artifact.DatasetAdmissionGate.evaluate(evodataFile, allowQualifiedWithWarnings);
+		context.log("[FORGE-QUALIFICATION] " + qualificationAdmission.summary());
+		if (qualificationAdmission.getWarnings() != null && !qualificationAdmission.getWarnings().isEmpty()) {
+			context.log("[FORGE-QUALIFICATION] warnings=" + qualificationAdmission.getWarnings());
+		}
+		if (!qualificationAdmission.isAdmitted()) {
+			String reason = "Dataset qualification admission blocked training: " + qualificationAdmission.summary();
+			context.log("[FORGE] " + reason);
+			context.log("[FORGE] Aborting FORGE execution: dataset is not qualified for training.");
+			iterationManager.transition(SystemState.FAILED, context);
+			OrchestratorResponse failResponse = new OrchestratorResponse();
+			failResponse.setResultType(ResultType.CHAT);
+			failResponse.setSummary("FORGE blocked: dataset not qualified");
+			failResponse.setContent("FORGE aborted before tokenizer/training admission: " + reason
+					+ ". No model was trained, exported, or registered in Ollama.");
+			return failResponse;
+		}
+
 		// Initial Candidates based on selected preset
 		List<LlmConfig> candidates = new ArrayList<>();
 		if (forceSolution) {
@@ -2505,9 +2554,17 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		} catch (Exception ex) {
 			context.log("[FORGE][SEMANTIC] held-out semantic verification failed: " + ex.getMessage());
 		}
+		// Stage evidence not produced by this pipeline path is passed as null (missing
+		// evidence), never as true: checkpoint-restore verification and contextual-quality
+		// verification require dedicated evaluation evidence; export/reload parity was
+		// measured above and is passed explicitly.
+		Boolean checkpointRestoreVerified = null;
+		Boolean exportReloadParityVerified = !artifactParityFailed;
+		Boolean contextualQualityVerified = null;
 		eu.kalafatic.evolution.controller.quality.ForgeQualityGate qualityGate =
-				eu.kalafatic.evolution.controller.quality.ForgeQualityGate.evaluateSet(
-						true, numericalPass && !artifactParityFailed, generationIntegrityPassed, semanticSet);
+				eu.kalafatic.evolution.controller.quality.ForgeQualityGate.evaluateFull(
+						true, numericalPass, checkpointRestoreVerified, exportReloadParityVerified,
+						generationIntegrityPassed, semanticSet, contextualQualityVerified);
 		validationVerdict = qualityGate.getVerdict().name();
 		if ("PASS".equals(validationVerdict)) {
 			context.log("[FORGE][VALIDATION] PASS — numeric, weights-parity and semantic quality verified.");
@@ -2638,6 +2695,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			// publication. A model without semantic verification is NOT approved.
 			JSONObject gateJson = new JSONObject();
 			gateJson.put("verdict", qualityGate.getVerdict().name());
+			gateJson.put("qualityStatus", qualityGate.qualityStatus());
 			gateJson.put("publicationApproved", qualityGate.isPublicationApproved());
 			JSONArray gateStates = new JSONArray();
 			for (eu.kalafatic.evolution.controller.quality.ForgeQualityGate.State stage

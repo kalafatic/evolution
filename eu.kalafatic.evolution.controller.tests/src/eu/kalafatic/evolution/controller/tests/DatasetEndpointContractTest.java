@@ -74,6 +74,40 @@ public class DatasetEndpointContractTest {
     }
 
     @Test
+    public void testAdaptationDatasetPrepareAcceptsPreparationControls() throws Exception {
+        java.nio.file.Path tempDir = java.nio.file.Files.createTempDirectory("evo-adapt-prep-");
+        try {
+            java.io.File source = tempDir.resolve("source.txt").toFile();
+            java.nio.file.Files.writeString(source.toPath(),
+                    "Adaptation preparation control endpoint test document with sufficient words for a valid record.",
+                    StandardCharsets.UTF_8);
+            java.io.File outDir = tempDir.resolve("out").toFile();
+            outDir.mkdirs();
+            JSONObject req = new JSONObject();
+            req.put("sourcePath", source.getAbsolutePath());
+            req.put("outputDir", outDir.getAbsolutePath());
+            req.put("datasetType", "TEXT");
+            req.put("objective", "CPT");
+            req.put("validationSplit", 0.1);
+            req.put("minQuality", 0.0);
+            req.put("language", "en");
+            req.put("targetUsableBytes", 0);
+            Response r = send("POST", "/adaptation/datasets/prepare", req.toString());
+            assertEquals("adaptation prepare endpoint must succeed: " + r.body, 200, r.code);
+            JSONObject o = new JSONObject(r.body);
+            assertEquals("SUCCESS", o.optString("status"));
+            assertTrue(o.optLong("recordsAccepted") >= 1);
+            assertTrue(new java.io.File(o.optString("outputPath")).isFile());
+        } finally {
+            try (java.util.stream.Stream<java.nio.file.Path> walk = java.nio.file.Files.walk(tempDir)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try { java.nio.file.Files.deleteIfExists(p); } catch (Exception ignored) {}
+                });
+            }
+        }
+    }
+
+    @Test
     public void testArtifactsEndpoint_ReturnsJsonArray() throws Exception {
         Response r = send("GET", "/forge/dataset/artifacts", null);
 

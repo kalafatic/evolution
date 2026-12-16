@@ -146,6 +146,36 @@ public class SemanticQualityEvaluatorTest {
     }
 
     @Test
+    public void setEvaluationRejectsTemplateCollapseAcrossCases() {
+        String reference = "A transformer model learns patterns from text by using attention over the input sequence.";
+        String generated = "A transformer model predicts the next token by attending to earlier tokens in the sequence.";
+        List<String> refs = Arrays.asList(reference, reference, reference, reference);
+        List<String> gens = Arrays.asList(generated, generated, generated, generated);
+        SemanticQualityEvaluator.SetReport report = SemanticQualityEvaluator.evaluateSet(gens, refs);
+        assertEquals("identical generic continuation across cases must not pass: " + report,
+                SemanticQualityEvaluator.Status.FAILED, report.status);
+        assertTrue("reason must report template collapse: " + report,
+                report.reasons.toString().toLowerCase().contains("template collapse"));
+    }
+
+    @Test
+    public void setEvaluationRejectsVerbatimCopyOfEveryHeldOutReference() {
+        String r1 = "A transformer model learns patterns from text by using attention over the input sequence.";
+        String r2 = "A transformer model predicts the next token by attending to earlier tokens in the sequence.";
+        String r3 = "Attention lets the model weigh earlier tokens when it predicts the next token.";
+        String r4 = "The model calculates attention scores for every earlier token in the sequence.";
+        List<String> refs = Arrays.asList(r1, r2, r3, r4);
+        // Generated text is a verbatim copy of each held-out reference: memorisation/copying
+        // must not be treated as generalisation evidence.
+        SemanticQualityEvaluator.SetReport report =
+                SemanticQualityEvaluator.evaluateSet(new java.util.ArrayList<>(refs), refs);
+        assertEquals("verbatim copies of all references must not pass: " + report,
+                SemanticQualityEvaluator.Status.FAILED, report.status);
+        assertTrue("reason must report verbatim copy: " + report,
+                report.reasons.toString().toLowerCase().contains("verbatim"));
+    }
+
+    @Test
     public void setEvaluationRequiresMultipleVerifiedCases() {
         List<String> references = Arrays.asList(
                 REFERENCE,

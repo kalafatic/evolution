@@ -158,4 +158,64 @@ public class ForgeExperimentStoreTest {
         assertEquals("NOT_PUBLISHED", afterGate.optString("publicationState"));
         assertEquals("COMPLETED", afterGate.optString("state"));
     }
+
+    @Test
+    public void historicalApprovedIsNotAuthoritativeAndReEvaluationSupersedesIt() throws Exception {
+        ForgeExperimentStore store = new ForgeExperimentStore(tempFolder.newFolder("experiments").toPath());
+        String expId = store.createExperiment("fp-legacy", config());
+        // Historical record (e.g. search-time) claims APPROVED.
+        store.markExperimentComplete(expId, "cand-A", "APPROVED", "NOT_PUBLISHED");
+
+        JSONObject legacyState = store.getAuthoritativeQualityState(expId);
+        assertFalse("legacy search-time APPROVED must never be publishable without evidence",
+                legacyState.optBoolean("publishable", true));
+        assertEquals("NOT_VERIFIED", legacyState.optString("verdict"));
+        assertEquals("APPROVED", legacyState.optString("originalHistoricalVerdict"));
+
+        // New authoritative re-evaluation: FAILED.
+        JSONObject record = new JSONObject();
+        record.put("evaluatorVersion", "semantic-quality-evaluator-v2.1");
+        record.put("artifactHash", "sha256:abc123");
+        record.put("newVerdict", "FAILED");
+        record.put("reason", "8/12 held-out continuations failed topical relevance");
+        store.recordQualityReEvaluation(expId, record);
+        JSONObject state = store.getAuthoritativeQualityState(expId);
+        assertEquals("FAILED", state.optString("verdict"));
+        assertEquals("reevaluation", state.optString("source"));
+        assertEquals("APPROVED", state.optString("originalHistoricalVerdict"));
+        assertEquals("semantic-quality-evaluator-v2.1", state.optString("evaluatorVersion"));
+        assertFalse(store.isArtifactPublishable(expId));
+        assertTrue("historical experiment metadata must remain unmodified",
+                "APPROVED".equals(store.loadExperiment(expId).optString("finalQualityGateResult")));
+
+        // History is append-only and preserved.
+        assertEquals(1, store.loadQualityReEvaluations(expId).length());
+
+        // A newer, genuinely verified evaluation can supersede the failed one.
+        JSONObject verified = new JSONObject();
+        verified.put("evaluatorVersion", "semantic-quality-evaluator-v2.2");
+        verified.put("artifactHash", "sha256:abc123");
+        verified.put("newVerdict", "QUALITY_VERIFIED");
+        verified.put("reason", "all held-out and contextual checks verified");
+        store.recordQualityReEvaluation(expId, verified);
+        JSONObject latest = store.getAuthoritativeQualityState(expId);
+        assertEquals("QUALITY_VERIFIED", latest.optString("verdict"));
+        assertTrue(store.isArtifactPublishable(expId));
+        assertEquals("append-only history keeps both evaluations", 2,
+                store.loadQualityReEvaluations(expId).length());
+    }
+
+    @Test
+    public void duplicateReEvaluationRecordIsNotAppendedTwice() throws Exception {
+        ForgeExperimentStore store = new ForgeExperimentStore(tempFolder.newFolder("experiments").toPath());
+        String expId = store.createExperiment("fp-idem", config());
+        JSONObject record = new JSONObject();
+        record.put("evaluatorVersion", "v2.1");
+        record.put("artifactHash", "hash1");
+        record.put("newVerdict", "FAILED");
+        record.put("reason", "same");
+        store.recordQualityReEvaluation(expId, record);
+        store.recordQualityReEvaluation(expId, record);
+        assertEquals(1, store.loadQualityReEvaluations(expId).length());
+    }
 }

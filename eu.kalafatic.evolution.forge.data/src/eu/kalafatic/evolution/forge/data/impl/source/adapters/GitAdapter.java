@@ -5,6 +5,7 @@ import eu.kalafatic.evolution.forge.data.api.source.DatasetInspection;
 import eu.kalafatic.evolution.forge.data.api.source.DatasetItem;
 import eu.kalafatic.evolution.forge.data.api.source.DatasetPreparationContext;
 import eu.kalafatic.evolution.forge.data.api.source.DatasetSourceAdapter;
+import eu.kalafatic.evolution.forge.data.api.source.StreamingDatasetSourceAdapter;
 import eu.kalafatic.evolution.forge.data.api.source.SourceAdapterRegistry;
 
 import java.io.File;
@@ -18,7 +19,7 @@ import java.util.stream.Stream;
 /**
  * Universal source adapter for Git repositories and local git working trees.
  */
-public class GitAdapter implements DatasetSourceAdapter {
+public class GitAdapter implements StreamingDatasetSourceAdapter {
 
     private final SourceAdapterRegistry registry;
 
@@ -66,44 +67,50 @@ public class GitAdapter implements DatasetSourceAdapter {
     @Override
     public List<NormalizedSample> convert(DatasetItem item, DatasetPreparationContext context) throws Exception {
         List<NormalizedSample> samples = new ArrayList<>();
-        if (item == null || item.getPath() == null) return samples;
+        stream(item, context, samples::add);
+        return samples;
+    }
 
+    @Override
+    public void stream(DatasetItem item, DatasetPreparationContext context,
+                       java.util.function.Consumer<NormalizedSample> sink) throws Exception {
+        if (item == null || item.getPath() == null) return;
         File dir = new File(item.getPath());
         if (!dir.exists() || !dir.isDirectory()) {
             context.log("[forge.dataset] [GitAdapter] Directory not found: " + item.getPath());
-            return samples;
+            return;
         }
-
         context.log("[forge.dataset] Preparing Git repository source: " + dir.getName());
-
         SourceAdapterRegistry activeRegistry = registry != null ? registry : SourceAdapterRegistry.createDefaultRegistry();
-
+        long[] emitted = new long[]{0};
         try (Stream<Path> stream = Files.walk(dir.toPath())) {
-            List<Path> files = stream.filter(Files::isRegularFile)
+            List<Path> files = stream.filter(p -> !Files.isSymbolicLink(p))
+                    .filter(p -> Files.isRegularFile(p, java.nio.file.LinkOption.NOFOLLOW_LINKS))
                     .filter(p -> !p.toString().contains("/.git/") && !p.toString().contains("\\.git\\")
                               && !p.toString().contains("/target/") && !p.toString().contains("\\target\\"))
+                    .sorted()
                     .toList();
-
             for (Path file : files) {
                 if (context.isCancelled()) break;
                 DatasetItem childItem = new DatasetItem(true, file.toAbsolutePath().toString(), "FILE");
                 DatasetSourceAdapter childAdapter = activeRegistry.findAdapter(childItem);
-
                 if (childAdapter != null && !(childAdapter instanceof GitAdapter)) {
-                    List<NormalizedSample> childSamples = childAdapter.convert(childItem, context);
-                    if (childSamples != null) {
-                        samples.addAll(childSamples);
+                    java.util.function.Consumer<NormalizedSample> countingSink = s -> { emitted[0]++; sink.accept(s); };
+                    if (childAdapter instanceof StreamingDatasetSourceAdapter) {
+                        ((StreamingDatasetSourceAdapter) childAdapter).stream(childItem, context, countingSink);
+                    } else {
+                        List<NormalizedSample> childSamples = childAdapter.convert(childItem, context);
+                        if (childSamples != null) for (NormalizedSample s : childSamples) countingSink.accept(s);
                     }
                 } else if (file.toString().endsWith(".txt") || file.toString().endsWith(".md") || file.toString().endsWith(".java")) {
                     String content = Files.readString(file, StandardCharsets.UTF_8).trim();
                     if (!content.isEmpty()) {
-                        samples.add(NormalizedSample.createTextSample(content, file.getFileName().toString()));
+                        emitted[0]++;
+                        sink.accept(NormalizedSample.createTextSample(content, file.getFileName().toString()));
                     }
                 }
             }
         }
-
-        context.log("[forge.dataset] Git Repository Parsed " + samples.size() + " samples from " + dir.getName());
-        return samples;
+        context.log("[forge.dataset] Git Repository Parsed " + emitted[0] + " samples from " + dir.getName());
     }
 }

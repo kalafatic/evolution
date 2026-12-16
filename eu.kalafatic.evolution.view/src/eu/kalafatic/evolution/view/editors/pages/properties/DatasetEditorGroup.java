@@ -59,6 +59,9 @@ public class DatasetEditorGroup extends AEvoGroup {
     private Combo samplingStrategyCombo;
     private Button cleanCheck;
     private Button deduplicateCheck;
+    private Text validationSplitText;
+    private Text minQualityText;
+    private Combo languageCombo;
     private ProgressBar progressBar;
     private Label progressStatusLabel;
     private Text reportArea;
@@ -207,6 +210,20 @@ public class DatasetEditorGroup extends AEvoGroup {
         GUIFactory.INSTANCE.createLabel(group, "Deduplication:");
         deduplicateCheck = toolkit.createButton(group, "Exact Hash & Near-Duplicate Filtering", SWT.CHECK);
         deduplicateCheck.setSelection(true);
+
+        GUIFactory.INSTANCE.createLabel(group, "Validation Split Ratio (0.0 - 1.0):");
+        validationSplitText = toolkit.createText(group, "0.02", SWT.BORDER);
+        validationSplitText.setLayoutData(new GridData(GridData.FILL_HORIZONTAL));
+
+        GUIFactory.INSTANCE.createLabel(group, "Min Quality Score (0.0 - 1.0):");
+        minQualityText = toolkit.createText(group, "0.0", SWT.BORDER);
+        minQualityText.setLayoutData(new GridData(GridData.FILL_HORIZONTAL));
+
+        GUIFactory.INSTANCE.createLabel(group, "Requested Language (acquisition / metadata hint):");
+        languageCombo = new Combo(group, SWT.DROP_DOWN);
+        languageCombo.setItems(new String[] { "", "en", "de", "fr", "es", "cs", "pl", "ru", "uk", "ar", "zh", "ja", "ko" });
+        languageCombo.select(0);
+        languageCombo.setLayoutData(new GridData(GridData.FILL_HORIZONTAL));
 
         Composite btnBar = toolkit.createComposite(group);
         btnBar.setLayout(new GridLayout(7, false));
@@ -683,6 +700,39 @@ public class DatasetEditorGroup extends AEvoGroup {
         job.schedule();
     }
 
+    private double parseValidationSplit() {
+        try {
+            double v = Double.parseDouble(validationSplitText != null ? validationSplitText.getText().trim() : "0.02");
+            return Math.max(0.0, Math.min(0.9, v));
+        } catch (Exception e) {
+            return 0.02;
+        }
+    }
+
+    private double parseMinQualityScore() {
+        try {
+            double v = Double.parseDouble(minQualityText != null ? minQualityText.getText().trim() : "0.0");
+            return Math.max(0.0, Math.min(1.0, v));
+        } catch (Exception e) {
+            return 0.0;
+        }
+    }
+
+    private String selectedLanguage() {
+        if (languageCombo == null) return "";
+        int idx = languageCombo.getSelectionIndex();
+        if (idx <= 0) return "";
+        String[] items = languageCombo.getItems();
+        return idx < items.length ? items[idx] : "";
+    }
+
+    private void applyPreparationControls(eu.kalafatic.evolution.forge.data.api.source.DatasetPreparationContext context) {
+        context.setValidationSplitRatio(parseValidationSplit());
+        context.setMinQualityScore(parseMinQualityScore());
+        String lang = selectedLanguage();
+        if (!lang.isEmpty()) context.setLanguage(lang);
+    }
+
     private void handleBuildEvodataFromSources() {
         List<DatasetItem> apiItems = new ArrayList<>();
         for (DatasetItem item : sourceItemList) {
@@ -752,6 +802,7 @@ public class DatasetEditorGroup extends AEvoGroup {
                     eu.kalafatic.evolution.forge.data.impl.service.DatasetPreparationService service = new eu.kalafatic.evolution.forge.data.impl.service.DatasetPreparationService();
                     eu.kalafatic.evolution.forge.data.api.source.DatasetPreparationContext context = new eu.kalafatic.evolution.forge.data.api.source.DatasetPreparationContext();
                     context.setTargetOutputFile(targetEvodataFile);
+                    applyPreparationControls(context);
 
                     eu.kalafatic.evolution.forge.data.api.service.DatasetPreparationResult result = service.prepareDatasets(apiItems, context, targetEvodataFile.getParentFile());
 
@@ -1230,6 +1281,7 @@ public class DatasetEditorGroup extends AEvoGroup {
                     updateStatusText("Status: Compiling .evodata container...");
                     eu.kalafatic.evolution.forge.data.impl.service.DatasetPreparationService service = new eu.kalafatic.evolution.forge.data.impl.service.DatasetPreparationService();
                     eu.kalafatic.evolution.forge.data.api.source.DatasetPreparationContext context = new eu.kalafatic.evolution.forge.data.api.source.DatasetPreparationContext();
+                    applyPreparationControls(context);
                     eu.kalafatic.evolution.forge.data.api.service.DatasetPreparationResult result = service.prepareDatasets(apiItems, context, outputDir);
 
                     OrchestrationStatusManager.getInstance().updateStatus(orchId, 1.0, "Export Complete");
@@ -1452,7 +1504,10 @@ public class DatasetEditorGroup extends AEvoGroup {
                     req.put("maxBytes", finalMaxBytes);
                     req.put("targetUsableBytes", finalMaxBytes);
                     req.put("outputDir", resolvedOutputDir);
-                    req.put("minQuality", 0.5);
+                    req.put("minQuality", parseMinQualityScore());
+                    req.put("validationSplit", parseValidationSplit());
+                    String selLang = selectedLanguage();
+                    if (!selLang.isEmpty()) req.put("language", selLang);
 
                     org.json.JSONArray itemsArray = new org.json.JSONArray();
                     for (DatasetItem item : sourceItemList) {

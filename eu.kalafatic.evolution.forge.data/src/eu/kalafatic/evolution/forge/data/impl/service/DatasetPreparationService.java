@@ -1,5 +1,6 @@
 package eu.kalafatic.evolution.forge.data.impl.service;
 
+import eu.kalafatic.evolution.forge.data.api.CanonicalSampleMetadata;
 import eu.kalafatic.evolution.forge.data.api.NormalizedSample;
 import eu.kalafatic.evolution.forge.data.api.TrainingSampleType;
 import eu.kalafatic.evolution.forge.data.api.artifact.EvoDatasetArtifact;
@@ -25,6 +26,7 @@ import java.util.Date;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -72,6 +74,12 @@ public class DatasetPreparationService {
         context.log("[forge.dataset] Selected dataset items: " + checkedItems.size());
         result.setTargetBytes(context.getTargetUsableBytes());
 
+        if (context.isCancelled()) {
+            result.setStatus(DatasetPreparationResult.Status.CANCELLED);
+            context.log("[FORGE-PROCESS] Dataset preparation cancelled before start; existing artifacts untouched.");
+            return result;
+        }
+
         if (checkedItems.isEmpty()) {
             context.log("[FORGE-COMPILER] Warning: No checked dataset sources selected.");
             result.setStatus(DatasetPreparationResult.Status.INSUFFICIENT_DATA);
@@ -109,6 +117,10 @@ public class DatasetPreparationService {
         }
 
         String cacheKey = computeCacheKey(checkedItems, context.getTargetUsableBytes(), context.getValidationSplitRatio(), context.getMinQualityScore());
+        eu.kalafatic.evolution.forge.data.api.service.SemanticSimilarityConfig cacheSemantic = context.getSemanticSimilarityConfig();
+        if (cacheSemantic != null && cacheSemantic.isEnabled()) {
+            cacheKey = cacheKey + "_sem_" + Integer.toHexString(cacheSemantic.toJson().toString().hashCode());
+        }
         if (context.getAdaptationMetadata() != null) {
             cacheKey = cacheKey + "_" + Integer.toHexString(context.getAdaptationMetadata().toString().hashCode());
         }
@@ -117,23 +129,61 @@ public class DatasetPreparationService {
         // Re-use cached evodata artifact if exact sources & configuration match
         if (cacheFile.exists() && cacheFile.length() > 0) {
             try {
-                EvoDatasetArtifact cachedArtifact = EvoDatasetArtifact.load(cacheFile);
-                if (cachedArtifact != null && cachedArtifact.getStatus() != EvoDatasetArtifact.Status.FAILED && !cachedArtifact.getTrainSamples().isEmpty()) {
+                EvoDatasetArtifact cachedArtifact = EvoDatasetArtifact.loadMetadataOnly(cacheFile);
+                if (cachedArtifact != null
+                        && cachedArtifact.getStatus() != EvoDatasetArtifact.Status.FAILED
+                        && cachedArtifact.getStatus() != EvoDatasetArtifact.Status.CORRUPTED
+                        && cachedArtifact.getReportedTrainSampleCount() > 0
+                        && cachedArtifact.getQualificationReport() != null) {
                     context.log("[FORGE-COMPILER] Reusing cached prepared dataset artifact: " + cacheFile.getName());
-                    result.setArtifact(cachedArtifact);
-                    result.setSamples(cachedArtifact.getSamples());
+                    // When the caller requested an explicit target output file, publish a
+                    // canonical copy at that path atomically (never silently return only the
+                    // internal cache path, and never destroy a previous target on failure).
+                    EvoDatasetArtifact effectiveArtifact = cachedArtifact;
+                    File effectiveFile = cacheFile;
+                    if (context.getTargetOutputFile() != null) {
+                        File requested = context.getTargetOutputFile();
+                        if (!requested.getCanonicalFile().equals(cacheFile.getCanonicalFile())) {
+                            if (requested.getParentFile() != null) requested.getParentFile().mkdirs();
+                            java.nio.file.Path tmp = java.nio.file.Paths.get(requested.getAbsolutePath() + ".cachecopy.tmp");
+                            try {
+                                java.nio.file.Files.copy(cacheFile.toPath(), tmp,
+                                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                                try {
+                                    java.nio.file.Files.move(tmp, requested.toPath(),
+                                            java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                                } catch (java.nio.file.AtomicMoveNotSupportedException am) {
+                                    java.nio.file.Files.move(tmp, requested.toPath(),
+                                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                                }
+                            } catch (Exception copyEx) {
+                                try { java.nio.file.Files.deleteIfExists(tmp); } catch (Exception ignored) {}
+                                throw copyEx;
+                            }
+                            effectiveFile = requested;
+                            effectiveArtifact = EvoDatasetArtifact.loadMetadataOnly(requested);
+                        }
+                    }
+                    result.setArtifact(effectiveArtifact);
+                    final EvoDatasetArtifact lazyArtifact = effectiveArtifact;
+                    // Lazy view: the canonical artifact remains on disk; samples are materialized
+                    // only if a caller explicitly asks for the legacy list view.
+                    result.setSamplesSupplier(lazyArtifact::getSamples);
                     result.setStatus(DatasetPreparationResult.Status.SUCCESS);
-                    result.setOutputPath(cacheFile.getAbsolutePath());
+                    result.setOutputPath(effectiveFile.getAbsolutePath());
+                    cachedArtifact = effectiveArtifact;
 
                     for (DatasetItem item : checkedItems) {
                         result.getSuccessfulSources().add(item.getPath());
                     }
-                    populateResultMetrics(result, cachedArtifact.getSamples(), checkedItems.size());
-                    // Restore the record/duplicate counters from the cached artifact's
-                    // statistics so the cache-reuse path does not log a misleading
-                    // "Records Read: 0" (the records were read on the original run).
+                    result.setSourcesProcessed(checkedItems.size());
+                    result.setTrainSamplesCount((int) Math.min(Integer.MAX_VALUE, cachedArtifact.getReportedTrainSampleCount()));
+                    result.setValSamplesCount((int) Math.min(Integer.MAX_VALUE, cachedArtifact.getReportedValSampleCount()));
                     DatasetSourceStats cachedStats = cachedArtifact.getStats();
                     if (cachedStats != null) {
+                        result.setAcceptedBytes(cachedStats.getAcceptedBytes());
+                        result.setEstimatedTokens(cachedStats.getEstimatedTokens());
                         result.setRecordsRead(cachedStats.getTotalSamplesRead() > 0
                                 ? cachedStats.getTotalSamplesRead()
                                 : cachedStats.getAcceptedRecords() + cachedStats.getRejectedRecords() + cachedStats.getDuplicateRecords());
@@ -142,234 +192,51 @@ public class DatasetPreparationService {
                         result.setDuplicateCount(cachedStats.getDuplicateRecords());
                         result.setDuplicateBytes(cachedStats.getDuplicateBytes());
                     }
-                    logFinalSummary(context, result, cacheFile.getAbsolutePath());
+                    logFinalSummary(context, result, effectiveFile.getAbsolutePath());
                     return result;
+                } else if (cachedArtifact != null) {
+                    context.log("[FORGE-COMPILER] Cached artifact lacks qualification report or is unusable; rebuilding: " + cacheFile.getName());
                 }
             } catch (Exception ex) {
                 context.log("[FORGE-COMPILER] Cache artifact loading failed, rebuilding: " + ex.getMessage());
             }
         }
 
-        // 2. DISCOVER, IDENTIFY, ANALYZE: First analysis phase before conversion
-        context.log("[FORGE-ANALYSIS] Analyzing " + checkedItems.size() + " selected sources...");
-        List<NormalizedSample> allRawSamples = new ArrayList<>();
-        long totalRecordsRead = 0;
-
-        for (DatasetItem item : checkedItems) {
-            if (context.isCancelled()) {
-                context.log("[FORGE-PROCESS] Dataset preparation cancelled.");
-                result.setStatus(DatasetPreparationResult.Status.CANCELLED);
-                return result;
-            }
-
-            if (isPretrainedModelDirectory(item.getPath())) {
-                context.log(String.format("[FORGE-SOURCE] source=%s status=REJECTED reason=pretrained-model-directory", item.getPath()));
-                result.getFailedSources().add(item.getPath());
-                result.getErrors().add("Pretrained model directory cannot be used as a training-data source: " + item.getPath());
-                continue;
-            }
-
-            DatasetSourceAdapter adapter = registry.findAdapter(item);
-            String adapterName = adapter != null ? adapter.getClass().getSimpleName() : "NONE";
-
-            context.log(String.format("[FORGE-SOURCE] source=%s type=%s format=%s", item.getPath(), item.getType(), adapterName));
-
-            if (adapter == null) {
-                context.log(String.format("[FORGE-ANALYSIS] source=%s adapter=NONE estimatedBytes=0 status=SKIPPED", item.getPath()));
-                result.getSkippedSources().add(item.getPath());
-                continue;
-            }
-
-            DatasetInspection inspection = adapter.inspect(item);
-            context.log(String.format("[FORGE-ANALYSIS] source=%s adapter=%s estimatedBytes=%d status=%s",
-                    item.getPath(), adapterName, inspection.getEstimatedBytes(),
-                    inspection.isSupported() ? "VALID" : "INVALID"));
-
-            if (!inspection.isSupported() || !inspection.isExists()) {
-                context.log(String.format("[FORGE-ADAPTER] source=%s adapter=%s status=FAILED error=%s", item.getPath(), adapterName, inspection.getDetails()));
-                result.getFailedSources().add(item.getPath());
-                result.getErrors().add("Source inaccessible or unsupported: " + item.getPath() + " (" + inspection.getDetails() + ")");
-                continue;
-            }
-
-            // 3. CONVERT via Adapter with Failure Isolation
-            try {
-                context.log(String.format("[FORGE-ADAPTER] source=%s adapter=%s status=PROCESSING", item.getPath(), adapterName));
-                List<NormalizedSample> converted = adapter.convert(item, context);
-                int count = converted != null ? converted.size() : 0;
-                totalRecordsRead += count;
-
-                if (count == 0) {
-                    // A source that yields zero normalized records was not successfully
-                    // processed; it is treated as a failed source so callers never treat an
-                    // empty dataset as usable training data.
-                    context.log(String.format("[FORGE-PROCESS] source=%s recordsRead=0 status=EMPTY (source produced no usable records)",
-                            item.getPath()));
-                    result.getFailedSources().add(item.getPath());
-                    result.getErrors().add("Source produced no records: " + item.getPath());
-                } else {
-                    context.log(String.format("[FORGE-PROCESS] source=%s recordsRead=%d status=READ (dedup/rejection applied in merge stage)",
-                            item.getPath(), count));
-                    allRawSamples.addAll(converted);
-                    result.getSuccessfulSources().add(item.getPath());
-                }
-            } catch (Exception ex) {
-                context.log(String.format("[FORGE-ADAPTER] source=%s adapter=%s status=FAILED error=%s", item.getPath(), adapterName, ex.getMessage()));
-                result.getFailedSources().add(item.getPath());
-                result.getErrors().add("Adapter error on " + item.getPath() + ": " + ex.getMessage());
-            }
-        }
-
-        // 4. MERGE, CLEAN, FILTER, DEDUPLICATE Quality Pipeline
-        Set<String> seenHashes = new HashSet<>();
-        Set<String> seenNormalizedTextHashes = new HashSet<>();
-        List<NormalizedSample> deduplicatedSamples = new ArrayList<>();
-        long totalRecordsRejected = 0;
-        long duplicateCount = 0;
-        long normalizedDuplicateCount = 0;
-        long duplicateBytes = 0;
-        long currentUsableBytes = 0;
-        long targetBytes = context.getTargetUsableBytes();
-        double minQualityScore = context.getMinQualityScore();
-
-        for (NormalizedSample sample : allRawSamples) {
-            if (context.isCancelled()) break;
-
-            if (sample == null || sample.toFullText().trim().isEmpty()) {
-                totalRecordsRejected++;
-                continue;
-            }
-
-            if (minQualityScore > 0.0 && sample.getQualityScore() < minQualityScore) {
-                totalRecordsRejected++;
-                continue;
-            }
-
-            byte[] sampleBytes = sample.toFullText().getBytes(StandardCharsets.UTF_8);
-
-            // Exact hash deduplication
-            String h = sample.getHash();
-            if (h != null && !h.isEmpty() && seenHashes.contains(h)) {
-                duplicateBytes += sampleBytes.length;
-                duplicateCount++;
-                continue;
-            }
-
-            // Normalized text deduplication (lowercase + alphanumeric stripping)
-            String normText = sample.toFullText().toLowerCase().replaceAll("[^a-z0-9]", "");
-            if (!normText.isEmpty() && seenNormalizedTextHashes.contains(normText)) {
-                duplicateBytes += sampleBytes.length;
-                normalizedDuplicateCount++;
-                continue;
-            }
-
-            if (h != null && !h.isEmpty()) {
-                seenHashes.add(h);
-            }
-            if (!normText.isEmpty()) {
-                seenNormalizedTextHashes.add(normText);
-            }
-
-            // Deterministic target limit truncation
-            if (targetBytes > 0 && currentUsableBytes + sampleBytes.length > targetBytes && !deduplicatedSamples.isEmpty()) {
-                break;
-            }
-
-            deduplicatedSamples.add(sample);
-            currentUsableBytes += sampleBytes.length;
-        }
-
-        long totalDuplicateCount = duplicateCount + normalizedDuplicateCount;
-
-        result.setRecordsRead(totalRecordsRead);
-        result.setRecordsAccepted(deduplicatedSamples.size());
-        result.setRecordsRejected(totalRecordsRejected);
-        result.setDuplicateCount(totalDuplicateCount);
-        result.setDuplicateBytes(duplicateBytes);
-
-        context.log(String.format("[FORGE-DEDUPE] inputRecords=%d duplicates=%d rejected=%d uniqueRecords=%d",
-                totalRecordsRead, duplicateCount, totalRecordsRejected, deduplicatedSamples.size()));
-
-        context.log(String.format("[FORGE-MERGE] sources=%d records=%d usableBytes=%d",
-                result.getSuccessfulSources().size(), deduplicatedSamples.size(), currentUsableBytes));
-
-        // Data-driven dataset profile: information content, diversity and redundancy.
-        // This drives the architecture/vocabulary/training decisions, so a redundant
-        // large corpus is not over-valued relative to a smaller, diverse one.
-        eu.kalafatic.evolution.forge.data.api.DatasetProfile profile =
-                eu.kalafatic.evolution.forge.data.api.DatasetProfile.compute(deduplicatedSamples);
-        context.log("[FORGE-PROFILE] " + profile.summarize());
-
-        if (deduplicatedSamples.isEmpty()) {
-            context.log("[FORGE-COMPILER] Error: No usable normalized samples generated from sources.");
+        // 2-5. STREAMING PREPARATION:
+        //   Source → streaming adapter → canonical sample → quality screening →
+        //   disk-backed dedup (exact/normalized + SimHash LSH) → group-safe partition →
+        //   spool → streaming .evodata writer. Bounded memory: no full corpus in heap.
+        DatasetSourceConfig sourceConfig3 = new DatasetSourceConfig("MULTI_SOURCE", "checked_sources_" + checkedItems.size());
+        DatasetSourceStats stats3 = context.getStats();
+        if (stats3 == null) stats3 = new DatasetSourceStats();
+        try {
+            StreamingPreparationPipeline.prepare(evodataFile, cacheFile, checkedItems, context, result,
+                    registry, sourceConfig3, stats3, context.getTargetUsableBytes(),
+                    context.getValidationSplitRatio(), context.getMinQualityScore());
+        } catch (Exception ex) {
+            String msg = ex.getMessage() != null ? ex.getMessage() : ex.toString();
+            context.log("[FORGE-IO] Dataset preparation failed with an explicit I/O or pipeline error: " + msg);
             result.setStatus(DatasetPreparationResult.Status.FAILED);
-            result.getErrors().add("No usable normalized samples generated from checked sources.");
+            result.getErrors().add("Dataset preparation failed (I/O or pipeline error): " + msg);
+            if (result.getArtifact() == null && evodataFile != null) {
+                result.setOutputPath(evodataFile.getAbsolutePath());
+            }
             return result;
         }
-
-        // Compute total estimated tokens for stats before saving artifact
-        long totalTokens = 0;
-        for (NormalizedSample s : deduplicatedSamples) {
-            byte[] b = s.toFullText().getBytes(StandardCharsets.UTF_8);
-            totalTokens += s.getTokenCount() > 0 ? s.getTokenCount() : (b.length / 4);
+        if (result.getStatus() == DatasetPreparationResult.Status.CANCELLED
+                || result.getStatus() == DatasetPreparationResult.Status.FAILED) {
+            return result;
         }
-
-        // 5. EVO NATIVE DATASET COMPILATION -> timestamp.evodata
-        DatasetSourceConfig sourceConfig = new DatasetSourceConfig("MULTI_SOURCE", "checked_sources_" + checkedItems.size());
-        DatasetSourceStats stats = context.getStats();
-        if (stats == null) stats = new DatasetSourceStats();
-        stats.setRequestedUsableBytes(targetBytes);
-        stats.setAcceptedBytes(currentUsableBytes);
-        stats.setDuplicateBytes(duplicateBytes);
-        stats.setAcceptedSamples(deduplicatedSamples.size());
-        stats.setRejectedSamples(totalRecordsRejected);
-        stats.setExactDuplicates(duplicateCount);
-        stats.setNormalizedDuplicates(normalizedDuplicateCount);
-        stats.setEstimatedTokens(totalTokens);
-
-        EvoDatasetArtifact artifact = new EvoDatasetArtifact(evodataFile);
-        if (context.getAdaptationMetadata() != null) {
-            artifact.setAdaptationMetadata(context.getAdaptationMetadata());
-        }
-        artifact.save(deduplicatedSamples, sourceConfig, stats, context.getValidationSplitRatio());
-
-        // Also update cache file for fast re-use
-        EvoDatasetArtifact cacheArtifact = new EvoDatasetArtifact(cacheFile);
-        if (context.getAdaptationMetadata() != null) {
-            cacheArtifact.setAdaptationMetadata(context.getAdaptationMetadata());
-        }
-        cacheArtifact.save(deduplicatedSamples, sourceConfig, stats, context.getValidationSplitRatio());
-
-        result.setArtifact(artifact);
-        result.setSamples(artifact.getSamples());
-        result.setOutputPath(evodataFile.getAbsolutePath());
-
-        // Process status: PARTIAL if some sources failed; INSUFFICIENT_DATA if artifact status is INSUFFICIENT_SOURCE_DATA; SUCCESS if all non-skipped sources succeeded and target reached
-        if (!result.getFailedSources().isEmpty() && !result.getSuccessfulSources().isEmpty()) {
-            result.setStatus(DatasetPreparationResult.Status.PARTIAL);
-        } else if (artifact.getStatus() == EvoDatasetArtifact.Status.INSUFFICIENT_SOURCE_DATA) {
-            result.setStatus(DatasetPreparationResult.Status.INSUFFICIENT_DATA);
-        } else {
-            result.setStatus(DatasetPreparationResult.Status.SUCCESS);
-        }
-
-        populateResultMetrics(result, deduplicatedSamples, checkedItems.size());
-
-        context.log(String.format("[FORGE-COMPILER] output=%s usableBytes=%d status=SUCCESS",
-                evodataFile.getName(), result.getAcceptedBytes()));
-
+        long targetBytes = context.getTargetUsableBytes();
         if (targetBytes > 0) {
-            double coverage = (currentUsableBytes * 100.0 / targetBytes);
-            String quantityStatus = (currentUsableBytes < targetBytes) ? "INSUFFICIENT_DATA" : "TARGET_REACHED";
+            double coverage = (result.getAcceptedBytes() * 100.0 / targetBytes);
+            String quantityStatus = (result.getAcceptedBytes() < targetBytes) ? "INSUFFICIENT_DATA" : "TARGET_REACHED";
             context.log(String.format("[FORGE-QUANTITY] targetBytes=%d actualBytes=%d coverage=%.2f%% status=%s",
-                    targetBytes, currentUsableBytes, coverage, quantityStatus));
+                    targetBytes, result.getAcceptedBytes(), coverage, quantityStatus));
         } else {
-            // No explicit target: report the actual data volume without inventing a
-            // misleading "coverage %" against an arbitrary cap.
             context.log(String.format("[FORGE-QUANTITY] targetBytes=unlimited actualBytes=%d status=READY",
-                    currentUsableBytes));
+                    result.getAcceptedBytes()));
         }
-
         logFinalSummary(context, result, evodataFile.getAbsolutePath());
         return result;
     }
@@ -449,6 +316,33 @@ public class DatasetPreparationService {
         context.log("Status: " + result.getStatus().name());
     }
 
+    private static long countWords(String text) {
+        if (text == null || text.isBlank()) return 0;
+        return text.trim().split("\\s+").length;
+    }
+
+    /** Best-effort format id for canonical metadata when the adapter did not set one. */
+    private static String formatFromAdapter(DatasetSourceAdapter adapter, DatasetItem item) {
+        String name = adapter.getClass().getSimpleName();
+        if (name.endsWith("Adapter")) name = name.substring(0, name.length() - "Adapter".length());
+        String normalized = name.toLowerCase(Locale.ROOT);
+        if (normalized.equals("text") || normalized.equals("folder") || normalized.equals("jsonl")
+                || normalized.equals("json") || normalized.equals("csv") || normalized.equals("evodata")
+                || normalized.equals("parquet") || normalized.equals("oasst1") || normalized.equals("git")
+                || normalized.equals("huggingface")) {
+            if (normalized.equals("oasst1") || normalized.equals("huggingface") || normalized.equals("git")) {
+                return normalized;
+            }
+        }
+        File f = item != null && item.getPath() != null ? new File(item.getPath()) : null;
+        if (f != null && f.isFile()) {
+            String n = f.getName().toLowerCase(Locale.ROOT);
+            int dot = n.lastIndexOf('.');
+            if (dot >= 0) return n.substring(dot + 1);
+        }
+        return normalized;
+    }
+
     public static final String SCHEMA_VERSION = "2.0";
 
     private String computeCacheKey(List<DatasetItem> items, long targetBytes, double valSplitRatio, double minQualityScore) {
@@ -469,11 +363,28 @@ public class DatasetPreparationService {
             File f = new File(item.getPath());
             if (f.exists()) {
                 if (f.isDirectory()) {
-                    try (Stream<Path> walk = Files.walk(f.toPath())) {
-                        List<Path> childFiles = walk.filter(Files::isRegularFile)
-                                .filter(p -> !DatasetMetadataFilter.isMetadataFile(p))
-                                .sorted()
-                                .collect(Collectors.toList());
+                    // Mirror FolderAdapter's security model: never follow symbolic links and
+                    // never hash files resolving outside the selected root. Otherwise the
+                    // cache-key walk would read external targets that preparation ignores.
+                    try {
+                        Path root = f.toPath().toAbsolutePath().normalize();
+                        Path realRoot = root.toRealPath();
+                        List<Path> childFiles;
+                        try (Stream<Path> walk = Files.walk(root)) {
+                            childFiles = walk
+                                    .filter(p -> !Files.isSymbolicLink(p))
+                                    .filter(p -> Files.isRegularFile(p, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                                    .filter(p -> !DatasetMetadataFilter.isMetadataFile(p))
+                                    .filter(p -> {
+                                        try {
+                                            return p.toRealPath().startsWith(realRoot);
+                                        } catch (Exception e) {
+                                            return false;
+                                        }
+                                    })
+                                    .sorted()
+                                    .collect(Collectors.toList());
+                        }
                         for (Path cp : childFiles) {
                             sb.append(cp.toString()).append(":").append(sha256FileContent(cp.toFile())).append(";");
                         }

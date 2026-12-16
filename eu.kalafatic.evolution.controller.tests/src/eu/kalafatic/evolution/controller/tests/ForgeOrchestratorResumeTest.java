@@ -32,6 +32,7 @@ public class ForgeOrchestratorResumeTest {
 
     private ForgeJob smallJob(String jobId, Path projectPath, int epochs, int checkpointFreq) {
         ForgeJob job = new ForgeJob(jobId);
+        job.setAllowQualifiedWithWarnings(true);
         job.getSourcePaths().add(projectPath.toString());
         job.getTrainingConfig().setEpochs(epochs);
         job.getTrainingConfig().setCheckpointFrequencyEpochs(checkpointFreq);
@@ -56,7 +57,10 @@ public class ForgeOrchestratorResumeTest {
         Path corpusFile = projectPath.resolve("corpus.txt");
         StringBuilder corpus = new StringBuilder();
         for (int i = 0; i < 40; i++) {
-            corpus.append("The evolution genome platform trains local models on prepared datasets and exports them to ollama. ");
+            corpus.append("The evolution genome platform trains local models for experiment ").append(i)
+                    .append(" on prepared datasets and exports them to ollama. ")
+                    .append("Experiment ").append(i).append(" records distinct quality metric ")
+                    .append(101 + i * 17).append(" for checkpoint resumption validation. ");
         }
         Files.writeString(corpusFile, corpus.toString());
 
@@ -97,7 +101,12 @@ public class ForgeOrchestratorResumeTest {
     public void testDatasetChangeStartsFreshInsteadOfResumingWrongCheckpoint() throws Exception {
         Path projectPath = tempFolder.newFolder("fingerprint-project").toPath();
         Path corpusFile = projectPath.resolve("corpus.txt");
-        Files.writeString(corpusFile, "Original dataset content used for the first training run. ".repeat(40));
+        StringBuilder original = new StringBuilder();
+        for (int i = 0; i < 40; i++) {
+            original.append("Original dataset content used for the first training run with unique record ")
+                    .append(i).append(" and measured value ").append(311 + i * 13).append(". ");
+        }
+        Files.writeString(corpusFile, original.toString());
 
         ForgeSessionManager.getInstance().initialize(OrchestrationFactory.eINSTANCE.createOrchestrator());
         Orchestrator orch = OrchestrationFactory.eINSTANCE.createOrchestrator();
@@ -111,7 +120,12 @@ public class ForgeOrchestratorResumeTest {
         assertEquals(JobState.COMPLETED, job1.getState());
 
         // Change the dataset content: the .evodata fingerprint changes.
-        Files.writeString(corpusFile, "Completely different corpus material for the second run. ".repeat(60));
+        StringBuilder changed = new StringBuilder();
+        for (int i = 0; i < 60; i++) {
+            changed.append("Completely different corpus material for the second run with unique record ")
+                    .append(i).append(" and changed value ").append(701 + i * 23).append(". ");
+        }
+        Files.writeString(corpusFile, changed.toString());
 
         ForgeJob job2 = smallJob("fp-job", projectPath, 2, 1);
         orchestrator.executeJob(job2, projectPath);

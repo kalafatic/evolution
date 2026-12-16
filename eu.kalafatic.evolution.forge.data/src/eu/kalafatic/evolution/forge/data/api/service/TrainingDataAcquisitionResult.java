@@ -46,6 +46,9 @@ public class TrainingDataAcquisitionResult {
     private final List<String> warnings;
     private final List<String> errors;
     private final String provenance;
+    private final java.io.File artifactFile;
+    private final java.util.function.Supplier<List<NormalizedSample>> acceptedSamplesSupplier;
+    private volatile List<NormalizedSample> materializedAcceptedSamples;
 
     public TrainingDataAcquisitionResult(
             List<NormalizedSample> acceptedSamples,
@@ -113,7 +116,46 @@ public class TrainingDataAcquisitionResult {
             List<String> warnings,
             List<String> errors,
             String provenance) {
+        this(acceptedSamples, globalStats, targetReached, sourceExhausted, coveragePercent,
+                requestedMinimumUsableBytes, usableContentBytes, shortfallBytes, status, failureReason,
+                preferenceEvaluation, downloadedBytes, extractedBytes, rawRecordBytes, acceptedContentBytes,
+                rejectedBytes, duplicateBytes, trainingBytes, validationBytes, estimatedTokens,
+                sourcesUsed, sourcesExhausted, hardRequirementsFailed, warnings, errors, provenance,
+                null, null);
+    }
+
+    public TrainingDataAcquisitionResult(
+            List<NormalizedSample> acceptedSamples,
+            DatasetSourceStats globalStats,
+            boolean targetReached,
+            boolean sourceExhausted,
+            double coveragePercent,
+            long requestedMinimumUsableBytes,
+            long usableContentBytes,
+            long shortfallBytes,
+            Status status,
+            String failureReason,
+            TrainingDataPreferenceEvaluation preferenceEvaluation,
+            long downloadedBytes,
+            long extractedBytes,
+            long rawRecordBytes,
+            long acceptedContentBytes,
+            long rejectedBytes,
+            long duplicateBytes,
+            long trainingBytes,
+            long validationBytes,
+            long estimatedTokens,
+            List<String> sourcesUsed,
+            List<String> sourcesExhausted,
+            List<String> hardRequirementsFailed,
+            List<String> warnings,
+            List<String> errors,
+            String provenance,
+            java.io.File artifactFile,
+            java.util.function.Supplier<List<NormalizedSample>> acceptedSamplesSupplier) {
         this.acceptedSamples = acceptedSamples != null ? List.copyOf(acceptedSamples) : List.of();
+        this.artifactFile = artifactFile;
+        this.acceptedSamplesSupplier = acceptedSamplesSupplier;
         this.globalStats = globalStats != null ? globalStats : new DatasetSourceStats();
         this.targetReached = targetReached;
         this.sourceExhausted = sourceExhausted;
@@ -142,7 +184,29 @@ public class TrainingDataAcquisitionResult {
     }
 
     public List<NormalizedSample> getAcceptedSamples() {
+        if (acceptedSamplesSupplier != null) {
+            List<NormalizedSample> loaded = materializedAcceptedSamples;
+            if (loaded == null) {
+                synchronized (this) {
+                    loaded = materializedAcceptedSamples;
+                    if (loaded == null) {
+                        List<NormalizedSample> supplied = acceptedSamplesSupplier.get();
+                        loaded = supplied != null ? List.copyOf(supplied) : List.of();
+                        materializedAcceptedSamples = loaded;
+                    }
+                }
+            }
+            return loaded;
+        }
         return acceptedSamples;
+    }
+
+    /** Canonical .evodata artifact path when written by the streaming preparation pipeline. */
+    public java.io.File getArtifactFile() { return artifactFile; }
+
+    /** True when accepted samples are supplied lazily from the canonical on-disk source. */
+    public boolean hasLazyAcceptedSamples() {
+        return acceptedSamplesSupplier != null && materializedAcceptedSamples == null;
     }
 
     public DatasetSourceStats getGlobalStats() {

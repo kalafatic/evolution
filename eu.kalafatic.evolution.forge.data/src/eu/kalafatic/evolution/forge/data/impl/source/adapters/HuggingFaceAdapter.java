@@ -5,6 +5,7 @@ import eu.kalafatic.evolution.forge.data.api.source.DatasetInspection;
 import eu.kalafatic.evolution.forge.data.api.source.DatasetItem;
 import eu.kalafatic.evolution.forge.data.api.source.DatasetPreparationContext;
 import eu.kalafatic.evolution.forge.data.api.source.DatasetSourceAdapter;
+import eu.kalafatic.evolution.forge.data.api.source.StreamingDatasetSourceAdapter;
 import eu.kalafatic.evolution.forge.data.api.source.DatasetSourceConfig;
 import eu.kalafatic.evolution.forge.data.api.source.ResolvedSource;
 import eu.kalafatic.evolution.forge.data.impl.source.HuggingFaceDatasetSource;
@@ -16,7 +17,7 @@ import java.util.List;
 /**
  * Universal source adapter for Hugging Face dataset repositories.
  */
-public class HuggingFaceAdapter implements DatasetSourceAdapter {
+public class HuggingFaceAdapter implements StreamingDatasetSourceAdapter {
 
     @Override
     public boolean supports(DatasetItem item) {
@@ -67,26 +68,32 @@ public class HuggingFaceAdapter implements DatasetSourceAdapter {
     @Override
     public List<NormalizedSample> convert(DatasetItem item, DatasetPreparationContext context) throws Exception {
         List<NormalizedSample> samples = new ArrayList<>();
-        if (item == null || item.getPath() == null) return samples;
+        stream(item, context, samples::add);
+        return samples;
+    }
 
+    @Override
+    public void stream(DatasetItem item, DatasetPreparationContext context,
+                       java.util.function.Consumer<NormalizedSample> sink) throws Exception {
+        if (item == null || item.getPath() == null) return;
         String repoId = item.getPath().trim();
         context.log("[forge.dataset] Preparing HuggingFace dataset source: " + repoId);
-
+        final long[] emitted = new long[]{0};
         try {
             DatasetSourceConfig config = new DatasetSourceConfig("HUGGING_FACE", repoId);
-            if (context.getTargetUsableBytes() > 0) {
-                config.setMaxBytes(context.getTargetUsableBytes());
-            }
+            if (context.getTargetUsableBytes() > 0) config.setMaxBytes(context.getTargetUsableBytes());
             HuggingFaceDatasetSource hfSource = new HuggingFaceDatasetSource(config);
-
             ResolvedSource resolved = hfSource.preflight();
             if (resolved != null && resolved.isAccessible()) {
                 hfSource.initialize();
-                while (hfSource.hasNext()) {
-                    if (context.isCancelled()) break;
-                    NormalizedSample sample = hfSource.next();
-                    if (sample != null) {
-                        samples.add(sample);
+                try (hfSource) {
+                    while (hfSource.hasNext()) {
+                        if (context.isCancelled()) break;
+                        NormalizedSample sample = hfSource.next();
+                        if (sample != null) {
+                            emitted[0]++;
+                            sink.accept(sample);
+                        }
                     }
                 }
             } else {
@@ -96,8 +103,6 @@ public class HuggingFaceAdapter implements DatasetSourceAdapter {
             context.log("[forge.dataset] [HuggingFaceAdapter] Acquisition failed for " + repoId + ": " + ex.getMessage());
             throw ex;
         }
-
-        context.log("[forge.dataset] HuggingFace Parsed " + samples.size() + " samples from " + repoId);
-        return samples;
+        context.log("[forge.dataset] HuggingFace Parsed " + emitted[0] + " samples from " + repoId);
     }
 }

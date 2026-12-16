@@ -24,6 +24,7 @@ public class DatasetPreparationResult {
     private EvoDatasetArtifact artifact;
     private DatasetSourceStats stats = new DatasetSourceStats();
     private List<NormalizedSample> samples = new ArrayList<>();
+    private java.util.function.Supplier<List<NormalizedSample>> samplesSupplier;
     private int sourcesProcessed = 0;
     private List<String> successfulSources = new ArrayList<>();
     private List<String> failedSources = new ArrayList<>();
@@ -57,8 +58,23 @@ public class DatasetPreparationResult {
     public DatasetSourceStats getStats() { return stats; }
     public void setStats(DatasetSourceStats stats) { this.stats = stats; }
 
-    public List<NormalizedSample> getSamples() { return samples; }
-    public void setSamples(List<NormalizedSample> samples) { this.samples = samples; }
+    public List<NormalizedSample> getSamples() {
+        if (samplesSupplier != null && samples.isEmpty()) {
+            List<NormalizedSample> loaded = samplesSupplier.get();
+            if (loaded != null) {
+                samples = loaded;
+                samplesSupplier = null;
+            }
+        }
+        return samples;
+    }
+    public void setSamples(List<NormalizedSample> samples) { this.samples = samples; this.samplesSupplier = null; }
+
+    /** Streaming preparation: sample list is materialized lazily on explicit access only. */
+    public void setSamplesSupplier(java.util.function.Supplier<List<NormalizedSample>> supplier) {
+        this.samplesSupplier = supplier;
+        this.samples = new ArrayList<>();
+    }
 
     /**
      * Releases the in-memory normalized-sample list (and the artifact's train/validation
@@ -69,6 +85,7 @@ public class DatasetPreparationResult {
      */
     public void releaseInMemorySamples() {
         this.samples = new ArrayList<>();
+        this.samplesSupplier = null;
         if (this.artifact != null) {
             this.artifact.releaseInMemorySamples();
         }

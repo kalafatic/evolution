@@ -224,17 +224,23 @@ public class ForgeOrchestratorImpl implements ForgeOrchestrator {
             // NOT a corpus String hash — so the same dataset yields the same fingerprint
             // across runs and any content change starts training fresh.
             final String[] datasetFingerprintHolder = {evodataFileName};
+            final java.util.List<String> tokenizerSpecialTokens = java.util.Arrays.asList(
+                    "<unk>", "<s>", "</s>", "<pad>", "<eos>", "<bos>",
+                    "<|im_start|>", "<|im_end|>", "<|endoftext|>");
+            org.json.JSONObject tokenizerQualification = null;
             try {
-                if (prepResult != null && prepResult.getArtifact() != null
-                        && prepResult.getArtifact().getArtifactFile() != null
-                        && prepResult.getArtifact().getArtifactFile().exists()) {
-                    prepResult.getArtifact().rewriteMetadataWithTokenizerIdentity(
-                            "SimpleBPETokenizer",
-                            "2.0",
-                            tokenizer.getVocabSize(),
-                            java.util.Arrays.asList("<unk>", "<s>", "</s>", "<pad>", "<eos>", "<bos>",
-                                    "<|im_start|>", "<|im_end|>", "<|endoftext|>")
-                    );
+                if (evodataFile != null && evodataFile.exists()) {
+                    tokenizerQualification = eu.kalafatic.evolution.forge.data.impl.service.DatasetQualificationEvaluator
+                            .evaluateTokenizerAndUpdateArtifact(evodataFile, tokenizer,
+                                    "SimpleBPETokenizer", "2.0", tokenizerSpecialTokens,
+                                    job.getModelConfig().getMaxSeqLen());
+                }
+                if (prepResult != null && prepResult.getArtifact() != null) {
+                    if (tokenizerQualification != null) {
+                        prepResult.getArtifact().setQualificationReport(tokenizerQualification);
+                    }
+                    prepResult.getArtifact().setTokenizerIdentity("SimpleBPETokenizer", "2.0",
+                            tokenizer.getVocabSize(), tokenizerSpecialTokens);
                 }
                 String canonicalFp = null;
                 if (prepResult != null && prepResult.getArtifact() != null) {
@@ -256,6 +262,27 @@ public class ForgeOrchestratorImpl implements ForgeOrchestrator {
                 }
             } catch (Exception ex) {
                 logToFile(logFile, "[FORGE][WARN] Could not record tokenizer identity / dataset fingerprint: " + ex.getMessage());
+                tokenizerQualification = null;
+            }
+
+            // Dataset qualification admission gate: training may proceed only when the
+            // canonical artifact carries a valid QUALIFIED (or explicitly allowed
+            // QUALIFIED_WITH_WARNINGS) qualification report. Missing/invalid/NOT_EVALUATED/
+            // REQUIRES_REVIEW/REJECTED reports are always blocked.
+            boolean allowWarnings = job.isAllowQualifiedWithWarnings()
+                    || eu.kalafatic.evolution.forge.data.api.artifact.DatasetAdmissionGate.allowWarningsFromSystemPolicy();
+            eu.kalafatic.evolution.forge.data.api.artifact.DatasetAdmissionGate.Result admission =
+                    eu.kalafatic.evolution.forge.data.api.artifact.DatasetAdmissionGate.evaluate(evodataFile, allowWarnings);
+            logToFile(logFile, "[FORGE-QUALIFICATION] " + admission.summary());
+            if (admission.getWarnings() != null && !admission.getWarnings().isEmpty()) {
+                logToFile(logFile, "[FORGE-QUALIFICATION] warnings=" + admission.getWarnings());
+            }
+            if (!admission.isAdmitted()) {
+                String failureStr = "Dataset qualification admission blocked training: " + admission.summary();
+                logToFile(logFile, "[ERROR] " + failureStr);
+                job.setState(JobState.FAILED);
+                job.setFailureReason(failureStr);
+                return job;
             }
             final String datasetFingerprint = datasetFingerprintHolder[0];
 

@@ -59,6 +59,9 @@ public class EvoDatasetArtifact {
     private int tokenizerVocabSize;
     private String dataSha256 = null;
     private String valSha256 = null;
+    private String semanticReportSha256 = null;
+    private transient File semanticReportFile = null;
+    private transient java.util.function.BooleanSupplier cancellationSupplier = null;
     private final List<String> tokenizerSpecialTokens = new ArrayList<>();
     private String loadDiagnostics = "";
     /**
@@ -66,6 +69,16 @@ public class EvoDatasetArtifact {
      * Existing scratch code ignores it; old artifacts simply have no such object.
      */
     private JSONObject adaptationMetadata = null;
+    /** Optional universal preparation diagnostics (format/language/dedup/template/verdict). */
+    private JSONObject preparationDiagnostics = null;
+    /** Optional machine-readable dataset qualification report (quality/suitability/admission). */
+    private JSONObject qualificationReport = null;
+    /** Streaming-save sample/token counts (used when samples were never materialized in heap). */
+    private long streamedTrainCount = -1;
+    private long streamedValCount = -1;
+    /** True when the artifact was written from disk spools and lists can be loaded lazily. */
+    private boolean lazySamplesFromStorage = false;
+    private boolean samplesReleased = false;
 
     public EvoDatasetArtifact(File artifactFile) {
         this.artifactFile = artifactFile;
@@ -88,6 +101,28 @@ public class EvoDatasetArtifact {
     public String getTokenizerVersion() { return tokenizerVersion; }
     public int getTokenizerVocabSize() { return tokenizerVocabSize; }
     public List<String> getTokenizerSpecialTokens() { return new ArrayList<>(tokenizerSpecialTokens); }
+
+    public JSONObject getPreparationDiagnostics() {
+        return preparationDiagnostics != null ? new JSONObject(preparationDiagnostics.toString()) : null;
+    }
+
+    public void setPreparationDiagnostics(JSONObject diagnostics) {
+        this.preparationDiagnostics = diagnostics != null ? new JSONObject(diagnostics.toString()) : null;
+    }
+
+    /** Machine-readable dataset qualification report, or null when absent. */
+    public JSONObject getQualificationReport() {
+        return qualificationReport != null ? new JSONObject(qualificationReport.toString()) : null;
+    }
+
+    public void setQualificationReport(JSONObject report) {
+        this.qualificationReport = report != null ? new JSONObject(report.toString()) : null;
+    }
+
+    /** Qualification verdict. Missing/invalid reports yield NOT_EVALUATED. */
+    public DatasetQualification.Verdict getQualificationVerdict() {
+        return DatasetQualification.verdictOf(qualificationReport);
+    }
 
     public JSONObject getAdaptationMetadata() {
         return adaptationMetadata != null ? new JSONObject(adaptationMetadata.toString()) : new JSONObject();
@@ -146,6 +181,10 @@ public class EvoDatasetArtifact {
         // Split samples after deduplication & prevent Train/Validation Leakage
         trainSamples.clear();
         valSamples.clear();
+        streamedTrainCount = -1;
+        streamedValCount = -1;
+        lazySamplesFromStorage = false;
+        samplesReleased = false;
         totalTrainTokens = 0;
         totalValTokens = 0;
 
@@ -303,11 +342,15 @@ public class EvoDatasetArtifact {
             zos.closeEntry();
         }
 
-        if (artifactFile.exists()) {
-            artifactFile.delete();
-        }
-        if (!tempFile.renameTo(artifactFile)) {
-            java.nio.file.Files.move(tempFile.toPath(), artifactFile.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        // Atomic publication: a failure during replacement must never leave the previous
+        // valid .evodata deleted or partially overwritten.
+        try {
+            java.nio.file.Files.move(tempFile.toPath(), artifactFile.toPath(),
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        } catch (java.nio.file.AtomicMoveNotSupportedException ex) {
+            java.nio.file.Files.move(tempFile.toPath(), artifactFile.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
         }
 
         // Post-serialization structural and semantic validation (single read pass;
@@ -444,10 +487,26 @@ public class EvoDatasetArtifact {
     }
 
     public static EvoDatasetArtifact load(File file) throws Exception {
+        return load(file, true);
+    }
+
+    /**
+     * Loads artifact metadata, statistics, integrity checksums and validation status while
+     * leaving sample lists lazy on disk. Sample lists are materialized only when a caller
+     * invokes getSamples/getTrainSamples/getValSamples. Used by cache reuse and other
+     * bounded-memory consumers that must not load the complete corpus into heap.
+     */
+    public static EvoDatasetArtifact loadMetadataOnly(File file) throws Exception {
+        return load(file, false);
+    }
+
+    private static EvoDatasetArtifact load(File file, boolean materializeSamples) throws Exception {
         EvoDatasetArtifact artifact = new EvoDatasetArtifact(file);
         artifact.trainSamples.clear();
         artifact.valSamples.clear();
         artifact.loadDiagnostics = "";
+        long metaTrainSamples = -1;
+        long metaValSamples = -1;
         Status loadedStatus = null;
 
         // Pass 1: metadata.json (integrity manifest, tokenizer identity, format version)
@@ -507,6 +566,7 @@ public class EvoDatasetArtifact {
                 // requiring the complete corpus String in heap).
                 artifact.dataSha256 = entrySha256.get("data.jsonl");
                 artifact.valSha256 = entrySha256.get("val_data.jsonl");
+                artifact.semanticReportSha256 = entrySha256.get("semantic_report.jsonl");
 
                 JSONObject tokenizerObj = metaJson.optJSONObject("tokenizer");
                 if (tokenizerObj != null) {
@@ -523,6 +583,14 @@ public class EvoDatasetArtifact {
                 JSONObject adaptationObj = metaJson.optJSONObject("adaptation");
                 if (adaptationObj != null) {
                     artifact.adaptationMetadata = new JSONObject(adaptationObj.toString());
+                }
+                JSONObject prepObj = metaJson.optJSONObject("preparation");
+                if (prepObj != null) {
+                    artifact.preparationDiagnostics = new JSONObject(prepObj.toString());
+                }
+                JSONObject qualObj = metaJson.optJSONObject("qualification");
+                if (qualObj != null) {
+                    artifact.qualificationReport = new JSONObject(qualObj.toString());
                 }
 
                 artifact.stats = new DatasetSourceStats();
@@ -557,6 +625,8 @@ public class EvoDatasetArtifact {
                 artifact.stats.setAcceptedRecords(accRecs);
                 artifact.stats.setRejectedRecords(rejRecs);
                 artifact.stats.setDuplicateRecords(dupRecs);
+                metaTrainSamples = metaJson.optLong("trainSamples", -1);
+                metaValSamples = metaJson.optLong("valSamples", -1);
 
                 if (statsObj != null) {
                     artifact.stats.setExactDuplicates(statsObj.optLong("exactDuplicates", 0));
@@ -585,6 +655,7 @@ public class EvoDatasetArtifact {
         // The resulting trainSamples/valSamples lists are still materialized — that is
         // load()'s contract — but the transient archive-wide copies are eliminated.
         List<String> integrityFailures = new ArrayList<>();
+        long trainLines = 0, valLines = 0;
         try (ZipInputStream zis = new ZipInputStream(new FileInputStream(file), StandardCharsets.UTF_8)) {
             ZipEntry entry;
             while ((entry = zis.getNextEntry()) != null) {
@@ -604,6 +675,9 @@ public class EvoDatasetArtifact {
                     String line;
                     while ((line = r.readLine()) != null) {
                         String trimmed = line.trim();
+                        if (trimmed.isEmpty()) continue;
+                        if (isVal) valLines++; else trainLines++;
+                        if (!materializeSamples) continue;
                         if (!trimmed.isEmpty()) {
                             try {
                                 JSONObject json = new JSONObject(trimmed);
@@ -652,6 +726,14 @@ public class EvoDatasetArtifact {
                                 }
                                 sample.setSource(json.optString("source", file.getName()));
                                 sample.setQualityScore(json.optDouble("qualityScore", 1.0));
+                                if (json.has("language")) sample.setLanguage(json.optString("language", "en"));
+                                if (json.has("category")) sample.setCategory(json.optString("category", ""));
+                                JSONObject metaObj = json.optJSONObject("metadata");
+                                if (metaObj != null) {
+                                    for (Object mk : metaObj.keySet()) {
+                                        sample.getMetadata().put(String.valueOf(mk), metaObj.opt(String.valueOf(mk)));
+                                    }
+                                }
                                 sample.setTokenCount(json.optInt("tokenCount", 0));
                                 sample.setHash(json.optString("hash", null));
                                 sample.recalculateCountsAndHash();
@@ -693,13 +775,170 @@ public class EvoDatasetArtifact {
         } else if (loadedStatus == null && artifact.status != Status.CORRUPTED) {
             artifact.status = Status.READY;
         }
+        if (!materializeSamples) {
+            artifact.streamedTrainCount = metaTrainSamples >= 0 ? metaTrainSamples : trainLines;
+            artifact.streamedValCount = metaValSamples >= 0 ? metaValSamples : valLines;
+            artifact.lazySamplesFromStorage = true;
+            artifact.samplesReleased = false;
+            artifact.trainSamples.clear();
+            artifact.valSamples.clear();
+        }
         return artifact;
+    }
+
+    private long trainCount() { return streamedTrainCount >= 0 ? streamedTrainCount : trainSamples.size(); }
+    private long valCount() { return streamedValCount >= 0 ? streamedValCount : valSamples.size(); }
+
+    private static long streamFileEntry(ZipOutputStream zos, File spool, java.security.MessageDigest digest) throws java.io.IOException {
+        long total = 0L;
+        if (spool == null || !spool.isFile()) return 0L;
+        try (java.io.InputStream in = new java.io.BufferedInputStream(new java.io.FileInputStream(spool))) {
+            byte[] buf = new byte[8192];
+            int r;
+            while ((r = in.read(buf)) > 0) {
+                zos.write(buf, 0, r);
+                digest.update(buf, 0, r);
+                total += r;
+            }
+        }
+        return total;
+    }
+
+    /**
+     * Bounded-memory artifact writer: streams pre-partitioned JSONL spool files directly
+     * into the archive without materializing NormalizedSample lists. Used by the streaming
+     * preparation pipeline; partitions are assigned upstream with duplicate-group-safe
+     * deterministic partitioning. Existing {@link #save(List, ...)} remains unchanged for
+     * backward compatibility.
+     */
+    public void saveStreamingSpools(File trainSpool, File valSpool, long trainSampleCount, long valSampleCount,
+                                    long trainTokens, long valTokens, DatasetSourceConfig config,
+                                    DatasetSourceStats stats) throws Exception {
+        if (this.status == null || this.status == Status.CREATING) this.status = Status.PREPARING;
+        this.sourceConfig = config;
+        this.stats = stats;
+        this.streamedTrainCount = trainSampleCount;
+        this.streamedValCount = valSampleCount;
+        this.totalTrainTokens = trainTokens;
+        this.totalValTokens = valTokens;
+        this.trainSamples.clear();
+        this.valSamples.clear();
+        this.lazySamplesFromStorage = false;
+        this.samplesReleased = false;
+        if (artifactFile.getParentFile() != null) artifactFile.getParentFile().mkdirs();
+
+        if (this.status != Status.CANCELLED && this.status != Status.FAILED) {
+            if (stats != null && stats.getRequestedUsableBytes() > 0
+                    && stats.getAcceptedBytes() < stats.getRequestedUsableBytes()) {
+                this.status = Status.INSUFFICIENT_SOURCE_DATA;
+            } else {
+                this.status = Status.READY;
+            }
+        }
+        File tempFile = new File(artifactFile.getAbsolutePath() + ".tmp");
+        long fixedTimestamp = 1704067200000L;
+        long actualTrainingBytes, actualValidationBytes;
+        String trainSha256, valSha256;
+        try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(tempFile), StandardCharsets.UTF_8)) {
+            java.security.MessageDigest trainMd = java.security.MessageDigest.getInstance("SHA-256");
+            ZipEntry zeData = new ZipEntry("data.jsonl");
+            zeData.setTime(fixedTimestamp);
+            zos.putNextEntry(zeData);
+            actualTrainingBytes = streamFileEntry(zos, trainSpool, trainMd);
+            zos.closeEntry();
+            trainSha256 = digestHex(trainMd);
+            this.dataSha256 = trainSha256;
+
+            java.security.MessageDigest valMd = java.security.MessageDigest.getInstance("SHA-256");
+            ZipEntry zeVal = new ZipEntry("val_data.jsonl");
+            zeVal.setTime(fixedTimestamp);
+            zos.putNextEntry(zeVal);
+            actualValidationBytes = streamFileEntry(zos, valSpool, valMd);
+            zos.closeEntry();
+            valSha256 = digestHex(valMd);
+            this.valSha256 = valSha256;
+
+            if (stats != null) {
+                stats.setTrainingBytes(actualTrainingBytes);
+                stats.setValidationBytes(actualValidationBytes);
+            }
+            byte[] reportEntryBytes = buildReportText().getBytes(StandardCharsets.UTF_8);
+            String reportSha256 = sha256Hex(reportEntryBytes);
+            boolean hasSemantic = semanticReportFile != null && semanticReportFile.isFile();
+            if (hasSemantic) {
+                java.security.MessageDigest smd = java.security.MessageDigest.getInstance("SHA-256");
+                try (java.io.InputStream in = new java.io.BufferedInputStream(
+                        new FileInputStream(semanticReportFile))) {
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = in.read(buf)) > 0) smd.update(buf, 0, n);
+                }
+                this.semanticReportSha256 = digestHex(smd);
+            }
+            byte[] metaEntryBytes = buildMetadataJson(trainSha256, valSha256, reportSha256,
+                    actualTrainingBytes, actualValidationBytes).getBytes(StandardCharsets.UTF_8);
+            ZipEntry zeMeta = new ZipEntry("metadata.json");
+            zeMeta.setTime(fixedTimestamp);
+            zos.putNextEntry(zeMeta);
+            zos.write(metaEntryBytes);
+            zos.closeEntry();
+            ZipEntry zeReport = new ZipEntry("report.txt");
+            zeReport.setTime(fixedTimestamp);
+            zos.putNextEntry(zeReport);
+            zos.write(reportEntryBytes);
+            zos.closeEntry();
+            if (hasSemantic) {
+                ZipEntry zeSemantic = new ZipEntry("semantic_report.jsonl");
+                zeSemantic.setTime(fixedTimestamp);
+                zos.putNextEntry(zeSemantic);
+                try (java.io.InputStream in = new java.io.BufferedInputStream(
+                        new FileInputStream(semanticReportFile))) {
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = in.read(buf)) > 0) zos.write(buf, 0, n);
+                }
+                zos.closeEntry();
+            }
+        }
+        // Cooperative cancellation during artifact writing: never replace the previous
+        // valid artifact and never leave the temporary archive behind.
+        if (cancellationSupplier != null && cancellationSupplier.getAsBoolean()) {
+            try { java.nio.file.Files.deleteIfExists(tempFile.toPath()); } catch (Exception ignored) {}
+            this.status = Status.CANCELLED;
+            throw new java.util.concurrent.CancellationException("Canonical artifact write cancelled: " + artifactFile);
+        }
+        try {
+            java.nio.file.Files.move(tempFile.toPath(), artifactFile.toPath(),
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        } catch (java.nio.file.AtomicMoveNotSupportedException ex) {
+            java.nio.file.Files.move(tempFile.toPath(), artifactFile.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        }
+        validateArtifact(artifactFile);
+        this.lazySamplesFromStorage = true;
+        this.trainSamples.clear();
+        this.valSamples.clear();
+    }
+
+    private void materializeLazySamples() {
+        if (!lazySamplesFromStorage || samplesReleased) return;
+        if (!trainSamples.isEmpty() || !valSamples.isEmpty()) return;
+        if (artifactFile == null || !artifactFile.isFile()) return;
+        lazySamplesFromStorage = false;
+        try {
+            EvoDatasetArtifact loaded = EvoDatasetArtifact.load(artifactFile);
+            trainSamples.addAll(loaded.getTrainSamples());
+            valSamples.addAll(loaded.getValSamples());
+        } catch (Exception ignored) {
+            lazySamplesFromStorage = true;
+        }
     }
 
     private String buildMetadataJson(String trainSha256, String valSha256, String reportSha256, long trainBytes, long valBytes) {
         // Deterministic timestamp keeps byte-level reproducibility of the archive.
         long deterministicTimestamp = 1704067200000L;
-        long acceptedRecs = stats != null ? stats.getAcceptedRecords() : (trainSamples.size() + valSamples.size());
+        long acceptedRecs = stats != null ? stats.getAcceptedRecords() : (trainCount() + valCount());
         long rejectedRecs = stats != null ? stats.getRejectedRecords() : 0;
         long duplicateRecs = stats != null ? stats.getDuplicateRecords() : 0;
         long acceptedB = stats != null ? stats.getAcceptedBytes() : 0;
@@ -735,7 +974,12 @@ public class EvoDatasetArtifact {
         sb.append("  ],\n");
         sb.append("  \"files\": {\n");
         sb.append("    \"data.jsonl\": { \"sha256\": \"").append(trainSha256).append("\", \"bytes\": ").append(trainBytes).append(" },\n");
-        sb.append("    \"val_data.jsonl\": { \"sha256\": \"").append(valSha256).append("\", \"bytes\": ").append(valBytes).append(" }\n");
+        if (semanticReportSha256 != null && !semanticReportSha256.isEmpty()) {
+            sb.append("    \"val_data.jsonl\": { \"sha256\": \"").append(valSha256).append("\", \"bytes\": ").append(valBytes).append(" },\n");
+            sb.append("    \"semantic_report.jsonl\": { \"sha256\": \"").append(semanticReportSha256).append("\" }\n");
+        } else {
+            sb.append("    \"val_data.jsonl\": { \"sha256\": \"").append(valSha256).append("\", \"bytes\": ").append(valBytes).append(" }\n");
+        }
         sb.append("  },\n");
         if (tokenizerType != null && !tokenizerType.isEmpty()) {
             sb.append("  \"tokenizer\": {\n");
@@ -750,15 +994,23 @@ public class EvoDatasetArtifact {
             sb.append("]\n");
             sb.append("  },\n");
         }
+        if (preparationDiagnostics != null && preparationDiagnostics.length() > 0) {
+            sb.append("  \"preparation\": ").append(indentJson(preparationDiagnostics.toString(2), "  ")).append(",\n");
+            sb.append("  \"preparationVerdict\": \"").append(preparationDiagnostics.optString("verdict", "PREPARATION_NOT_VERIFIED")).append("\",\n");
+        }
+        if (qualificationReport != null && qualificationReport.length() > 0) {
+            sb.append("  \"qualification\": ").append(indentJson(qualificationReport.toString(2), "  ")).append(",\n");
+            sb.append("  \"qualificationVerdict\": \"").append(DatasetQualification.verdictOf(qualificationReport).name()).append("\",\n");
+        }
         if (adaptationMetadata != null && adaptationMetadata.length() > 0) {
             // Optional, backward-compatible adaptation block. Existing scratch code
             // ignores it; old artifacts simply do not contain it.
             sb.append("  \"adaptation\": ").append(indentJson(adaptationMetadata.toString(2), "  ")).append(",\n");
         }
         sb.append("  \"statistics\": {\n");
-        sb.append("    \"totalSamples\": ").append(trainSamples.size() + valSamples.size()).append(",\n");
-        sb.append("    \"trainSamples\": ").append(trainSamples.size()).append(",\n");
-        sb.append("    \"valSamples\": ").append(valSamples.size()).append(",\n");
+        sb.append("    \"totalSamples\": ").append(trainCount() + valCount()).append(",\n");
+        sb.append("    \"trainSamples\": ").append(trainCount()).append(",\n");
+        sb.append("    \"valSamples\": ").append(valCount()).append(",\n");
         sb.append("    \"acceptedRecords\": ").append(acceptedRecs).append(",\n");
         sb.append("    \"rejectedRecords\": ").append(rejectedRecs).append(",\n");
         sb.append("    \"duplicateRecords\": ").append(duplicateRecs).append(",\n");
@@ -795,8 +1047,8 @@ public class EvoDatasetArtifact {
             sb.append("  \"rejectedRecords\": ").append(stats.getRejectedRecords()).append(",\n");
             sb.append("  \"duplicateRecords\": ").append(stats.getDuplicateRecords()).append(",\n");
         }
-        sb.append("  \"trainSamples\": ").append(trainSamples.size()).append(",\n");
-        sb.append("  \"valSamples\": ").append(valSamples.size()).append(",\n");
+        sb.append("  \"trainSamples\": ").append(trainCount()).append(",\n");
+        sb.append("  \"valSamples\": ").append(valCount()).append(",\n");
         sb.append("  \"trainTokens\": ").append(totalTrainTokens).append(",\n");
         sb.append("  \"valTokens\": ").append(totalValTokens).append("\n");
         sb.append("}\n");
@@ -847,20 +1099,52 @@ public class EvoDatasetArtifact {
                 }
             }
         } else {
-            sb.append("Total Processed Samples: ").append(trainSamples.size() + valSamples.size()).append("\n");
-            sb.append("Accepted Samples: ").append(trainSamples.size() + valSamples.size()).append("\n");
+            sb.append("Total Processed Samples: ").append(trainCount() + valCount()).append("\n");
+            sb.append("Accepted Samples: ").append(trainCount() + valCount()).append("\n");
         }
-        sb.append("Train Samples: ").append(trainSamples.size()).append(" (").append(totalTrainTokens).append(" estimated tokens)\n");
-        sb.append("Validation Samples: ").append(valSamples.size()).append(" (").append(totalValTokens).append(" estimated tokens)\n");
+        sb.append("Train Samples: ").append(trainCount()).append(" (").append(totalTrainTokens).append(" estimated tokens)\n");
+        sb.append("Validation Samples: ").append(valCount()).append(" (").append(totalValTokens).append(" estimated tokens)\n");
         sb.append("Status: ").append(status.name()).append("\n");
+        if (qualificationReport != null) {
+            sb.append("Dataset Qualification Verdict: ").append(DatasetQualification.verdictOf(qualificationReport).name()).append("\n");
+            JSONArray qr = qualificationReport.optJSONArray("qualificationReasons");
+            if (qr != null && qr.length() > 0) {
+                sb.append("Dataset Qualification Reasons: ").append(qr).append("\n");
+            }
+        } else {
+            sb.append("Dataset Qualification Verdict: NOT_EVALUATED\n");
+        }
+        if (preparationDiagnostics != null) {
+            sb.append("Preparation Verdict: ").append(preparationDiagnostics.optString("verdict", "PREPARATION_NOT_VERIFIED")).append("\n");
+            sb.append("Preparation Diagnostics:\n");
+            sb.append("  - Format Distribution: ").append(preparationDiagnostics.optJSONObject("formatDistribution")).append("\n");
+            sb.append("  - Language/Script Distribution: ").append(preparationDiagnostics.optJSONObject("languageScriptDistribution")).append("\n");
+            sb.append("  - Template Families (>=2 docs, REVIEW only): ").append(preparationDiagnostics.optInt("templateFamiliesCount", 0))
+                    .append(" families covering ").append(preparationDiagnostics.optInt("templateFamilyDocuments", 0)).append(" docs\n");
+            sb.append("  - Extraction Warnings: ").append(preparationDiagnostics.optInt("extractionWarningsTotal", 0)).append("\n");
+            JSONArray qr = preparationDiagnostics.optJSONObject("qualityRejectionReasons") != null
+                    ? new JSONArray() : new JSONArray();
+            sb.append("  - Quality Rejections: ").append(preparationDiagnostics.optJSONObject("qualityRejectionReasons")).append("\n");
+            JSONArray warns = preparationDiagnostics.optJSONArray("warnings");
+            if (warns != null && warns.length() > 0) {
+                sb.append("  - Warnings:\n");
+                for (int i = 0; i < warns.length(); i++) sb.append("      * ").append(warns.optString(i)).append("\n");
+            }
+        }
         sb.append("QUALITY LIMITATIONS & VERIFICATION SUMMARY:\n");
         sb.append("  - Exact & Normalized Deduplication: APPLIED\n");
+        sb.append("  - Near-Duplicate (SimHash/LSH) Deduplication: APPLIED\n");
         sb.append("  - Train/Val Leakage Prevention: APPLIED\n");
         if (stats != null && (stats.getCorruptedTextCount() > 0 || stats.getInvalidQaCount() > 0
                 || stats.getEmptyMeaninglessCount() > 0)) {
             sb.append("  - Noise, Corrupted Text & Invalid Q&A Filtering: APPLIED\n");
         } else {
             sb.append("  - Noise, Corrupted Text & Invalid Q&A Filtering: NOT APPLIED IN THIS PIPELINE\n");
+        }
+        if (preparationDiagnostics != null) {
+            sb.append("  - Integrity/Quality Screening (empty/binary/replacement/null): APPLIED\n");
+            sb.append("  - Template Family Detection (REVIEW only, no deletion): APPLIED\n");
+            sb.append("  - Canonical Metadata (provenance/format/structure/warnings): APPLIED\n");
         }
         sb.append("  - Integrity: per-entry SHA-256 checksums recorded in metadata.json (format ").append(FORMAT_VERSION).append(")\n");
         if (tokenizerType != null && !tokenizerType.isEmpty()) {
@@ -876,10 +1160,36 @@ public class EvoDatasetArtifact {
     public String getName() { return name; }
     public Status getStatus() { return status; }
     public void setStatus(Status status) { this.status = status; }
-    public List<NormalizedSample> getTrainSamples() { return trainSamples; }
+    public List<NormalizedSample> getTrainSamples() { materializeLazySamples(); return trainSamples; }
 
     /** Returns the dataset statistics (record/duplicate/leakage counts, byte totals). */
     public DatasetSourceStats getStats() { return stats; }
+
+    /** SHA-256 of the archived training data entry ({@code data.jsonl}), if known. */
+    public String getDataSha256() { return dataSha256; }
+    public String getSemanticReportSha256() { return semanticReportSha256; }
+    public void setSemanticReportFile(File semanticReportFile) { this.semanticReportFile = semanticReportFile; }
+    public void setCancellationSupplier(java.util.function.BooleanSupplier supplier) { this.cancellationSupplier = supplier; }
+    public File getSemanticReportFile() { return semanticReportFile; }
+
+    /** SHA-256 of the archived validation data entry ({@code val_data.jsonl}), if known. */
+    public String getValSha256() { return valSha256; }
+
+    /** True when samples have been materialized into heap lists (false after streaming save). */
+    public boolean hasMaterializedSamples() {
+        return !trainSamples.isEmpty() || !valSamples.isEmpty();
+    }
+
+    /** True when the artifact was written from spools and samples are still only on disk. */
+    public boolean isLazySamplesPending() {
+        return lazySamplesFromStorage && !samplesReleased;
+    }
+
+    /** Reported train sample count without materializing samples. */
+    public long getReportedTrainSampleCount() { return trainCount(); }
+
+    /** Reported validation sample count without materializing samples. */
+    public long getReportedValSampleCount() { return valCount(); }
 
     /**
      * Resolves the conversation-tree identity of a sample for tree-level train/val
@@ -903,10 +1213,24 @@ public class EvoDatasetArtifact {
      * byte-identical, so payload checksums and reproducibility are preserved.
      */
     public void rewriteMetadataWithTokenizerIdentity(String type, String version, int vocabSize, List<String> specialTokens) throws Exception {
+        rewriteMetadataWithTokenizerIdentityAndQualification(type, version, vocabSize, specialTokens, qualificationReport);
+    }
+
+    /**
+     * Atomically rewrites metadata with the tokenizer identity and an updated qualification
+     * report while preserving data/validation entries byte-for-byte (and therefore the
+     * dataset fingerprint). A failed rewrite leaves the previous archive untouched.
+     */
+    public void rewriteMetadataWithTokenizerIdentityAndQualification(String type, String version, int vocabSize,
+                                                                      List<String> specialTokens,
+                                                                      JSONObject updatedQualification) throws Exception {
         if (artifactFile == null || !artifactFile.exists()) {
             throw new IllegalStateException("Artifact file does not exist: " + artifactFile);
         }
         setTokenizerIdentity(type, version, vocabSize, specialTokens);
+        if (updatedQualification != null) {
+            this.qualificationReport = new JSONObject(updatedQualification.toString());
+        }
 
         // Bounded-memory rewrite (A4): stream each entry from the source archive to a
         // temporary archive with a fixed 8 KiB copy buffer, computing SHA-256 and byte
@@ -1005,13 +1329,19 @@ public class EvoDatasetArtifact {
         // Validate the rewritten archive before atomically replacing the original. A failed
         // rewrite must never destroy the last valid archive (the original is untouched until
         // the temporary archive passes integrity validation).
-        validateArtifact(tempFile);
-
-        if (artifactFile.exists()) {
-            artifactFile.delete();
+        try {
+            validateArtifact(tempFile);
+        } catch (Exception ex) {
+            try { java.nio.file.Files.deleteIfExists(tempFile.toPath()); } catch (Exception ignored) {}
+            throw ex;
         }
-        if (!tempFile.renameTo(artifactFile)) {
-            java.nio.file.Files.move(tempFile.toPath(), artifactFile.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        try {
+            java.nio.file.Files.move(tempFile.toPath(), artifactFile.toPath(),
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        } catch (java.nio.file.AtomicMoveNotSupportedException ex) {
+            java.nio.file.Files.move(tempFile.toPath(), artifactFile.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
         }
     }
 
@@ -1041,8 +1371,9 @@ public class EvoDatasetArtifact {
         zos.write(bytes);
         zos.closeEntry();
     }
-    public List<NormalizedSample> getValSamples() { return valSamples; }
+    public List<NormalizedSample> getValSamples() { materializeLazySamples(); return valSamples; }
     public List<NormalizedSample> getSamples() {
+        materializeLazySamples();
         List<NormalizedSample> all = new ArrayList<>(trainSamples);
         all.addAll(valSamples);
         return all;
@@ -1079,6 +1410,8 @@ public class EvoDatasetArtifact {
      * bounded tokenizer sample and screening subset have been extracted.
      */
     public void releaseInMemorySamples() {
+        samplesReleased = true;
+        lazySamplesFromStorage = false;
         trainSamples.clear();
         valSamples.clear();
     }

@@ -84,6 +84,60 @@ public class DatasetAcquisitionTool implements ITool {
         }
     }
 
+    private static int verifyAcceptedCount(TrainingDataAcquisitionResult result) {
+        return result != null && result.getGlobalStats() != null
+                ? (int) Math.min(Integer.MAX_VALUE, result.getGlobalStats().getAcceptedSamples()) : 0;
+    }
+
+    /**
+     * Streams accepted samples from the canonical .evodata artifact into the raw JSONL
+     * persistence file without materializing the complete sample list in heap.
+     */
+    private void persistRawJsonlDatasetFromArtifact(File targetOutputDir, String split, File artifactFile, int expectedCount) {
+        try {
+            boolean hasExistingRawFile = false;
+            File[] children = targetOutputDir.listFiles();
+            if (children != null) {
+                for (File child : children) {
+                    String name = child.getName().toLowerCase();
+                    if (name.endsWith(".parquet") || name.endsWith(".jsonl") || name.endsWith(".json") || name.endsWith(".csv") || name.endsWith(".txt")) {
+                        hasExistingRawFile = true;
+                        break;
+                    }
+                }
+            }
+            if (hasExistingRawFile || expectedCount <= 0) return;
+            String splitName = (split != null && !split.trim().isEmpty()) ? split.trim() : "train";
+            File jsonlFile = new File(targetOutputDir, splitName + ".jsonl");
+            int written = 0;
+            try (java.io.PrintWriter writer = new java.io.PrintWriter(new java.io.OutputStreamWriter(
+                    new java.io.FileOutputStream(jsonlFile), java.nio.charset.StandardCharsets.UTF_8))) {
+                eu.kalafatic.evolution.forge.data.impl.StreamingNormalizedData stream =
+                        new eu.kalafatic.evolution.forge.data.impl.StreamingNormalizedData(
+                                artifactFile, "data.jsonl", "val_data.jsonl");
+                for (eu.kalafatic.evolution.forge.data.api.NormalizedSample sample : stream) {
+                    JSONObject row = new JSONObject();
+                    if (sample.getInstruction() != null) row.put("instruction", sample.getInstruction());
+                    if (sample.getResponse() != null) row.put("response", sample.getResponse());
+                    if (sample.getText() != null) row.put("text", sample.getText());
+                    if (sample.getMessages() != null && !sample.getMessages().isEmpty()) {
+                        JSONArray msgs = new JSONArray();
+                        for (var m : sample.getMessages()) {
+                            msgs.put(new JSONObject().put("role", m.getRole()).put("content", m.getContent()));
+                        }
+                        row.put("messages", msgs);
+                    }
+                    writer.println(row.toString());
+                    written++;
+                }
+            }
+            System.out.printf("[DATASET TOOL] Streamed %d downloaded raw samples from canonical artifact to %s%n",
+                    written, jsonlFile.getAbsolutePath());
+        } catch (Exception ex) {
+            System.err.println("[DATASET TOOL] Failed to persist raw jsonl dataset to " + targetOutputDir + ": " + ex.getMessage());
+        }
+    }
+
     @Override
     public String execute(String command, File workingDir, TaskContext context) throws Exception {
         JSONObject params = new JSONObject();
@@ -185,9 +239,34 @@ public class DatasetAcquisitionTool implements ITool {
 
         File targetOutputDir = resolveDatasetOutputDir(customOutputDir, repo);
 
+        double minQuality = 0.5;
+        if (params.has("minQuality")) {
+            minQuality = params.optDouble("minQuality", 0.5);
+        } else if (metadata.containsKey("minQuality") && metadata.get("minQuality") instanceof Number) {
+            minQuality = ((Number) metadata.get("minQuality")).doubleValue();
+        }
+        double validationSplit = 0.02;
+        if (params.has("validationSplit")) {
+            validationSplit = params.optDouble("validationSplit", 0.02);
+        } else if (metadata.containsKey("validationSplit") && metadata.get("validationSplit") instanceof Number) {
+            validationSplit = ((Number) metadata.get("validationSplit")).doubleValue();
+        }
+        validationSplit = Math.max(0.0, Math.min(0.5, validationSplit));
+        minQuality = Math.max(0.0, Math.min(1.0, minQuality));
+        String language = params.optString("language", null);
+        if (language == null || language.trim().isEmpty()) {
+            Object lm = metadata.get("language");
+            if (lm instanceof String) language = (String) lm;
+        }
+
         TrainingDataPreferences.Builder builder = TrainingDataPreferences.builder()
                 .minimumUsableBytes(minUsableBytes)
-                .targetUsableBytes(targetUsableBytes);
+                .targetUsableBytes(targetUsableBytes)
+                .minQualityThreshold(minQuality)
+                .validationSplitRatio(validationSplit);
+        if (language != null && !language.trim().isEmpty()) {
+            builder.requiredLanguage(language.trim());
+        }
 
         if (sourceType != null && !sourceType.trim().isEmpty()) {
             builder.addProvider(sourceType.trim());
@@ -201,8 +280,13 @@ public class DatasetAcquisitionTool implements ITool {
             builder.contentType(split.trim());
         }
 
+        String artifactName = repo.replace('/', '_').replaceAll("[^a-zA-Z0-9_.-]", "_") + ".evodata";
+        File canonicalArtifact = new File(targetOutputDir, artifactName);
         TrainingDataAcquisitionRequest request = new TrainingDataAcquisitionRequest()
-                .setPreferences(builder.build());
+                .setPreferences(builder.build())
+                .setValidationSplitRatio(validationSplit)
+                .setOutputDirectory(targetOutputDir)
+                .setTargetArtifactFile(canonicalArtifact);
 
         if ("HUGGING_FACE".equalsIgnoreCase(sourceType)) {
             DatasetSourceConfig cfg = new DatasetSourceConfig("HUGGING_FACE", repo);
@@ -260,18 +344,26 @@ public class DatasetAcquisitionTool implements ITool {
         if (usableBytes > 0 && targetOutputDir != null) {
             targetOutputDir.mkdirs();
             try {
-                String artifactName = repo.replace('/', '_').replaceAll("[^a-zA-Z0-9_.-]", "_") + ".evodata";
-                File targetEvodataFile = new File(targetOutputDir, artifactName);
-                DatasetSourceConfig srcCfg = new DatasetSourceConfig("HUGGING_FACE", repo);
-                srcCfg.setSplit(split);
-
-                eu.kalafatic.evolution.forge.data.impl.writer.EvoDataWriter writer = new eu.kalafatic.evolution.forge.data.impl.writer.EvoDataWriter();
-                writer.write(targetEvodataFile, result.getAcceptedSamples(), srcCfg, result.getGlobalStats(), 0.05);
+                String fallbackArtifactName = repo.replace('/', '_').replaceAll("[^a-zA-Z0-9_.-]", "_") + ".evodata";
+                File producedArtifact = result.getArtifactFile();
+                if (producedArtifact != null && producedArtifact.isFile()) {
+                    // Canonical streaming preparation already wrote the .evodata artifact.
+                } else {
+                    File targetEvodataFile = new File(targetOutputDir, fallbackArtifactName);
+                    DatasetSourceConfig srcCfg = new DatasetSourceConfig("HUGGING_FACE", repo);
+                    srcCfg.setSplit(split);
+                    eu.kalafatic.evolution.forge.data.impl.writer.EvoDataWriter writer = new eu.kalafatic.evolution.forge.data.impl.writer.EvoDataWriter();
+                    writer.write(targetEvodataFile, result.getAcceptedSamples(), srcCfg, result.getGlobalStats(), validationSplit > 0 ? validationSplit : 0.02);
+                }
             } catch (Exception ex) {
                 System.err.println("[DATASET TOOL] Failed to write .evodata artifact to " + targetOutputDir + ": " + ex.getMessage());
             }
-
-            persistRawJsonlDataset(targetOutputDir, split, result.getAcceptedSamples());
+            if (result.getArtifactFile() != null && result.getArtifactFile().isFile()) {
+                persistRawJsonlDatasetFromArtifact(targetOutputDir, split, result.getArtifactFile(),
+                        verifyAcceptedCount(result));
+            } else {
+                persistRawJsonlDataset(targetOutputDir, split, result.getAcceptedSamples());
+            }
         }
 
         CognitiveFailureType failureType;
@@ -314,6 +406,31 @@ public class DatasetAcquisitionTool implements ITool {
         resObj.put("failureType", failureType.name());
         resObj.put("failureReason", result.getFailureReason() != null ? result.getFailureReason() : "");
         resObj.put("recommendedNextActions", new JSONArray(nextActions));
+        resObj.put("warnings", new JSONArray(result.getWarnings() != null ? result.getWarnings() : List.of()));
+        File artifactOut = result.getArtifactFile();
+        if (artifactOut == null) artifactOut = canonicalArtifact;
+        if (artifactOut != null && artifactOut.isFile()) {
+            try {
+                eu.kalafatic.evolution.forge.data.api.artifact.EvoDatasetArtifact meta =
+                        eu.kalafatic.evolution.forge.data.api.artifact.EvoDatasetArtifact.loadMetadataOnly(artifactOut);
+                resObj.put("artifactPath", artifactOut.getAbsolutePath());
+                resObj.put("datasetFingerprint", meta.getDatasetFingerprint());
+                resObj.put("qualificationVerdict", meta.getQualificationVerdict().name());
+                org.json.JSONObject qual = meta.getQualificationReport();
+                if (qual != null) {
+                    resObj.put("qualification", qual);
+                    org.json.JSONObject sem = qual.optJSONObject("semanticSimilarity");
+                    if (sem != null) resObj.put("semanticStatus", sem.optString("status", "UNKNOWN"));
+                }
+                if (context != null) {
+                    context.getMetadata().put("artifactPath", artifactOut.getAbsolutePath());
+                    context.getMetadata().put("datasetFingerprint", meta.getDatasetFingerprint());
+                    context.getMetadata().put("qualificationVerdict", meta.getQualificationVerdict().name());
+                }
+            } catch (Exception metaEx) {
+                resObj.put("qualificationError", metaEx.getMessage());
+            }
+        }
 
         if (context != null) {
             context.getMetadata().put("usableContentBytes", usableBytes);

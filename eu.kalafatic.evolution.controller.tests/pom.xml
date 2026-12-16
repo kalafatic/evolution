@@ -11,6 +11,10 @@
 	<artifactId>eu.kalafatic.evolution.controller.tests</artifactId>
 	<packaging>eclipse-test-plugin</packaging>
 
+	<properties>
+		<extraJvmArgs></extraJvmArgs>
+	</properties>
+
 	<build>
 		<sourceDirectory>src</sourceDirectory>
 		<plugins>
@@ -22,7 +26,7 @@
 					<useUIHarness>false</useUIHarness>
 					<useUIThread>false</useUIThread>
 					<redirectTestOutputToFile>true</redirectTestOutputToFile>
-					<argLine>-Devolution.test.headless=true</argLine>
+					<argLine>-Devolution.test.headless=true ${extraJvmArgs}</argLine>
 				</configuration>
 			</plugin>
 		</plugins>

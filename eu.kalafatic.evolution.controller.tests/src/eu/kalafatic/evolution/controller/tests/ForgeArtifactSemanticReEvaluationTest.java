@@ -77,7 +77,12 @@ public class ForgeArtifactSemanticReEvaluationTest {
                     tokenizer);
             String generated = r != null && r.getGeneratedText() != null ? r.getGeneratedText().trim() : "";
             if (generated.isEmpty() || reference == null || reference.trim().isEmpty()) continue;
-            boolean truncated = r.getTerminationReason() != InferenceResult.TerminationReason.EOS_REACHED;
+            if (r == null || !r.isSemanticEvidenceEligible()) {
+                System.out.println("[RE-EVAL] case skipped: ineligible termination "
+                        + (r == null ? "null" : r.getTerminationReason()));
+                continue;
+            }
+            boolean truncated = r.isTruncation();
             gens.add(generated);
             refs.add(reference.trim());
             truncatedFlags.add(truncated);
@@ -95,5 +100,41 @@ public class ForgeArtifactSemanticReEvaluationTest {
             System.out.println("[RE-EVAL] case " + (i + 1) + " -> " + report.reports.get(i));
         }
         System.out.println("[RE-EVAL] reasons=" + report.reasons);
+
+
+        // B3: write an authoritative re-evaluation record for the historical experiment,
+        // preserving its original experiment metadata (historical APPROVED marker) untouched.
+        try {
+            java.nio.file.Path experimentsRoot = java.nio.file.Paths.get(
+                    System.getProperty("user.home"), "workspace", "forge-output", "experiments");
+            String experimentId = "87a22b6c-6e9b-4278-9e5f-5893fa142144";
+            java.nio.file.Path expDir = experimentsRoot.resolve(experimentId);
+            if (java.nio.file.Files.isDirectory(expDir)) {
+                eu.kalafatic.evolution.forge.controller.service.impl.ForgeExperimentStore store =
+                        new eu.kalafatic.evolution.forge.controller.service.impl.ForgeExperimentStore(experimentsRoot);
+                java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+                byte[] digest = md.digest(java.nio.file.Files.readAllBytes(artifactFile.toPath()));
+                StringBuilder hash = new StringBuilder("sha256:");
+                for (byte b : digest) hash.append(String.format("%02x", b));
+                org.json.JSONObject rec = new org.json.JSONObject();
+                rec.put("evaluatorVersion",
+                        SemanticQualityEvaluator.EVALUATOR_VERSION);
+                rec.put("artifactIdentity", artifactFile.getName());
+                rec.put("artifactHash", hash.toString());
+                rec.put("newVerdict", report.status == SemanticQualityEvaluator.Status.VERIFIED
+                        ? "QUALITY_VERIFIED" : (report.status == SemanticQualityEvaluator.Status.FAILED
+                                ? "FAILED" : "NOT_VERIFIED"));
+                rec.put("publicationState", "NOT_PUBLISHED");
+                rec.put("reason", "corrected held-out evaluation " + report.reports.size()
+                        + " cases: " + report.status + " (" + report.reasons + ")");
+                store.recordQualityReEvaluation(experimentId, rec);
+                org.json.JSONObject authoritative = store.getAuthoritativeQualityState(experimentId);
+                System.out.println("[RE-EVAL] authoritative state=" + authoritative);
+                assertTrue("historical APPROVED must not override the authoritative FAILED result",
+                        !store.isArtifactPublishable(experimentId));
+            }
+        } catch (Exception ex) {
+            System.out.println("[RE-EVAL] note: could not record authoritative re-evaluation: " + ex.getMessage());
+        }
     }
 }

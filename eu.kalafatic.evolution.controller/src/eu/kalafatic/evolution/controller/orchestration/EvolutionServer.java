@@ -2917,6 +2917,9 @@ public class EvolutionServer extends NanoHTTPD {
         long maxSamples = body.optLong("maxSamples", 0);
         long maxBytes = body.optLong("maxBytes", 0);
         long targetUsableBytes = body.optLong("targetUsableBytes", maxBytes > 0 ? maxBytes : 52_428_800L); // Default 50 MB usable target if not specified
+        double minQuality = body.optDouble("minQuality", 0.5);
+        double validationSplit = body.optDouble("validationSplit", 0.02);
+        String language = body.optString("language", "").trim();
 
         String sessionId = body.optString("sessionId", "dataset_acq_" + UUID.randomUUID().toString());
         SessionContainer sessionCont = SessionManager.getInstance().getOrCreateSession(sessionId);
@@ -2942,6 +2945,9 @@ public class EvolutionServer extends NanoHTTPD {
         final String finalSourceType = sourceType;
         final String finalSplit = split;
         final String finalCustomOutputDir = customOutputDir;
+        final double finalMinQuality = minQuality;
+        final double finalValidationSplit = validationSplit;
+        final String finalLanguage = language;
 
         java.util.concurrent.Future<?> future = sessionCont.getExecutorService().submit(() -> {
             try {
@@ -2959,6 +2965,9 @@ public class EvolutionServer extends NanoHTTPD {
                 taskContext.getMetadata().put("split", finalSplit);
                 taskContext.getMetadata().put("targetUsableBytes", finalTargetBytes);
                 taskContext.getMetadata().put("customOutputDir", finalCustomOutputDir);
+                taskContext.getMetadata().put("minQuality", finalMinQuality);
+                taskContext.getMetadata().put("validationSplit", finalValidationSplit);
+                if (!finalLanguage.isEmpty()) taskContext.getMetadata().put("language", finalLanguage);
 
                 Map<String, Object> goalParams = new HashMap<>();
                 goalParams.put("targetUsableBytes", finalTargetBytes);
@@ -3008,6 +3017,23 @@ public class EvolutionServer extends NanoHTTPD {
                 payload.put("actualUsableBytes", usableBytes);
                 payload.put("attempts", cognitiveResult.getAttempts());
                 payload.put("failureReason", failureReason);
+                if (acqResult != null && acqResult.getArtifactFile() != null
+                        && acqResult.getArtifactFile().isFile()) {
+                    try {
+                        eu.kalafatic.evolution.forge.data.api.artifact.EvoDatasetArtifact meta =
+                                eu.kalafatic.evolution.forge.data.api.artifact.EvoDatasetArtifact
+                                        .loadMetadataOnly(acqResult.getArtifactFile());
+                        payload.put("artifactPath", acqResult.getArtifactFile().getAbsolutePath());
+                        payload.put("datasetFingerprint", meta.getDatasetFingerprint());
+                        payload.put("qualificationVerdict", meta.getQualificationVerdict().name());
+                        org.json.JSONObject qual = meta.getQualificationReport();
+                        if (qual != null) {
+                            payload.put("qualification", qual);
+                            org.json.JSONObject sem = qual.optJSONObject("semanticSimilarity");
+                            if (sem != null) payload.put("semanticStatus", sem.optString("status", "UNKNOWN"));
+                        }
+                    } catch (Exception ignored) {}
+                }
 
                 if (op.isCancellationRequested()) {
                     op.markCancelled("Cancelled during acquisition");
@@ -3380,8 +3406,13 @@ public class EvolutionServer extends NanoHTTPD {
                 eu.kalafatic.evolution.forge.data.api.source.DatasetItem item =
                         new eu.kalafatic.evolution.forge.data.api.source.DatasetItem(true, src, source.isDirectory() ? "FOLDER" : "FILE");
                 eu.kalafatic.evolution.forge.data.api.source.DatasetPreparationContext ctx =
-                        new eu.kalafatic.evolution.forge.data.api.source.DatasetPreparationContext(0, msg -> {});
+                        new eu.kalafatic.evolution.forge.data.api.source.DatasetPreparationContext(
+                                req.optLong("targetUsableBytes", 0), msg -> {});
                 ctx.setTargetOutputFile(target);
+                ctx.setValidationSplitRatio(Math.max(0.0, Math.min(0.9, req.optDouble("validationSplit", 0.02))));
+                ctx.setMinQualityScore(Math.max(0.0, Math.min(1.0, req.optDouble("minQuality", 0.0))));
+                String adaptLang = req.optString("language", "").trim();
+                if (!adaptLang.isEmpty()) ctx.setLanguage(adaptLang);
                 JSONObject adaptation = new JSONObject();
                 adaptation.put("datasetType", req.optString("datasetType", "MIXED"));
                 adaptation.put("objective", req.optString("objective", "CPT"));
@@ -3405,6 +3436,21 @@ public class EvolutionServer extends NanoHTTPD {
                 o.put("acceptedBytes", prep.getAcceptedBytes());
                 o.put("errors", new JSONArray(prep.getErrors()));
                 o.put("warnings", new JSONArray(prep.getWarnings()));
+                File produced = new File(o.optString("outputPath", target.getAbsolutePath()));
+                if (produced.isFile()) {
+                    try {
+                        eu.kalafatic.evolution.forge.data.api.artifact.EvoDatasetArtifact meta =
+                                eu.kalafatic.evolution.forge.data.api.artifact.EvoDatasetArtifact.loadMetadataOnly(produced);
+                        o.put("datasetFingerprint", meta.getDatasetFingerprint());
+                        o.put("qualificationVerdict", meta.getQualificationVerdict().name());
+                        org.json.JSONObject qual = meta.getQualificationReport();
+                        if (qual != null) {
+                            o.put("qualification", qual);
+                            org.json.JSONObject sem = qual.optJSONObject("semanticSimilarity");
+                            if (sem != null) o.put("semanticStatus", sem.optString("status", "UNKNOWN"));
+                        }
+                    } catch (Exception ignored) {}
+                }
                 return json(o);
             }
             if (Method.POST.equals(method) && "/adaptation/datasets/preview".equals(uri)) {

@@ -1,11 +1,21 @@
 package eu.kalafatic.evolution.forge.data.api.source;
 
+import eu.kalafatic.evolution.forge.data.impl.source.adapters.ArchiveAdapter;
 import eu.kalafatic.evolution.forge.data.impl.source.adapters.CSVAdapter;
+import eu.kalafatic.evolution.forge.data.impl.source.adapters.ConfigDataAdapter;
+import eu.kalafatic.evolution.forge.data.impl.source.adapters.EPUBAdapter;
+import eu.kalafatic.evolution.forge.data.impl.source.adapters.HTMLAdapter;
+import eu.kalafatic.evolution.forge.data.impl.source.adapters.MarkdownAdapter;
+import eu.kalafatic.evolution.forge.data.impl.source.adapters.OfficeDocumentAdapter;
+import eu.kalafatic.evolution.forge.data.impl.source.adapters.PDFAdapter;
+import eu.kalafatic.evolution.forge.data.impl.source.adapters.XMLAdapter;
 import eu.kalafatic.evolution.forge.data.impl.source.adapters.EVODataAdapter;
 import eu.kalafatic.evolution.forge.data.impl.source.adapters.FolderAdapter;
 import eu.kalafatic.evolution.forge.data.impl.source.adapters.GitAdapter;
 import eu.kalafatic.evolution.forge.data.impl.source.adapters.HuggingFaceAdapter;
 import eu.kalafatic.evolution.forge.data.impl.source.adapters.JSONAdapter;
+import eu.kalafatic.evolution.forge.data.impl.source.adapters.LegacyOfficeAdapter;
+import eu.kalafatic.evolution.forge.data.impl.source.adapters.RTFAdapter;
 import eu.kalafatic.evolution.forge.data.impl.source.adapters.JSONLAdapter;
 import eu.kalafatic.evolution.forge.data.impl.source.adapters.OASST1Adapter;
 import eu.kalafatic.evolution.forge.data.impl.source.adapters.ParquetAdapter;
@@ -32,6 +42,17 @@ public class SourceAdapterRegistry {
         // tree-reconstruction logic. Its supports() only claims genuine OASST1 inputs.
         registry.registerAdapter(new OASST1Adapter());
         registry.registerAdapter(new ParquetAdapter());
+        // Structured / container formats (order matters: specialized before generic text).
+        registry.registerAdapter(new OfficeDocumentAdapter());
+        registry.registerAdapter(new PDFAdapter());
+        registry.registerAdapter(new RTFAdapter());
+        registry.registerAdapter(new EPUBAdapter());
+        registry.registerAdapter(new LegacyOfficeAdapter());
+        registry.registerAdapter(new HTMLAdapter());
+        registry.registerAdapter(new XMLAdapter());
+        registry.registerAdapter(new MarkdownAdapter());
+        registry.registerAdapter(new ConfigDataAdapter());
+        registry.registerAdapter(new ArchiveAdapter(registry));
         registry.registerAdapter(new CSVAdapter());
         registry.registerAdapter(new JSONLAdapter());
         registry.registerAdapter(new JSONAdapter());

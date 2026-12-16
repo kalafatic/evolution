@@ -334,7 +334,7 @@ public final class StreamingTrainingData implements Iterable<TrainingSample> {
         return "### Instruction:\n" + prompt + "\n\n### Response:\n" + resp + "\n";
     }
 
-    static NormalizedSample parseLine(String line, String sourceName) {
+    public static NormalizedSample parseLine(String line, String sourceName) {
         JSONObject json = new JSONObject(line.trim());
         NormalizedSample sample = new NormalizedSample();
         if (json.has("id") && !json.isNull("id")) {
@@ -386,6 +386,7 @@ public final class StreamingTrainingData implements Iterable<TrainingSample> {
         }
         if (json.has("language")) sample.setLanguage(json.optString("language", "en"));
         if (json.has("category")) sample.setCategory(json.optString("category", ""));
+        if (json.has("qualityScore")) sample.setQualityScore(json.optDouble("qualityScore", 1.0));
         JSONObject meta = json.optJSONObject("metadata");
         if (meta != null) {
             for (Object k : meta.keySet()) sample.getMetadata().put(String.valueOf(k), meta.opt(String.valueOf(k)));

@@ -5,6 +5,7 @@ import eu.kalafatic.evolution.forge.data.api.source.DatasetInspection;
 import eu.kalafatic.evolution.forge.data.api.source.DatasetItem;
 import eu.kalafatic.evolution.forge.data.api.source.DatasetPreparationContext;
 import eu.kalafatic.evolution.forge.data.api.source.DatasetSourceAdapter;
+import eu.kalafatic.evolution.forge.data.api.source.StreamingDatasetSourceAdapter;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -24,7 +25,7 @@ import java.util.TreeMap;
  * nested LIST&lt;STRUCT&gt; {@code messages} layouts (SmolTalk, no_robots) are reconstructed
  * into role/content conversations. There is no heuristic byte scanning.</p>
  */
-public class ParquetAdapter implements DatasetSourceAdapter {
+public class ParquetAdapter implements StreamingDatasetSourceAdapter {
 
     @Override
     public boolean supports(DatasetItem item) {
@@ -75,53 +76,69 @@ public class ParquetAdapter implements DatasetSourceAdapter {
     @Override
     public List<NormalizedSample> convert(DatasetItem item, DatasetPreparationContext context) throws Exception {
         List<NormalizedSample> samples = new ArrayList<>();
-        if (item == null || item.getPath() == null) return samples;
+        stream(item, context, samples::add);
+        return samples;
+    }
 
+    @Override
+    public void stream(DatasetItem item, DatasetPreparationContext context,
+                       java.util.function.Consumer<NormalizedSample> sink) throws Exception {
+        if (item == null || item.getPath() == null) return;
         File file = new File(item.getPath());
         if (!file.exists() || !file.isFile()) {
             context.log("[forge.dataset] [ParquetAdapter] File not found: " + item.getPath());
-            return samples;
+            return;
         }
-
-        // Real Parquet goes through the genuine columnar codec. A file carrying a .parquet
-        // extension but no PAR1 magic (e.g. a mis-labelled JSONL/JSON dump) is still readable
-        // through a line-oriented fallback so downstream ingestion never silently drops data.
+        final long[] emitted = new long[]{0};
         if (isRealParquet(file)) {
-            context.log("[forge.dataset] Reading Parquet source: " + file.getName());
-            final int[] rowCount = {0};
+            context.log("[forge.dataset] Streaming Parquet source: " + file.getName());
+            final long[] rowCount = {0};
             ParquetReader.forEachRow(file, row -> {
                 if (context.isCancelled()) return;
                 rowCount[0]++;
                 JSONObject clean = toConversationJson(row);
                 NormalizedSample sample = JSONLAdapter.parseJsonObject(clean, file.getName());
                 if (sample != null) {
-                    samples.add(sample);
+                    AdapterSupport.applyCommon(sample, file, "parquet", "application/vnd.apache.parquet",
+                            1.0, "row " + rowCount[0]);
+                    eu.kalafatic.evolution.forge.data.api.CanonicalSampleMetadata.addTransformation(
+                            sample, "parquet-row-decode");
+                    emitted[0]++;
+                    sink.accept(sample);
                 }
             });
             context.log(String.format("[FORGE-PARQUET] file=%s rows=%d samples=%d status=SUCCESS",
-                    file.getName(), rowCount[0], samples.size()));
+                    file.getName(), rowCount[0], emitted[0]));
         } else {
-            context.log("[forge.dataset] Reading non-PAR1 .parquet source as JSONL/text: " + file.getName());
-            String rawStr = new String(java.nio.file.Files.readAllBytes(file.toPath()), java.nio.charset.StandardCharsets.UTF_8);
-            for (String line : rawStr.split("\r?\n")) {
-                if (context.isCancelled()) break;
-                String trimmed = line.trim();
-                if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-                    try {
-                        NormalizedSample s = JSONLAdapter.parseJsonObject(new JSONObject(trimmed), file.getName());
-                        if (s != null) samples.add(s);
-                        continue;
-                    } catch (Exception ignored) {}
-                }
-                if (trimmed.length() >= 10) {
-                    samples.add(NormalizedSample.createTextSample(trimmed, file.getName()));
+            context.log("[forge.dataset] Reading non-PAR1 .parquet source as streamed JSONL/text: " + file.getName());
+            try (java.io.BufferedReader br = new java.io.BufferedReader(new java.io.InputStreamReader(
+                    new java.io.BufferedInputStream(new java.io.FileInputStream(file)), java.nio.charset.StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    if (context.isCancelled()) break;
+                    String trimmed = line.trim();
+                    if (trimmed.isEmpty()) continue;
+                    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+                        try {
+                            NormalizedSample s = JSONLAdapter.parseJsonObject(new JSONObject(trimmed), file.getName());
+                            if (s != null) {
+                                AdapterSupport.applyCommon(s, file, "parquet", "application/vnd.apache.parquet", 1.0, null);
+                                eu.kalafatic.evolution.forge.data.api.CanonicalSampleMetadata.addTransformation(
+                                        s, "parquet-jsonl-fallback");
+                                emitted[0]++; sink.accept(s);
+                            }
+                            continue;
+                        } catch (Exception ignored) {}
+                    }
+                    if (trimmed.length() >= 10) {
+                        emitted[0]++;
+                        sink.accept(NormalizedSample.createTextSample(trimmed, file.getName()));
+                    }
                 }
             }
-            context.log(String.format("[FORGE-PARQUET] file=%s samples=%d status=SUCCESS(fallback)", file.getName(), samples.size()));
+            context.log(String.format("[FORGE-PARQUET] file=%s samples=%d status=SUCCESS(fallback)", file.getName(), emitted[0]));
         }
-
-        context.log("[forge.dataset] Parquet parsed " + samples.size() + " samples from " + file.getName());
-        return samples;
+        context.log("[forge.dataset] Parquet parsed " + emitted[0] + " samples from " + file.getName());
     }
 
     /** Cheap validity check: PAR1 magic at both ends plus a readable thrift footer. */

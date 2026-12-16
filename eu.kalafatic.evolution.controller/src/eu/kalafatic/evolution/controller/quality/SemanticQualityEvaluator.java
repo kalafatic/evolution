@@ -40,6 +40,9 @@ import java.util.Set;
  */
 public final class SemanticQualityEvaluator {
 
+    /** Evaluator version stamped into authoritative re-evaluation records (B3). */
+    public static final String EVALUATOR_VERSION = "semantic-quality-evaluator-v2.1";
+
     /** Outcome of an evaluation; {@link #NOT_VERIFIED} must never be treated as a pass. */
     public enum Status {
         VERIFIED,
@@ -267,6 +270,34 @@ public final class SemanticQualityEvaluator {
         }
         if (anyFailed) {
             return new SetReport(reports, Status.FAILED, reasons);
+        }
+        // Set-level integrity checks: a model that emits the same generic continuation for
+        // every prompt (template collapse) or that merely copies every held-out reference
+        // verbatim (leakage/memorisation) must not obtain a false PASS.
+        if (generated.size() >= 4) {
+            java.util.Map<String, Integer> frequencies = new java.util.HashMap<>();
+            int maxFreq = 0;
+            int exactCopies = 0;
+            for (int i = 0; i < generated.size(); i++) {
+                String norm = generated.get(i).replaceAll("\\s+", " ").trim().toLowerCase(Locale.ROOT);
+                int f = frequencies.merge(norm, 1, Integer::sum);
+                maxFreq = Math.max(maxFreq, f);
+                String refNorm = references.get(i).replaceAll("\\s+", " ").trim().toLowerCase(Locale.ROOT);
+                if (!norm.isEmpty() && norm.equals(refNorm)) {
+                    exactCopies++;
+                }
+            }
+            if (maxFreq * 2 > generated.size() || frequencies.size() < 2) {
+                reasons.add("template collapse: the same continuation is repeated in "
+                        + maxFreq + "/" + generated.size() + " cases");
+                return new SetReport(reports, Status.FAILED, reasons);
+            }
+            if (exactCopies == generated.size()) {
+                reasons.add("all " + generated.size()
+                        + " continuations are verbatim copies of the held-out references "
+                        + "(no generalisation evidence)");
+                return new SetReport(reports, Status.FAILED, reasons);
+            }
         }
         if (verified < 2) {
             reasons.add("at least two independently verified continuations are required");

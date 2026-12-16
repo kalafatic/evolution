@@ -11,20 +11,30 @@ import eu.kalafatic.evolution.forge.data.api.source.DatasetSourceConfig;
 import eu.kalafatic.evolution.forge.data.api.source.DatasetSourceStats;
 import eu.kalafatic.evolution.forge.data.api.source.ResolvedSource;
 import eu.kalafatic.evolution.forge.data.impl.downloader.HuggingFaceDownloader;
+import eu.kalafatic.evolution.forge.data.impl.source.adapters.JSONLAdapter;
+import eu.kalafatic.evolution.forge.data.impl.source.adapters.ParquetAdapter;
 import eu.kalafatic.evolution.forge.data.impl.source.adapters.ParquetAdapter;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.Closeable;
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Hugging Face Dataset Source supporting real public dataset streams via Hugging Face rows API or raw URL endpoints with pagination,
@@ -56,6 +66,8 @@ public class HuggingFaceDatasetSource implements DatasetSource {
     private int currentHubFileIndex = 0;
 
     // Stream & Chunk Level Accounting
+    private Iterator<NormalizedSample> activeFileIterator;
+    private NormalizedSample activeIteratorBuffered;
     private long totalRowsFetched = 0;
     private long totalSamplesExtracted = 0;
     private long totalExtractionRejections = 0;
@@ -746,7 +758,26 @@ public class HuggingFaceDatasetSource implements DatasetSource {
         if (isBoundsExceeded()) {
             return false;
         }
-        while (currentChunkIndex >= currentChunk.size() && !endOfStream) {
+        while (true) {
+            if (activeIteratorBuffered != null) return true;
+            if (activeFileIterator != null) {
+                try {
+                    if (activeFileIterator.hasNext()) {
+                        NormalizedSample next = activeFileIterator.next();
+                        if (next != null) {
+                            activeIteratorBuffered = next;
+                            totalSamplesExtracted++;
+                            stats.addExtractedBytes(next.toFullText().getBytes(StandardCharsets.UTF_8).length);
+                            return true;
+                        }
+                    }
+                } catch (Exception e) {
+                    lastError = e.getMessage();
+                }
+                closeActiveIterator();
+            }
+            if (currentChunkIndex < currentChunk.size()) return true;
+            if (endOfStream) return false;
             try {
                 fetchNextChunk();
             } catch (Exception e) {
@@ -755,7 +786,6 @@ public class HuggingFaceDatasetSource implements DatasetSource {
                 return false;
             }
         }
-        return currentChunkIndex < currentChunk.size();
     }
 
     @Override
@@ -763,8 +793,13 @@ public class HuggingFaceDatasetSource implements DatasetSource {
         if (!hasNext()) {
             throw new NoSuchElementException();
         }
-
-        NormalizedSample sample = currentChunk.get(currentChunkIndex++);
+        NormalizedSample sample;
+        if (activeIteratorBuffered != null) {
+            sample = activeIteratorBuffered;
+            activeIteratorBuffered = null;
+        } else {
+            sample = currentChunk.get(currentChunkIndex++);
+        }
         byte[] bytes = sample.toFullText().getBytes(StandardCharsets.UTF_8);
         long sampleBytes = bytes.length;
         long sampleTokens = sample.getTokenCount() > 0 ? sample.getTokenCount() : (sampleBytes / 4);
@@ -777,6 +812,159 @@ public class HuggingFaceDatasetSource implements DatasetSource {
         stats.addEstimatedTokens(sampleTokens);
 
         return sample;
+    }
+
+    private void closeActiveIterator() {
+        activeFileIterator = null;
+        activeIteratorBuffered = null;
+    }
+
+    /** Bounded-memory iterator over a persisted fallback file using line parsing. */
+    private final class FileLineSampleIterator implements Iterator<NormalizedSample>, Closeable {
+        private final BufferedReader reader;
+        private NormalizedSample buffered;
+        private boolean closed;
+
+        FileLineSampleIterator(File file) throws IOException {
+            this.reader = new BufferedReader(new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8), 64 * 1024);
+        }
+
+        private void advance() {
+            if (buffered != null || closed) return;
+            try {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    String trimmed = line.trim();
+                    if (trimmed.isEmpty()) continue;
+                    NormalizedSample sample = null;
+                    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+                        try {
+                            JSONObject json = new JSONObject(trimmed);
+                            sample = extractSampleFromRow(json);
+                        } catch (Exception ignored) {
+                            sample = null;
+                        }
+                    } else if (trimmed.length() > 5) {
+                        sample = NormalizedSample.createTextSample(trimmed, getSourceName());
+                    }
+                    if (sample != null) {
+                        buffered = sample;
+                        return;
+                    }
+                }
+            } catch (Exception ex) {
+                lastError = ex.getMessage();
+            }
+            close();
+        }
+
+        @Override public boolean hasNext() { advance(); return buffered != null; }
+
+        @Override public NormalizedSample next() {
+            advance();
+            if (buffered == null) throw new NoSuchElementException();
+            NormalizedSample out = buffered;
+            buffered = null;
+            return out;
+        }
+
+        @Override public void close() {
+            if (closed) return;
+            closed = true;
+            try { reader.close(); } catch (Exception ignored) {}
+        }
+    }
+
+    /**
+     * Bounded-memory adapter stream iterator: runs an existing streaming adapter on a
+     * persisted file in a background thread with a small bounded queue. Used for Parquet
+     * fallback files so decoded rows are not accumulated in a list.
+     */
+    private final class AdapterStreamIterator implements Iterator<NormalizedSample>, Closeable {
+        private static final Object END = new Object();
+        private static final Object REJECT = new Object();
+        private final BlockingQueue<Object> queue = new ArrayBlockingQueue<>(64);
+        private final Thread producer;
+        private Object nextItem;
+        private boolean finished;
+        private volatile boolean closed;
+
+        AdapterStreamIterator(File file, String format) {
+            this.producer = new Thread(() -> {
+                try {
+                    DatasetItem item = new DatasetItem(true, file.getAbsolutePath(), "PARQUET".equalsIgnoreCase(format) ? "PARQUET" : "FILE");
+                    DatasetPreparationContext ctx = new DatasetPreparationContext();
+                    ctx.setLogger(msg -> {});
+                    ctx.setCancellationSupplier(() -> closed);
+                    if ("PARQUET".equalsIgnoreCase(format)) {
+                        new ParquetAdapter().stream(item, ctx, sample -> enqueue(sample));
+                    } else {
+                        // Non-parquet hub files are handled by FileLineSampleIterator.
+                        enqueue(null);
+                    }
+                } catch (Throwable t) {
+                    try { queue.put(t); } catch (InterruptedException ignored) {}
+                } finally {
+                    try { queue.put(END); } catch (InterruptedException ignored) {}
+                }
+            }, "HF-file-stream-reader");
+            this.producer.setDaemon(true);
+            this.producer.start();
+        }
+
+        private void enqueue(NormalizedSample sample) {
+            if (closed) return;
+            try {
+                if (sample != null) queue.put(sample);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        private void advance() {
+            if (nextItem != null && nextItem != END && nextItem != REJECT) return;
+            if (finished) return;
+            try {
+                while (!closed) {
+                    Object item = queue.poll(100, TimeUnit.MILLISECONDS);
+                    if (item == null) continue;
+                    if (item == END) { finished = true; close(); return; }
+                    if (item instanceof Throwable) {
+                        lastError = ((Throwable) item).getMessage();
+                        finished = true;
+                        close();
+                        return;
+                    }
+                    if (item instanceof NormalizedSample) {
+                        nextItem = item;
+                        return;
+                    }
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                finished = true;
+            }
+        }
+
+        @Override public boolean hasNext() {
+            if (nextItem instanceof NormalizedSample) return true;
+            advance();
+            return nextItem instanceof NormalizedSample;
+        }
+
+        @Override public NormalizedSample next() {
+            if (!hasNext()) throw new NoSuchElementException();
+            NormalizedSample out = (NormalizedSample) nextItem;
+            nextItem = null;
+            return out;
+        }
+
+        @Override public void close() {
+            if (closed) { finished = true; return; }
+            closed = true;
+            queue.clear();
+            producer.interrupt();
+        }
     }
 
     private boolean tryFetchFromParquetApi(String repo, String cfg, String split, String runTag) {
@@ -906,85 +1094,44 @@ public class HuggingFaceDatasetSource implements DatasetSource {
             String fileUrl = pendingHubFileUrls.get(currentHubFileIndex++);
             System.out.printf("[HF-HUB-STREAM][run=%s] Downloading hub file %d/%d: %s\n",
                     runTag, currentHubFileIndex, pendingHubFileUrls.size(), fileUrl);
-
             try {
                 DownloadRequest req = new DownloadRequest(fileUrl).setReadTimeoutMs(60000);
-                DownloadResult res = downloader.download(req);
-                if (res != null && res.isSuccess()) {
-                    byte[] rawBytes = res.getRawBytes();
-                    long dlBytes = res.getDownloadedBytes() > 0 ? res.getDownloadedBytes() : (rawBytes != null ? rawBytes.length : 0);
+                File targetDir = getResolvedOutputDir();
+                String fileName = extractHubFileName(fileUrl, currentHubFileIndex - 1);
+                File persistedFile = new File(targetDir, fileName);
+                DownloadResult res;
+                long dlBytes;
+                if (downloader instanceof HuggingFaceDownloader) {
+                    if (!targetDir.exists()) targetDir.mkdirs();
+                    res = ((HuggingFaceDownloader) downloader).downloadToFile(req, persistedFile);
+                    dlBytes = res.getDownloadedBytes();
+                } else {
+                    res = downloader.download(req);
+                    if (res != null && res.isSuccess()) {
+                        byte[] rawBytes = res.getRawBytes();
+                        dlBytes = res.getDownloadedBytes() > 0 ? res.getDownloadedBytes() : (rawBytes != null ? rawBytes.length : 0);
+                        if (rawBytes != null && rawBytes.length > 0) {
+                            if (!targetDir.exists()) targetDir.mkdirs();
+                            Files.write(persistedFile.toPath(), rawBytes);
+                        }
+                        res.close();
+                    } else {
+                        dlBytes = res != null ? res.getDownloadedBytes() : 0;
+                    }
+                }
+                if (res != null && res.isSuccess() && persistedFile.isFile() && persistedFile.length() > 0) {
                     totalRawBytesDownloaded += dlBytes;
                     stats.addDownloadedBytes(dlBytes);
-
-                    if (rawBytes != null && rawBytes.length > 0) {
-                        File targetDir = getResolvedOutputDir();
-                        if (!targetDir.exists()) {
-                            targetDir.mkdirs();
-                        }
-                        String fileName = extractHubFileName(fileUrl, currentHubFileIndex - 1);
-                        File persistedFile = new File(targetDir, fileName);
-
-                        Files.write(persistedFile.toPath(), rawBytes);
-
-                        String lowerName = fileName.toLowerCase();
-                        if (lowerName.endsWith(".parquet")) {
-                            DatasetItem localItem = new DatasetItem(true, persistedFile.getAbsolutePath(), "PARQUET");
-                            DatasetPreparationContext prepCtx = new DatasetPreparationContext();
-                            ParquetAdapter adapter = new ParquetAdapter();
-                            List<NormalizedSample> extracted = adapter.convert(localItem, prepCtx);
-                            if (extracted != null && !extracted.isEmpty()) {
-                                long chunkExtractedBytes = 0;
-                                for (NormalizedSample s : extracted) {
-                                    currentChunk.add(s);
-                                    totalSamplesExtracted++;
-                                    byte[] b = s.toFullText().getBytes(StandardCharsets.UTF_8);
-                                    chunkExtractedBytes += b.length;
-                                }
-                                stats.addExtractedBytes(chunkExtractedBytes);
-                                System.out.printf("[HF-HUB-STREAM][run=%s] Successfully extracted %d parquet samples (%d bytes) from hub file %s\n",
-                                        runTag, extracted.size(), chunkExtractedBytes, persistedFile.getAbsolutePath());
-                                return true;
-                            }
-                        } else {
-                            String content = new String(rawBytes, StandardCharsets.UTF_8);
-                            rawBytes = null;
-                            try (BufferedReader reader = new BufferedReader(new StringReader(content))) {
-                                String line;
-                                long chunkExtractedBytes = 0;
-                                int extractedCount = 0;
-                                while ((line = reader.readLine()) != null) {
-                                    String trimmed = line.trim();
-                                    if (trimmed.isEmpty()) continue;
-                                    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-                                        try {
-                                            JSONObject json = new JSONObject(trimmed);
-                                            NormalizedSample s = extractSampleFromRow(json);
-                                            if (s != null) {
-                                                currentChunk.add(s);
-                                                extractedCount++;
-                                                totalSamplesExtracted++;
-                                                byte[] b = s.toFullText().getBytes(StandardCharsets.UTF_8);
-                                                chunkExtractedBytes += b.length;
-                                            }
-                                        } catch (Exception ignored) {}
-                                    } else if (trimmed.length() > 5) {
-                                        NormalizedSample s = NormalizedSample.createTextSample(trimmed, getSourceName());
-                                        currentChunk.add(s);
-                                        extractedCount++;
-                                        totalSamplesExtracted++;
-                                        byte[] b = s.toFullText().getBytes(StandardCharsets.UTF_8);
-                                        chunkExtractedBytes += b.length;
-                                    }
-                                }
-                                if (extractedCount > 0) {
-                                    stats.addExtractedBytes(chunkExtractedBytes);
-                                    System.out.printf("[HF-HUB-STREAM][run=%s] Successfully extracted %d text/jsonl samples (%d bytes) from hub file %s\n",
-                                            runTag, extractedCount, chunkExtractedBytes, persistedFile.getAbsolutePath());
-                                    return true;
-                                }
-                            }
-                        }
+                    String lowerName = fileName.toLowerCase();
+                    if (lowerName.endsWith(".parquet") && isRealParquetFile(persistedFile)) {
+                        activeFileIterator = new AdapterStreamIterator(persistedFile, "PARQUET");
+                    } else {
+                        activeFileIterator = new FileLineSampleIterator(persistedFile);
                     }
+                    activeIteratorBuffered = null;
+                    System.out.printf("[HF-HUB-STREAM][run=%s] Streaming persisted hub file %s (%.1f KB, bounded iterator)\n",
+                            runTag, persistedFile.getAbsolutePath(), persistedFile.length() / 1024.0);
+                    return true;
                 }
             } catch (Exception ex) {
                 System.err.printf("[HF-HUB-STREAM][run=%s] Error fetching/parsing hub file %s: %s\n",
@@ -994,15 +1141,26 @@ public class HuggingFaceDatasetSource implements DatasetSource {
         return false;
     }
 
+    private static boolean isRealParquetFile(File file) {
+        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(file, "r")) {
+            if (raf.length() < 8) return false;
+            byte[] head = new byte[4];
+            raf.readFully(head);
+            if (!"PAR1".equals(new String(head, StandardCharsets.US_ASCII))) return false;
+            raf.seek(raf.length() - 4);
+            byte[] tail = new byte[4];
+            raf.readFully(tail);
+            return "PAR1".equals(new String(tail, StandardCharsets.US_ASCII));
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     private String extractParquetFileName(String url, int index) {
         if (url != null && url.contains("/")) {
             String name = url.substring(url.lastIndexOf('/') + 1);
-            if (name.contains("?")) {
-                name = name.substring(0, name.indexOf('?'));
-            }
-            if (!name.isEmpty() && name.endsWith(".parquet")) {
-                return name;
-            }
+            if (name.contains("?")) name = name.substring(0, name.indexOf('?'));
+            if (!name.isEmpty() && name.endsWith(".parquet")) return name;
         }
         return String.format("%04d.parquet", index);
     }
@@ -1016,45 +1174,39 @@ public class HuggingFaceDatasetSource implements DatasetSource {
             String fileUrl = pendingParquetUrls.get(currentParquetUrlIndex++);
             System.out.printf("[HF-PARQUET-STREAM][run=%s] Downloading parquet file %d/%d: %s\n",
                     runTag, currentParquetUrlIndex, pendingParquetUrls.size(), fileUrl);
-
             try {
                 DownloadRequest req = new DownloadRequest(fileUrl).setReadTimeoutMs(60000);
-                DownloadResult res = downloader.download(req);
-                if (res != null && res.isSuccess()) {
-                    byte[] rawBytes = res.getRawBytes();
-                    long dlBytes = res.getDownloadedBytes() > 0 ? res.getDownloadedBytes() : (rawBytes != null ? rawBytes.length : 0);
+                File targetDir = getResolvedOutputDir();
+                String fileName = extractParquetFileName(fileUrl, currentParquetUrlIndex - 1);
+                File persistedParquetFile = new File(targetDir, fileName);
+                DownloadResult res;
+                long dlBytes;
+                if (downloader instanceof HuggingFaceDownloader) {
+                    if (!targetDir.exists()) targetDir.mkdirs();
+                    res = ((HuggingFaceDownloader) downloader).downloadToFile(req, persistedParquetFile);
+                    dlBytes = res.getDownloadedBytes();
+                } else {
+                    res = downloader.download(req);
+                    if (res != null && res.isSuccess()) {
+                        byte[] rawBytes = res.getRawBytes();
+                        dlBytes = res.getDownloadedBytes() > 0 ? res.getDownloadedBytes() : (rawBytes != null ? rawBytes.length : 0);
+                        if (rawBytes != null && rawBytes.length > 0) {
+                            if (!targetDir.exists()) targetDir.mkdirs();
+                            Files.write(persistedParquetFile.toPath(), rawBytes);
+                        }
+                        res.close();
+                    } else {
+                        dlBytes = res != null ? res.getDownloadedBytes() : 0;
+                    }
+                }
+                if (res != null && res.isSuccess() && persistedParquetFile.isFile() && persistedParquetFile.length() > 0) {
                     totalRawBytesDownloaded += dlBytes;
                     stats.addDownloadedBytes(dlBytes);
-
-                    if (rawBytes != null && rawBytes.length > 0) {
-                        File targetDir = getResolvedOutputDir();
-                        if (!targetDir.exists()) {
-                            targetDir.mkdirs();
-                        }
-                        String fileName = extractParquetFileName(fileUrl, currentParquetUrlIndex - 1);
-                        File persistedParquetFile = new File(targetDir, fileName);
-
-                        Files.write(persistedParquetFile.toPath(), rawBytes);
-                        rawBytes = null; // enable GC
-
-                        DatasetItem localItem = new DatasetItem(true, persistedParquetFile.getAbsolutePath(), "PARQUET");
-                        DatasetPreparationContext prepCtx = new DatasetPreparationContext();
-                        ParquetAdapter adapter = new ParquetAdapter();
-                        List<NormalizedSample> extracted = adapter.convert(localItem, prepCtx);
-                        if (extracted != null && !extracted.isEmpty()) {
-                            long chunkExtractedBytes = 0;
-                            for (NormalizedSample s : extracted) {
-                                currentChunk.add(s);
-                                totalSamplesExtracted++;
-                                byte[] b = s.toFullText().getBytes(StandardCharsets.UTF_8);
-                                chunkExtractedBytes += b.length;
-                            }
-                            stats.addExtractedBytes(chunkExtractedBytes);
-                            System.out.printf("[HF-PARQUET-STREAM][run=%s] Successfully extracted %d samples (%d bytes) from persisted parquet file %s\n",
-                                    runTag, extracted.size(), chunkExtractedBytes, persistedParquetFile.getAbsolutePath());
-                            return true;
-                        }
-                    }
+                    activeFileIterator = new AdapterStreamIterator(persistedParquetFile, "PARQUET");
+                    activeIteratorBuffered = null;
+                    System.out.printf("[HF-PARQUET-STREAM][run=%s] Streaming persisted parquet file %s (bounded iterator)\n",
+                            runTag, persistedParquetFile.getAbsolutePath());
+                    return true;
                 }
             } catch (Exception ex) {
                 System.err.printf("[HF-PARQUET-STREAM][run=%s] Error fetching/parsing parquet file %s: %s\n",
@@ -1068,5 +1220,10 @@ public class HuggingFaceDatasetSource implements DatasetSource {
     public void close() {
         endOfStream = true;
         currentChunk.clear();
+        if (activeFileIterator instanceof Closeable) {
+            try { ((Closeable) activeFileIterator).close(); } catch (Exception ignored) {}
+        }
+        activeFileIterator = null;
+        activeIteratorBuffered = null;
     }
 }

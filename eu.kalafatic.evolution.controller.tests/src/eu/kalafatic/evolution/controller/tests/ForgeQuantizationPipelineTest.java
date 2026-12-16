@@ -34,6 +34,7 @@ public class ForgeQuantizationPipelineTest {
     public void testForgeJobWithQuantizationPipeline() throws Exception {
         ForgeJob job = new ForgeJob("quant-test-job");
         job.setSourcePaths(Collections.singletonList(datasetFile.toString()));
+        job.setAllowQualifiedWithWarnings(true);
 
         job.getModelConfig().setModelSize("NANO");
         job.getModelConfig().setHiddenSize(128);

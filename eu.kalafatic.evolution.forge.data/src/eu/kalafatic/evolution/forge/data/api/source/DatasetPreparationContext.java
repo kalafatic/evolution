@@ -19,6 +19,8 @@ public class DatasetPreparationContext {
     private DatasetSourceStats stats = new DatasetSourceStats();
     private File targetOutputFile;
     private org.json.JSONObject adaptationMetadata;
+    private eu.kalafatic.evolution.forge.data.api.service.SemanticSimilarityConfig semanticSimilarityConfig;
+    private eu.kalafatic.evolution.forge.data.api.service.SemanticEmbeddingProvider semanticEmbeddingProvider;
 
     public DatasetPreparationContext() {}
 
@@ -121,5 +123,32 @@ public class DatasetPreparationContext {
 
     public void setMinQualityScore(double minQualityScore) {
         this.minQualityScore = minQualityScore;
+    }
+
+    /**
+     * Optional semantic similarity configuration. When not explicitly set, configuration
+     * is derived from system properties (disabled by default).
+     */
+    public eu.kalafatic.evolution.forge.data.api.service.SemanticSimilarityConfig getSemanticSimilarityConfig() {
+        if (semanticSimilarityConfig == null) {
+            semanticSimilarityConfig = eu.kalafatic.evolution.forge.data.api.service.SemanticSimilarityConfig
+                    .fromSystemProperties();
+        }
+        return semanticSimilarityConfig;
+    }
+
+    public void setSemanticSimilarityConfig(
+            eu.kalafatic.evolution.forge.data.api.service.SemanticSimilarityConfig config) {
+        this.semanticSimilarityConfig = config;
+    }
+
+    /** Optional embedding provider override (default: existing ENR HTTP embedding route). */
+    public eu.kalafatic.evolution.forge.data.api.service.SemanticEmbeddingProvider getSemanticEmbeddingProvider() {
+        return semanticEmbeddingProvider;
+    }
+
+    public void setSemanticEmbeddingProvider(
+            eu.kalafatic.evolution.forge.data.api.service.SemanticEmbeddingProvider provider) {
+        this.semanticEmbeddingProvider = provider;
     }
 }

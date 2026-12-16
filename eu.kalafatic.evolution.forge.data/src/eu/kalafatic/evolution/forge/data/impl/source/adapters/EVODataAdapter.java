@@ -7,14 +7,17 @@ import eu.kalafatic.evolution.forge.data.api.source.DatasetInspection;
 import eu.kalafatic.evolution.forge.data.api.source.DatasetItem;
 import eu.kalafatic.evolution.forge.data.api.source.DatasetPreparationContext;
 import eu.kalafatic.evolution.forge.data.api.source.DatasetSourceAdapter;
+import eu.kalafatic.evolution.forge.data.api.source.StreamingDatasetSourceAdapter;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedInputStream;
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
@@ -36,7 +39,7 @@ import java.util.List;
  *       preserved 1:1; only the serialization container differs.</li>
  * </ol>
  */
-public class EVODataAdapter implements DatasetSourceAdapter {
+public class EVODataAdapter implements StreamingDatasetSourceAdapter {
 
     @Override
     public boolean supports(DatasetItem item) {
@@ -59,29 +62,50 @@ public class EVODataAdapter implements DatasetSourceAdapter {
     @Override
     public List<NormalizedSample> convert(DatasetItem item, DatasetPreparationContext context) throws Exception {
         List<NormalizedSample> samples = new ArrayList<>();
-        if (item == null || item.getPath() == null) return samples;
+        stream(item, context, samples::add);
+        return samples;
+    }
 
+    @Override
+    public void stream(DatasetItem item, DatasetPreparationContext context,
+                       java.util.function.Consumer<NormalizedSample> sink) throws Exception {
+        if (item == null || item.getPath() == null) return;
         File file = new File(item.getPath());
         if (!file.exists() || !file.isFile()) {
             context.log("[forge.dataset] [EVODataAdapter] Warning: File not found " + item.getPath());
-            return samples;
+            return;
         }
-
         if (isZipContainer(file)) {
-            context.log("[forge.dataset] Loading native .evodata ZIP archive: " + file.getName());
-            EvoDatasetArtifact artifact = EvoDatasetArtifact.load(file);
-            if (artifact != null && artifact.getSamples() != null) {
-                samples.addAll(artifact.getSamples());
-                context.log("[forge.dataset] Reused " + samples.size() + " native samples from " + file.getName());
+            context.log("[forge.dataset] Streaming native .evodata ZIP archive: " + file.getName());
+            long[] count = new long[]{0};
+            eu.kalafatic.evolution.forge.data.impl.StreamingNormalizedData stream =
+                    new eu.kalafatic.evolution.forge.data.impl.StreamingNormalizedData(file, "data.jsonl", "val_data.jsonl");
+            for (NormalizedSample s : stream) {
+                if (context.isCancelled()) break;
+                count[0]++;
+                sink.accept(s);
             }
-            return samples;
+            context.log("[forge.dataset] Streamed " + count[0] + " native samples from " + file.getName());
+            return;
         }
-
         context.log("[forge.dataset] Loading portable JSONL .evodata fixture: " + file.getName());
-        List<NormalizedSample> fixtureSamples = readPortableJsonlFixture(file, context);
-        samples.addAll(fixtureSamples);
-        context.log("[forge.dataset] Converted " + fixtureSamples.size() + " portable fixture records from " + file.getName());
-        return samples;
+        long[] count = new long[]{0};
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(
+                new BufferedInputStream(new FileInputStream(file)), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                if (context.isCancelled()) break;
+                if (line.trim().isEmpty()) continue;
+                NormalizedSample sample = parseFixtureRecord(line);
+                if (sample != null) {
+                    count[0]++;
+                    sink.accept(sample);
+                }
+            }
+        } catch (Exception e) {
+            context.log("[forge.dataset] [EVODataAdapter] Error reading portable fixture " + file.getName() + ": " + e.getMessage());
+        }
+        context.log("[forge.dataset] Converted " + count[0] + " portable fixture records from " + file.getName());
     }
 
     private boolean isZipContainer(File file) {

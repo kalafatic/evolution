@@ -133,6 +133,106 @@ public class HuggingFaceDownloader implements DataDownloader {
         throw lastException != null ? lastException : new IOException("Download failed after " + MAX_RETRIES + " attempts for " + request.getUrl());
     }
 
+
+    /**
+     * Streams a (potentially large) HTTP response body directly to {@code targetFile} rather
+     * than buffering the complete payload in JVM heap. Intended for Hugging Face parquet and
+     * repository file fallback downloads. Error responses are bounded and returned as text.
+     */
+    public DownloadResult downloadToFile(DownloadRequest request, java.io.File targetFile) throws IOException {
+        int attempt = 0;
+        IOException lastException = null;
+        while (attempt < MAX_RETRIES) {
+            attempt++;
+            try {
+                URL url = URI.create(request.getUrl()).toURL();
+                HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                conn.setInstanceFollowRedirects(true);
+                conn.setRequestMethod(request.getMethod());
+                conn.setConnectTimeout(request.getConnectTimeoutMs());
+                conn.setReadTimeout(request.getReadTimeoutMs());
+                if (request.getUserAgent() != null) conn.setRequestProperty("User-Agent", request.getUserAgent());
+                for (Map.Entry<String, String> header : request.getHeaders().entrySet()) {
+                    conn.setRequestProperty(header.getKey(), header.getValue());
+                }
+                int status = conn.getResponseCode();
+                int redirects = 0;
+                while ((status == HttpURLConnection.HTTP_MOVED_TEMP || status == HttpURLConnection.HTTP_MOVED_PERM
+                        || status == HttpURLConnection.HTTP_SEE_OTHER || status == 307 || status == 308)
+                        && redirects < 5) {
+                    redirects++;
+                    String location = conn.getHeaderField("Location");
+                    if (location == null) break;
+                    url = URI.create(location).toURL();
+                    conn = (HttpURLConnection) url.openConnection();
+                    conn.setInstanceFollowRedirects(true);
+                    conn.setRequestMethod(request.getMethod());
+                    conn.setConnectTimeout(request.getConnectTimeoutMs());
+                    conn.setReadTimeout(request.getReadTimeoutMs());
+                    if (request.getUserAgent() != null) conn.setRequestProperty("User-Agent", request.getUserAgent());
+                    for (Map.Entry<String, String> header : request.getHeaders().entrySet()) {
+                        conn.setRequestProperty(header.getKey(), header.getValue());
+                    }
+                    status = conn.getResponseCode();
+                }
+                String message = conn.getResponseMessage();
+                String contentType = conn.getContentType();
+                InputStream stream = (status >= 200 && status < 300) ? conn.getInputStream() : conn.getErrorStream();
+                if (stream == null) {
+                    throw new IOException("Failed connection to " + request.getUrl() + ". HTTP Status: " + status + " (" + message + ")");
+                }
+                if (status >= 200 && status < 300) {
+                    if (targetFile.getParentFile() != null) targetFile.getParentFile().mkdirs();
+                    long total = 0L;
+                    byte[] buf = new byte[8192];
+                    try (InputStream in = stream; java.io.OutputStream out = new java.io.BufferedOutputStream(new java.io.FileOutputStream(targetFile))) {
+                        int read;
+                        while ((read = in.read(buf)) != -1) {
+                            out.write(buf, 0, read);
+                            total += read;
+                        }
+                    }
+                    return new DownloadResult(status, message, null, (byte[]) null, null, total, contentType);
+                }
+                java.io.ByteArrayOutputStream err = new java.io.ByteArrayOutputStream();
+                try (InputStream in = stream) {
+                    byte[] buf = new byte[4096];
+                    int read;
+                    int total = 0;
+                    while ((read = in.read(buf)) != -1 && total < 1024 * 1024) {
+                        err.write(buf, 0, read);
+                        total += read;
+                    }
+                }
+                byte[] errBytes = err.toByteArray();
+                String body = new String(errBytes, StandardCharsets.UTF_8);
+                if (status == 429 || (status >= 500 && status <= 504)) {
+                    if (attempt < MAX_RETRIES) {
+                        long backoff = INITIAL_BACKOFF_MS * (1L << (attempt - 1));
+                        try { Thread.sleep(backoff); } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            throw new IOException("Download interrupted during retry backoff", ie);
+                        }
+                        continue;
+                    }
+                }
+                return new DownloadResult(status, message, body, errBytes, null, errBytes.length, contentType);
+            } catch (IOException ioe) {
+                lastException = ioe;
+                if (attempt < MAX_RETRIES && isTransientError(ioe)) {
+                    long backoff = INITIAL_BACKOFF_MS * (1L << (attempt - 1));
+                    try { Thread.sleep(backoff); } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw new IOException("Download interrupted during retry backoff", ie);
+                    }
+                } else {
+                    throw ioe;
+                }
+            }
+        }
+        throw lastException != null ? lastException : new IOException("Download failed after " + MAX_RETRIES + " attempts for " + request.getUrl());
+    }
+
     private boolean isTransientError(IOException ioe) {
         String msg = ioe.getMessage() != null ? ioe.getMessage() : "";
         if (msg.contains("HTTP 401") || msg.contains("HTTP 403") || msg.contains("HTTP 404")) {

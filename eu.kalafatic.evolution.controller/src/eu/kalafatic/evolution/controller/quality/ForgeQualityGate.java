@@ -41,8 +41,11 @@ public final class ForgeQualityGate {
     public enum State {
         TRAINING_COMPLETED,
         NUMERIC_VALIDATION_PASSED,
+        CHECKPOINT_RESTORE_VERIFIED,
+        EXPORT_RELOAD_PARITY_VERIFIED,
         GENERATION_INTEGRITY_PASSED,
         SEMANTIC_QUALITY_VERIFIED,
+        CONTEXTUAL_QUALITY_VERIFIED,
         PUBLICATION_APPROVED,
         QUALITY_NOT_VERIFIED
     }
@@ -93,6 +96,21 @@ public final class ForgeQualityGate {
             return "VERIFIED";
         }
         return isQualityFailed() ? "FAILED" : "NOT_VERIFIED";
+    }
+
+    /**
+     * Normalised final quality status required by the publication contract:
+     * QUALITY_VERIFIED, QUALITY_FAILED or QUALITY_NOT_VERIFIED. Missing evidence is never
+     * upgraded to verified.
+     */
+    public String qualityStatus() {
+        if (isPublicationApproved()) {
+            return "QUALITY_VERIFIED";
+        }
+        if (verdict == Verdict.FAILED) {
+            return "QUALITY_FAILED";
+        }
+        return "QUALITY_NOT_VERIFIED";
     }
 
     public Verdict getVerdict() {
@@ -156,47 +174,103 @@ public final class ForgeQualityGate {
                                                boolean numericalPass,
                                                Boolean generationIntegrityPassed,
                                                SemanticQualityEvaluator.SetReport semanticSet) {
+        // Legacy signature: checkpoint/export/contextual evidence is not supplied, so a
+        // publication approval can never result from this overload (missing evidence).
+        return evaluateFull(trainingCompleted, numericalPass, null, null,
+                generationIntegrityPassed, semanticSet, null);
+    }
+
+    /**
+     * Full production gate evaluation (Phase H). Every condition is independent; missing
+     * evidence (null / unverified) yields QUALITY_NOT_VERIFIED and never publication approval.
+     */
+    public static ForgeQualityGate evaluateFull(boolean trainingCompleted,
+                                                boolean numericalPass,
+                                                Boolean checkpointRestoreVerified,
+                                                Boolean exportReloadParityVerified,
+                                                Boolean generationIntegrityPassed,
+                                                SemanticQualityEvaluator.SetReport semanticSet,
+                                                Boolean contextualQualityVerified) {
         EnumSet<State> states = EnumSet.noneOf(State.class);
         List<String> reasons = new ArrayList<>();
 
-        if (trainingCompleted) {
-            states.add(State.TRAINING_COMPLETED);
-        } else {
+        if (!trainingCompleted) {
             reasons.add("training did not complete with finite metrics");
             return new ForgeQualityGate(states, Verdict.ERROR, reasons);
         }
+        states.add(State.TRAINING_COMPLETED);
+
+        boolean failed = false;
         if (!numericalPass) {
+            failed = true;
             reasons.add("numerical validation failed: final loss did not beat the baseline");
         } else {
             states.add(State.NUMERIC_VALIDATION_PASSED);
         }
+
+        boolean missing = false;
+        // Export/reload parity
+        if (exportReloadParityVerified == null) {
+            missing = true;
+            reasons.add("export/reload parity was not verified");
+        } else if (exportReloadParityVerified) {
+            states.add(State.EXPORT_RELOAD_PARITY_VERIFIED);
+        } else {
+            failed = true;
+            reasons.add("export/reload parity verification failed");
+        }
+        // Checkpoint restore verification
+        if (checkpointRestoreVerified == null) {
+            missing = true;
+            reasons.add("checkpoint restore was not verified");
+        } else if (checkpointRestoreVerified) {
+            states.add(State.CHECKPOINT_RESTORE_VERIFIED);
+        } else {
+            failed = true;
+            reasons.add("checkpoint restore verification failed");
+        }
+        // Generation integrity
         if (generationIntegrityPassed == null) {
+            missing = true;
             reasons.add("generation validation was not performed");
         } else if (generationIntegrityPassed) {
             states.add(State.GENERATION_INTEGRITY_PASSED);
         } else {
+            failed = true;
             reasons.add("generation integrity validation failed (empty/invalid/degenerate output)");
         }
-
+        // Semantic quality
         boolean semanticVerified = semanticSet != null
                 && semanticSet.status == SemanticQualityEvaluator.Status.VERIFIED;
         if (semanticVerified) {
             states.add(State.SEMANTIC_QUALITY_VERIFIED);
         } else if (semanticSet != null && semanticSet.status == SemanticQualityEvaluator.Status.FAILED) {
+            failed = true;
             reasons.add("semantic quality failed: " + String.join("; ", semanticSet.reasons));
         } else {
-            states.add(State.QUALITY_NOT_VERIFIED);
+            missing = true;
             reasons.add("semantic quality was not verified against held-out references");
+        }
+        // Contextual quality
+        if (contextualQualityVerified == null) {
+            missing = true;
+            reasons.add("contextual quality was not verified");
+        } else if (contextualQualityVerified) {
+            states.add(State.CONTEXTUAL_QUALITY_VERIFIED);
+        } else {
+            failed = true;
+            reasons.add("contextual quality verification failed");
         }
 
         Verdict verdict;
-        if (!numericalPass || Boolean.FALSE.equals(generationIntegrityPassed)
-                || (semanticSet != null && semanticSet.status == SemanticQualityEvaluator.Status.FAILED)) {
+        if (failed) {
             verdict = Verdict.FAILED;
         } else if (generationIntegrityPassed == null) {
             verdict = Verdict.NOT_VALIDATED;
-        } else if (!semanticVerified) {
+            states.add(State.QUALITY_NOT_VERIFIED);
+        } else if (missing) {
             verdict = Verdict.QUALITY_NOT_VERIFIED;
+            states.add(State.QUALITY_NOT_VERIFIED);
         } else {
             verdict = Verdict.PASS;
             states.add(State.PUBLICATION_APPROVED);

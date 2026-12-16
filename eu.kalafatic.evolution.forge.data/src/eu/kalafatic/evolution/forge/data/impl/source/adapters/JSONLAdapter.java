@@ -7,6 +7,7 @@ import eu.kalafatic.evolution.forge.data.api.source.DatasetInspection;
 import eu.kalafatic.evolution.forge.data.api.source.DatasetItem;
 import eu.kalafatic.evolution.forge.data.api.source.DatasetPreparationContext;
 import eu.kalafatic.evolution.forge.data.api.source.DatasetSourceAdapter;
+import eu.kalafatic.evolution.forge.data.api.source.StreamingDatasetSourceAdapter;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -25,7 +26,7 @@ import java.util.zip.GZIPInputStream;
  * Universal streaming adapter for JSONL / JSONL.GZ dataset files.
  * Schema-tolerant with fallback support for arbitrary JSON schemas.
  */
-public class JSONLAdapter implements DatasetSourceAdapter {
+public class JSONLAdapter implements StreamingDatasetSourceAdapter {
 
     @Override
     public boolean supports(DatasetItem item) {
@@ -56,39 +57,31 @@ public class JSONLAdapter implements DatasetSourceAdapter {
     @Override
     public List<NormalizedSample> convert(DatasetItem item, DatasetPreparationContext context) throws Exception {
         List<NormalizedSample> samples = new ArrayList<>();
-        if (item == null || item.getPath() == null) return samples;
+        stream(item, context, samples::add);
+        return samples;
+    }
 
+    @Override
+    public void stream(DatasetItem item, DatasetPreparationContext context,
+                       java.util.function.Consumer<NormalizedSample> sink) throws Exception {
+        if (item == null || item.getPath() == null) return;
         File file = new File(item.getPath());
         if (!file.exists() || !file.isFile()) {
             context.log("[forge.dataset] [JSONLAdapter] File not found: " + item.getPath());
-            return samples;
+            return;
         }
-
         context.log("[forge.dataset] Preparing source JSONL: " + file.getName());
-
-        int linesCount = 0;
-        int emptyLinesCount = 0;
-        int validJsonCount = 0;
-        int invalidJsonCount = 0;
-        int rejectedConversationCount = 0;
-        int unsupportedStructureCount = 0;
-
+        int linesCount = 0, emptyLinesCount = 0, validJsonCount = 0, invalidJsonCount = 0;
+        int rejectedConversationCount = 0, unsupportedStructureCount = 0, accepted = 0;
         InputStream fis = new FileInputStream(file);
-        if (file.getName().endsWith(".gz")) {
-            fis = new GZIPInputStream(fis);
-        }
-
+        if (file.getName().endsWith(".gz")) fis = new GZIPInputStream(fis);
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(fis, StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
                 if (context != null && context.isCancelled()) break;
                 linesCount++;
                 String trimmed = line.trim();
-                if (trimmed.isEmpty()) {
-                    emptyLinesCount++;
-                    continue;
-                }
-
+                if (trimmed.isEmpty()) { emptyLinesCount++; continue; }
                 JSONObject json;
                 try {
                     json = new JSONObject(trimmed);
@@ -97,27 +90,24 @@ public class JSONLAdapter implements DatasetSourceAdapter {
                     invalidJsonCount++;
                     continue;
                 }
-
                 NormalizedSample sample = parseJsonObject(json, file.getName(), linesCount);
                 if (sample != null) {
-                    samples.add(sample);
+                    AdapterSupport.applyCommon(sample, file, "jsonl", "application/x-ndjson", 1.0, "line " + linesCount);
+                    eu.kalafatic.evolution.forge.data.api.CanonicalSampleMetadata.addTransformation(sample, "jsonl-parse");
+                    accepted++;
+                    sink.accept(sample);
+                } else if (json.has("text") && json.optString("text", "").contains("<|im_start|>")) {
+                    rejectedConversationCount++;
                 } else {
-                    if (json.has("text") && json.optString("text", "").contains("<|im_start|>")) {
-                        rejectedConversationCount++;
-                    } else {
-                        unsupportedStructureCount++;
-                    }
+                    unsupportedStructureCount++;
                 }
             }
         }
-
         if (context != null) {
             context.log(String.format(
                 "[forge.dataset] JSONL Read lines: %d (empty: %d), Valid JSON: %d, Invalid JSON: %d, Invalid conversations: %d, Unsupported structures: %d, Accepted samples: %d",
-                linesCount, emptyLinesCount, validJsonCount, invalidJsonCount, rejectedConversationCount, unsupportedStructureCount, samples.size()
-            ));
+                linesCount, emptyLinesCount, validJsonCount, invalidJsonCount, rejectedConversationCount, unsupportedStructureCount, accepted));
         }
-        return samples;
     }
 
     public static NormalizedSample parseJsonObject(JSONObject json, String sourceName) {
@@ -125,6 +115,24 @@ public class JSONLAdapter implements DatasetSourceAdapter {
     }
 
     public static NormalizedSample parseJsonObject(JSONObject json, String sourceName, long lineIndex) {
+        NormalizedSample sample = parseJsonObjectCore(json, sourceName, lineIndex);
+        if (sample != null && json != null) {
+            if (json.has("id") && !json.isNull("id")) {
+                String id = json.optString("id", null);
+                if (id != null && !id.trim().isEmpty()) sample.setId(id);
+            }
+            if (json.has("language") && !json.isNull("language")) sample.setLanguage(json.optString("language", "en"));
+            if (json.has("category") && !json.isNull("category")) sample.setCategory(json.optString("category", ""));
+            if (json.has("qualityScore")) sample.setQualityScore(json.optDouble("qualityScore", 1.0));
+            JSONObject meta = json.optJSONObject("metadata");
+            if (meta != null) {
+                for (Object k : meta.keySet()) sample.getMetadata().put(String.valueOf(k), meta.opt(String.valueOf(k)));
+            }
+        }
+        return sample;
+    }
+
+    private static NormalizedSample parseJsonObjectCore(JSONObject json, String sourceName, long lineIndex) {
         if (json == null) return null;
 
         String recordId = json.optString("conversationId", json.optString("id", null));

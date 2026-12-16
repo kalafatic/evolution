@@ -21,6 +21,8 @@ public class TrainingDataAcquisitionRequest {
     private final java.util.concurrent.atomic.AtomicBoolean cancellationFlag = new java.util.concurrent.atomic.AtomicBoolean(false);
     private boolean allowAmplification = true;
     private double amplificationMinCoveragePercent = 30.0;
+    private java.io.File outputDirectory;
+    private java.io.File targetArtifactFile;
 
     public TrainingDataAcquisitionRequest() {}
 
@@ -134,6 +136,22 @@ public class TrainingDataAcquisitionRequest {
 
     public TrainingDataAcquisitionRequest setRunId(String runId) {
         this.runId = runId;
+        return this;
+    }
+
+    /** Optional output directory for canonical preparation artifacts. */
+    public java.io.File getOutputDirectory() { return outputDirectory; }
+
+    public TrainingDataAcquisitionRequest setOutputDirectory(java.io.File outputDirectory) {
+        this.outputDirectory = outputDirectory;
+        return this;
+    }
+
+    /** Optional canonical .evodata output path written by the streaming preparation pipeline. */
+    public java.io.File getTargetArtifactFile() { return targetArtifactFile; }
+
+    public TrainingDataAcquisitionRequest setTargetArtifactFile(java.io.File targetArtifactFile) {
+        this.targetArtifactFile = targetArtifactFile;
         return this;
     }
 }

@@ -90,6 +90,10 @@ public class SelfEvoForgingServiceImpl implements SelfEvoForgingService {
                     }
                 }
                 job.setRequestedMinimumUsableBytes(minBytes);
+                // Explicit Forge admission policy: warnings are never accepted unless the
+                // persisted Forge settings explicitly opt in.
+                job.setAllowQualifiedWithWarnings(
+                        uiState.optBoolean("datasetAllowQualifiedWithWarnings", false));
 
                 // Populate objective
                 String objStr = uiState.optString("objective", "AUTO").toUpperCase();

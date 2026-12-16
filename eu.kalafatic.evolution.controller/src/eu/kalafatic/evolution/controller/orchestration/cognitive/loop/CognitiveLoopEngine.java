@@ -10,6 +10,8 @@ import java.util.Map;
 import org.json.JSONObject;
 
 import eu.kalafatic.evolution.controller.kernel.AuthorityEngine;
+import eu.kalafatic.evolution.controller.kernel.EvolutionProfile;
+import eu.kalafatic.evolution.controller.orchestration.cognitive.CapabilityType;
 import eu.kalafatic.evolution.controller.kernel.DefaultAuthorityEngine;
 import eu.kalafatic.evolution.controller.log.Log;
 import eu.kalafatic.evolution.controller.orchestration.AiService;
@@ -67,6 +69,57 @@ public class CognitiveLoopEngine implements ICognitiveLoop {
         long startTime = System.currentTimeMillis();
         String sessionId = session != null ? session.getSessionId() : (taskContext != null ? taskContext.getSessionId() : "CognitiveSession");
         RuntimeEventBus eventBus = session != null ? session.getEventBus() : null;
+
+        // Generic control loops may be started with a bare TaskContext (e.g. headless
+        // dataset acquisition) that has no EvolutionProfile yet. Authority validation and
+        // DecisionResolver require an explicit profile; initialize the safe non-repository
+        // CHAT profile when the caller did not configure one, rather than failing with an
+        // invariant violation before the first action.
+        if (taskContext != null && taskContext.getOrchestrationState() != null
+                && taskContext.getExecutionProfile() == null) {
+            taskContext.getOrchestrationState().setExecutionProfile(
+                    EvolutionProfile.create(CapabilityType.CHAT, 1));
+        }
+
+        // Ensure the session has its authoritative IterationManager before capabilities or
+        // Darwin escalation execute. Previously it was only created lazily on Darwin
+        // escalation, so a headless loop that ended on a tool path left the session with a
+        // null manager (breaking the session auto-initialization contract).
+        if (session != null && taskContext != null && session.getIterationManager() == null) {
+            try {
+                String prompt = goal != null && goal.getDescription() != null
+                        ? goal.getDescription() : "Cognitive Loop Execution";
+                IterationManager autoManager = eu.kalafatic.evolution.controller.orchestration.KernelFactory
+                        .create(prompt, taskContext, session);
+                if (autoManager != null) {
+                    session.setIterationManager(autoManager);
+                }
+            } catch (Exception e) {
+                // Headless execution may have no LLM provider configured for intent
+                // analysis. KernelFactory requires a mode to construct the manager;
+                // retry with an explicit analysis-only routing hint so the session still
+                // gets its authoritative IterationManager without invoking an LLM.
+                boolean hadAnalysisOnly = taskContext.getMetadata().containsKey("analysisOnly");
+                Object previous = taskContext.getMetadata().get("analysisOnly");
+                try {
+                    taskContext.getMetadata().put("analysisOnly", Boolean.TRUE);
+                    String prompt = goal != null && goal.getDescription() != null
+                            ? goal.getDescription() : "Cognitive Loop Execution";
+                    IterationManager fallbackManager = eu.kalafatic.evolution.controller.orchestration.KernelFactory
+                            .create(prompt, taskContext, session);
+                    if (fallbackManager != null) {
+                        session.setIterationManager(fallbackManager);
+                    }
+                } catch (Exception fallbackError) {
+                    logTrace(taskContext, null, sessionId,
+                            "[COGNITIVE] IterationManager auto-initialization deferred: " + e.getMessage()
+                                    + " (fallback: " + fallbackError.getMessage() + ")");
+                } finally {
+                    if (hadAnalysisOnly) taskContext.getMetadata().put("analysisOnly", previous);
+                    else taskContext.getMetadata().remove("analysisOnly");
+                }
+            }
+        }
 
         WorldState worldState = new WorldState(sessionId);
         List<CognitiveObservation> observations = Collections.synchronizedList(new ArrayList<>());

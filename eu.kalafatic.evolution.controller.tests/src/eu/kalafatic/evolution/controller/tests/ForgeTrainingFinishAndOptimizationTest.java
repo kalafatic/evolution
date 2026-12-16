@@ -184,11 +184,16 @@ public class ForgeTrainingFinishAndOptimizationTest {
         Path projectPath = tempFolder.newFolder("project").toPath();
         // A real training corpus: the forge pipeline must not train on its own
         // dist/ artifacts, so the test provides explicit source text.
-        java.nio.file.Files.writeString(projectPath.resolve("corpus.txt"),
-                "The evolution genome platform trains local models on prepared datasets and exports them. " + 
-                "Training checkpoints preserve optimizer state for resumption across sessions. ".repeat(30));
+        StringBuilder corpus = new StringBuilder();
+        for (int i = 0; i < 30; i++) {
+            corpus.append("The evolution genome platform trains local models for run ").append(i)
+                    .append(" on prepared datasets and exports them. Training checkpoints preserve optimizer state for unique record ")
+                    .append(i).append(" across sessions with measured value ").append(401 + i * 19).append(". ");
+        }
+        java.nio.file.Files.writeString(projectPath.resolve("corpus.txt"), corpus.toString());
 
         ForgeJob job = new ForgeJob("test-job-early-stop");
+        job.setAllowQualifiedWithWarnings(true);
         job.getSourcePaths().add(projectPath.toString());
         job.getTrainingConfig().setEpochs(100);
         // Deterministic small model so the full job executes in seconds on CPU;

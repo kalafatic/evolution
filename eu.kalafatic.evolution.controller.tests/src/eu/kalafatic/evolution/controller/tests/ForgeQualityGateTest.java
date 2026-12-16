@@ -74,9 +74,11 @@ public class ForgeQualityGateTest {
         assertEquals(eu.kalafatic.evolution.controller.quality.SemanticQualityEvaluator.Status.VERIFIED,
                 verified.status);
 
-        ForgeQualityGate gate = ForgeQualityGate.evaluateSet(true, true, Boolean.TRUE, verified);
+        ForgeQualityGate gate = ForgeQualityGate.evaluateFull(true, true, Boolean.TRUE, Boolean.TRUE,
+                Boolean.TRUE, verified, Boolean.TRUE);
         assertEquals("all stages verified must approve publication",
                 ForgeQualityGate.Verdict.PASS, gate.getVerdict());
+        assertEquals("QUALITY_VERIFIED", gate.qualityStatus());
         assertTrue(gate.isPublicationApproved());
         assertTrue(gate.passed(ForgeQualityGate.State.SEMANTIC_QUALITY_VERIFIED));
         assertTrue(gate.passed(ForgeQualityGate.State.PUBLICATION_APPROVED));
@@ -137,8 +139,40 @@ public class ForgeQualityGateTest {
                         java.util.Arrays.asList(
                                 "A transformer model learns patterns from text by using attention over the input sequence.",
                                 "Attention lets the model weigh earlier tokens when it predicts the next token."));
-        ForgeQualityGate verified = ForgeQualityGate.evaluateSet(true, true, Boolean.TRUE, verifiedSet);
+        ForgeQualityGate verified = ForgeQualityGate.evaluateFull(true, true, Boolean.TRUE, Boolean.TRUE,
+                Boolean.TRUE, verifiedSet, Boolean.TRUE);
         assertEquals("VERIFIED", verified.summaryLabel());
+    }
+
+    @Test
+    public void missingCheckpointOrContextualEvidenceBlocksPublication() {
+        java.util.List<String> generated = java.util.Arrays.asList(
+                "A transformer model predicts the next token by attending to earlier tokens in the sequence.",
+                "Attention lets the model weigh earlier tokens when it predicts the next token.");
+        java.util.List<String> references = java.util.Arrays.asList(
+                "A transformer model learns patterns from text by using attention over the input sequence.",
+                "Attention lets the model weigh earlier tokens when it predicts the next token.");
+        eu.kalafatic.evolution.controller.quality.SemanticQualityEvaluator.SetReport verified =
+                eu.kalafatic.evolution.controller.quality.SemanticQualityEvaluator.evaluateSet(generated, references);
+
+        ForgeQualityGate missingCheckpoint = ForgeQualityGate.evaluateFull(true, true, null, Boolean.TRUE,
+                Boolean.TRUE, verified, Boolean.TRUE);
+        assertEquals(ForgeQualityGate.Verdict.QUALITY_NOT_VERIFIED, missingCheckpoint.getVerdict());
+        assertEquals("QUALITY_NOT_VERIFIED", missingCheckpoint.qualityStatus());
+        assertFalse(missingCheckpoint.isPublicationApproved());
+        assertTrue(missingCheckpoint.passed(ForgeQualityGate.State.QUALITY_NOT_VERIFIED));
+        assertFalse(missingCheckpoint.passed(ForgeQualityGate.State.CHECKPOINT_RESTORE_VERIFIED));
+
+        ForgeQualityGate missingContextual = ForgeQualityGate.evaluateFull(true, true, Boolean.TRUE, Boolean.TRUE,
+                Boolean.TRUE, verified, null);
+        assertEquals(ForgeQualityGate.Verdict.QUALITY_NOT_VERIFIED, missingContextual.getVerdict());
+        assertFalse(missingContextual.isPublicationApproved());
+
+        ForgeQualityGate failedContextual = ForgeQualityGate.evaluateFull(true, true, Boolean.TRUE, Boolean.TRUE,
+                Boolean.TRUE, verified, Boolean.FALSE);
+        assertEquals(ForgeQualityGate.Verdict.FAILED, failedContextual.getVerdict());
+        assertEquals("QUALITY_FAILED", failedContextual.qualityStatus());
+        assertFalse(failedContextual.isPublicationApproved());
     }
 
     @Test
