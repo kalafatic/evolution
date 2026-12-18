@@ -1,5 +1,7 @@
 package eu.kalafatic.evolution.forge.data.api.service;
 
+import org.json.JSONObject;
+
 import java.util.List;
 
 /**
@@ -20,4 +22,15 @@ public interface SemanticEmbeddingProvider {
      * embeddings.
      */
     List<float[]> embed(List<String> texts) throws Exception;
+
+    /**
+     * Machine-readable provenance/statistics for the provider (endpoint, model, dimension,
+     * request/failure/retry counts). Implementations should not expose credentials.
+     */
+    default JSONObject provenance() {
+        JSONObject o = new JSONObject();
+        o.put("method", method());
+        o.put("model", modelId());
+        return o;
+    }
 }

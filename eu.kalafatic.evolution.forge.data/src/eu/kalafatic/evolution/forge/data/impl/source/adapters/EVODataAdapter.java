@@ -78,12 +78,20 @@ public class EVODataAdapter implements StreamingDatasetSourceAdapter {
         if (isZipContainer(file)) {
             context.log("[forge.dataset] Streaming native .evodata ZIP archive: " + file.getName());
             long[] count = new long[]{0};
-            eu.kalafatic.evolution.forge.data.impl.StreamingNormalizedData stream =
-                    new eu.kalafatic.evolution.forge.data.impl.StreamingNormalizedData(file, "data.jsonl", "val_data.jsonl");
-            for (NormalizedSample s : stream) {
-                if (context.isCancelled()) break;
-                count[0]++;
-                sink.accept(s);
+            // Stream declared entries separately so the artifact's official train/validation
+            // partitions are preserved as source partition provenance.
+            String[][] entries = new String[][]{{"data.jsonl", "training"}, {"val_data.jsonl", "validation"}};
+            for (String[] entry : entries) {
+                eu.kalafatic.evolution.forge.data.impl.StreamingNormalizedData stream =
+                        new eu.kalafatic.evolution.forge.data.impl.StreamingNormalizedData(file, entry[0]);
+                for (NormalizedSample s : stream) {
+                    if (context.isCancelled()) break;
+                    s.getMetadata().put(
+                            eu.kalafatic.evolution.forge.data.api.CanonicalSampleMetadata.SOURCE_SPLIT, entry[1]);
+                    s.getMetadata().put("partition", entry[1]);
+                    count[0]++;
+                    sink.accept(s);
+                }
             }
             context.log("[forge.dataset] Streamed " + count[0] + " native samples from " + file.getName());
             return;
@@ -164,6 +172,8 @@ public class EVODataAdapter implements StreamingDatasetSourceAdapter {
         sample.setResponse(parts[1]);
 
         JSONObject metadata = obj.optJSONObject("metadata");
+        String topLevelSplit = obj.has("split") ? obj.optString("split", null)
+                : (obj.has("sourceSplit") ? obj.optString("sourceSplit", null) : null);
         String sourceId = obj.optString("sourceId", null);
         String source = obj.optString("source", "forge-portable-fixture");
         String documentId = obj.optString("documentId", null);
@@ -192,6 +202,7 @@ public class EVODataAdapter implements StreamingDatasetSourceAdapter {
             }
             if (split != null && !split.isEmpty()) {
                 sample.getMetadata().put("split", split);
+                eu.kalafatic.evolution.forge.data.api.CanonicalSampleMetadata.applySourceSplit(sample, split);
             }
             if (tags != null) {
                 List<String> tagList = new ArrayList<>();
@@ -211,6 +222,10 @@ public class EVODataAdapter implements StreamingDatasetSourceAdapter {
             sample.getMetadata().put("timestamp", timestamp);
         }
         sample.getMetadata().put("recordType", recordType);
+        if (topLevelSplit != null && !topLevelSplit.isEmpty()) {
+            sample.getMetadata().put("split", topLevelSplit);
+            eu.kalafatic.evolution.forge.data.api.CanonicalSampleMetadata.applySourceSplit(sample, topLevelSplit);
+        }
 
         sample.recalculateCountsAndHash();
         return sample;

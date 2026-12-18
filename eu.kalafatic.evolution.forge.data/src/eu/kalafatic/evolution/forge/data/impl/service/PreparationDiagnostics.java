@@ -1,5 +1,6 @@
 package eu.kalafatic.evolution.forge.data.impl.service;
 
+import eu.kalafatic.evolution.forge.data.api.NormalizedMessage;
 import eu.kalafatic.evolution.forge.data.api.NormalizedSample;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -29,6 +30,13 @@ public final class PreparationDiagnostics {
 
     private PreparationDiagnostics() {}
 
+    /**
+     * Version of the conservative meaning-preserving cleaning pipeline. Persisted in the
+     * preparation diagnostics ({@code cleaning.version}) and included in the preparation
+     * cache key so artifacts produced by an older pipeline are never silently reused.
+     */
+    public static final String CLEANING_PIPELINE_VERSION = "conservative-clean-1";
+
     /** Function words used to form structural template skeletons. */
     private static final Set<String> TEMPLATE_ANCHORS = new HashSet<>(Arrays.asList(
             "a", "an", "the", "this", "that", "these", "those", "is", "are", "was", "were",
@@ -36,11 +44,10 @@ public final class PreparationDiagnostics {
             "we", "you", "our", "your", "it", "its", "will", "can", "have", "has", "be", "by",
             "from", "as", "about", "called", "today", "hello", "welcome", "example", "step"));
 
-    /** Low-quality detection result. */
+    /** Low-quality detection result (genuine defects only; short useful content is preserved). */
     public static String lowQualityReason(String text) {
         if (text == null || text.trim().isEmpty()) return "empty text";
         String trimmed = text.trim();
-        if (trimmed.length() < 3) return "too short";
         int replacement = 0, control = 0;
         int len = trimmed.length();
         for (int i = 0; i < len; i++) {
@@ -50,6 +57,204 @@ public final class PreparationDiagnostics {
         }
         if (replacement * 100 > len * 2) return "replacement-character flood";
         if (control * 100 > len * 2) return "binary/control-character content";
+        String repeat = pathologicalRepeatReason(trimmed);
+        if (repeat != null) return repeat;
+        return null;
+    }
+
+    /**
+     * Detects extreme accidental single-character runs. Small runs (under 200 characters)
+     * are always preserved because they are common in legitimate text, tables, markup and
+     * source code. A run is treated as corruption only when it is both long and dominant
+     * in the record, or pathologically long regardless of document length.
+     */
+    public static String pathologicalRepeatReason(String text) {
+        if (text == null || text.length() < 200) return null;
+        int len = text.length();
+        int run = 1;
+        char prev = text.charAt(0);
+        for (int i = 1; i < len; i++) {
+            char c = text.charAt(i);
+            if (c == prev) {
+                run++;
+            } else {
+                if (isPathologicalRun(prev, run, len)) return "repeated-character corruption";
+                prev = c;
+                run = 1;
+            }
+        }
+        if (isPathologicalRun(prev, run, len)) return "repeated-character corruption";
+        return null;
+    }
+
+    private static boolean isPathologicalRun(char c, int run, int textLen) {
+        if (run < 200 || Character.isWhitespace(c)) return false;
+        return run >= 2000 || run * 4L >= (long) textLen;
+    }
+
+    /** Result of conservative record cleaning: repaired text or an explicit rejection reason. */
+    public static final class CleanResult {
+        public final boolean changed;
+        public final String rejectReason;
+
+        CleanResult(boolean changed, String rejectReason) {
+            this.changed = changed;
+            this.rejectReason = rejectReason;
+        }
+    }
+
+    /**
+     * Conservatively cleans a record in place without destroying meaningful content:
+     * normalizes line endings, strips non-printable control characters (except newline/tab),
+     * removes low-density U+FFFD replacement characters, preserves punctuation, accents,
+     * Unicode, math, code and markup, and rejects records whose corruption ratio exceeds the
+     * safe threshold or that contain pathological repeated-character corruption.
+     */
+    public static CleanResult cleanSample(NormalizedSample sample) {
+        if (sample == null) return new CleanResult(false, "empty sample");
+        boolean[] changed = new boolean[]{false};
+
+        String instruction = sample.getInstruction();
+        if (instruction != null) {
+            CleanedField cf = cleanField(instruction);
+            if (cf.rejectReason != null) return new CleanResult(changed[0], cf.rejectReason);
+            if (cf.changed) { sample.setInstruction(cf.text); changed[0] = true; }
+        }
+        String response = sample.getResponse();
+        if (response != null) {
+            CleanedField cf = cleanField(response);
+            if (cf.rejectReason != null) return new CleanResult(changed[0], cf.rejectReason);
+            if (cf.changed) { sample.setResponse(cf.text); changed[0] = true; }
+        }
+        String text = sample.getText();
+        if (text != null) {
+            CleanedField cf = cleanField(text);
+            if (cf.rejectReason != null) return new CleanResult(changed[0], cf.rejectReason);
+            if (cf.changed) { sample.setText(cf.text); changed[0] = true; }
+        }
+        if (sample.getConversationMessages() != null && !sample.getConversationMessages().isEmpty()) {
+            for (NormalizedMessage msg : sample.getConversationMessages()) {
+                if (msg == null || msg.getText() == null) continue;
+                CleanedField cf = cleanField(msg.getText());
+                if (cf.rejectReason != null) return new CleanResult(changed[0], cf.rejectReason);
+                if (cf.changed) { msg.setText(cf.text); changed[0] = true; }
+                if (cf.text.trim().isEmpty()) {
+                    return new CleanResult(changed[0], "malformed conversation (empty message after cleaning)");
+                }
+            }
+        }
+        if (sample.getMessages() != null && !sample.getMessages().isEmpty()) {
+            for (NormalizedSample.Message msg : sample.getMessages()) {
+                if (msg == null || msg.getContent() == null) continue;
+                CleanedField cf = cleanField(msg.getContent());
+                if (cf.rejectReason != null) return new CleanResult(changed[0], cf.rejectReason);
+                if (cf.changed) { msg.setContent(cf.text); changed[0] = true; }
+                if (cf.text.trim().isEmpty()) {
+                    return new CleanResult(changed[0], "malformed conversation (empty message after cleaning)");
+                }
+            }
+        }
+        if (changed[0]) {
+            sample.recalculateCountsAndHash();
+            eu.kalafatic.evolution.forge.data.api.CanonicalSampleMetadata.addTransformation(
+                    sample, "conservative-cleaning");
+        }
+        String full = sample.toFullText();
+        String repeat = pathologicalRepeatReason(full);
+        if (repeat != null) return new CleanResult(changed[0], repeat);
+        if (full == null || full.trim().isEmpty()) {
+            return new CleanResult(changed[0], "empty text");
+        }
+        return new CleanResult(changed[0], null);
+    }
+
+    private static final class CleanedField {
+        final String text;
+        final boolean changed;
+        final String rejectReason;
+
+        CleanedField(String text, boolean changed, String rejectReason) {
+            this.text = text;
+            this.changed = changed;
+            this.rejectReason = rejectReason;
+        }
+    }
+
+    private static CleanedField cleanField(String raw) {
+        if (raw == null) return new CleanedField(null, false, null);
+        String normalized = raw.replace("\r\n", "\n").replace('\r', '\n');
+        String nfc = java.text.Normalizer.normalize(normalized, java.text.Normalizer.Form.NFC);
+        boolean unicodeChanged = !nfc.equals(normalized);
+        normalized = nfc;
+        int len = normalized.length();
+        int replacement = 0, control = 0;
+        for (int i = 0; i < len; i++) {
+            char c = normalized.charAt(i);
+            if (c == '\uFFFD') replacement++;
+            else if (Character.isISOControl(c) && c != '\n' && c != '\t') control++;
+        }
+        if (len > 0 && (replacement + control) * 100L > (long) len * 2L) {
+            if (replacement * 100L > (long) len * 2L) {
+                return new CleanedField(raw, false, "replacement-character flood");
+            }
+            return new CleanedField(raw, false, "binary/control-character content");
+        }
+        boolean changed = unicodeChanged;
+        StringBuilder sb = new StringBuilder(len);
+        for (int i = 0; i < len; i++) {
+            char c = normalized.charAt(i);
+            if (c == '\uFFFD' || (Character.isISOControl(c) && c != '\n' && c != '\t')) {
+                changed = true;
+                continue;
+            }
+            sb.append(c);
+        }
+        if (!changed && normalized.equals(raw)) {
+            return new CleanedField(raw, false, null);
+        }
+        return new CleanedField(sb.toString(), true, null);
+    }
+
+    /**
+     * Resolves the official source split label for a sample without guessing from arbitrary
+     * absolute directories. Explicit metadata labels take precedence; otherwise the filename
+     * (and archive-relative location when present) is inspected for recognized split tokens.
+     */
+    public static String sourceSplitOf(NormalizedSample sample) {
+        if (sample == null) return null;
+        Map<String, Object> meta = sample.getMetadata();
+        for (String key : new String[]{"sourceSplit", "split"}) {
+            Object v = meta.get(key);
+            if (v != null) {
+                String normalized = eu.kalafatic.evolution.forge.data.api.CanonicalSampleMetadata
+                        .normalizeSplitLabel(String.valueOf(v));
+                if (normalized != null) return normalized;
+            }
+        }
+        if (Boolean.TRUE.equals(meta.get(
+                eu.kalafatic.evolution.forge.data.api.CanonicalSampleMetadata.SPLIT_INFERENCE_SUPPRESSED))) {
+            return null;
+        }
+        Object location = meta.get("sourceLocation");
+        if (location != null) {
+            String inferred = eu.kalafatic.evolution.forge.data.api.CanonicalSampleMetadata
+                    .inferSplitFromPath(String.valueOf(location));
+            if (inferred != null) return inferred;
+        }
+        Object sourcePath = meta.get("sourcePath");
+        if (sourcePath != null) {
+            String p = String.valueOf(sourcePath);
+            int slash = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'));
+            String fileName = slash >= 0 ? p.substring(slash + 1) : p;
+            String inferred = eu.kalafatic.evolution.forge.data.api.CanonicalSampleMetadata
+                    .inferSplitFromPath(fileName);
+            if (inferred != null) return inferred;
+        }
+        if (sample.getSource() != null) {
+            String inferred = eu.kalafatic.evolution.forge.data.api.CanonicalSampleMetadata
+                    .inferSplitFromPath(sample.getSource());
+            if (inferred != null) return inferred;
+        }
         return null;
     }
 

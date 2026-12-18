@@ -101,7 +101,16 @@ public class FolderAdapter implements StreamingDatasetSourceAdapter {
             File file = path.toFile();
             DatasetItem probe = new DatasetItem(true, file.getAbsolutePath(), "FILE");
             DatasetSourceAdapter adapter = registry != null ? registry.findAdapter(probe) : null;
-            if (adapter != null && !(adapter instanceof FolderAdapter) && adapter.inspect(probe).isSupported()) {
+            boolean supported = false;
+            if (adapter != null && !(adapter instanceof FolderAdapter)) {
+                try {
+                    supported = adapter.inspect(probe).isSupported();
+                } catch (Exception ex) {
+                    context.log("[forge.dataset] [FolderAdapter] Inspection failed for " + file.getAbsolutePath()
+                            + ": " + ex.getMessage());
+                }
+            }
+            if (supported) {
                 dataFiles.add(path);
             } else {
                 if (adapter != null && adapter.getClass().getSimpleName().equals("LegacyOfficeAdapter")) {
@@ -110,15 +119,39 @@ public class FolderAdapter implements StreamingDatasetSourceAdapter {
                 metadataCount++;
             }
         }
-        context.log(String.format("[FORGE-DISCOVERY] source=%s detectedStructure=DATASET_CONTAINER files=%d dataFiles=%d unsupportedOrMetadata=%d",
-                folder.getAbsolutePath(), allFiles.size(), dataFiles.size(), metadataCount));
+        // Determine whether this folder actually contains a validation partition
+        // counterpart. A single file named train.txt in an otherwise mixed corpus is not
+        // enough to suppress deterministic validation holdout; an explicit validation-tagged
+        // file/folder (with optional matching training partition) is always preserved.
+        final boolean[] folderHasOfficialValidation = new boolean[]{false};
+        for (Path p : dataFiles) {
+            try {
+                String rel = folder.toPath().toAbsolutePath().normalize()
+                        .relativize(p.toAbsolutePath().normalize()).toString();
+                if ("validation".equals(eu.kalafatic.evolution.forge.data.api.CanonicalSampleMetadata
+                        .inferSplitFromPath(rel))) {
+                    folderHasOfficialValidation[0] = true;
+                    break;
+                }
+            } catch (Exception ignored) {}
+        }
+        context.log(String.format("[FORGE-DISCOVERY] source=%s detectedStructure=DATASET_CONTAINER files=%d dataFiles=%d unsupportedOrMetadata=%d officialValidationPartition=%b",
+                folder.getAbsolutePath(), allFiles.size(), dataFiles.size(), metadataCount, folderHasOfficialValidation[0]));
         for (Path filePath : dataFiles) {
             if (context.isCancelled()) break;
             File file = filePath.toFile();
             DatasetItem fileItem = new DatasetItem(true, file.getAbsolutePath(), "FILE");
             DatasetSourceAdapter adapter = registry != null ? registry.findAdapter(fileItem) : null;
             if (adapter == null || adapter instanceof FolderAdapter) continue;
-            if (!adapter.inspect(fileItem).isSupported()) continue;
+            boolean supportedFile;
+            try {
+                supportedFile = adapter.inspect(fileItem).isSupported();
+            } catch (Exception ex) {
+                context.log("[forge.dataset] [FolderAdapter] Inspection failed for "
+                        + file.getAbsolutePath() + ": " + ex.getMessage());
+                continue;
+            }
+            if (!supportedFile) continue;
             java.util.function.Consumer<NormalizedSample> childSink = sample -> {
                 if (sample != null && !sample.getMetadata().containsKey(
                         eu.kalafatic.evolution.forge.data.api.CanonicalSampleMetadata.SOURCE_FORMAT)) {
@@ -126,13 +159,40 @@ public class FolderAdapter implements StreamingDatasetSourceAdapter {
                     eu.kalafatic.evolution.forge.data.api.CanonicalSampleMetadata.applyProvenance(
                             sample, ext.isEmpty() ? "unknown" : ext, null, file.getAbsolutePath(), null);
                 }
+                if (sample != null && !sample.getMetadata().containsKey(
+                        eu.kalafatic.evolution.forge.data.api.CanonicalSampleMetadata.SOURCE_SPLIT)) {
+                    try {
+                        String relative = folder.toPath().toAbsolutePath().normalize()
+                                .relativize(filePath.toAbsolutePath().normalize()).toString();
+                        String inferred = eu.kalafatic.evolution.forge.data.api.CanonicalSampleMetadata
+                                .inferSplitFromPath(relative);
+                        if (inferred != null && ("validation".equals(inferred) || folderHasOfficialValidation[0])) {
+                            sample.getMetadata().put(
+                                    eu.kalafatic.evolution.forge.data.api.CanonicalSampleMetadata.SOURCE_SPLIT, inferred);
+                        } else if ("training".equals(inferred)) {
+                            sample.getMetadata().put(
+                                    eu.kalafatic.evolution.forge.data.api.CanonicalSampleMetadata.SPLIT_INFERENCE_SUPPRESSED,
+                                    true);
+                        }
+                    } catch (Exception ignored) {}
+                }
                 sink.accept(sample);
             };
-            if (adapter instanceof StreamingDatasetSourceAdapter) {
-                ((StreamingDatasetSourceAdapter) adapter).stream(fileItem, context, childSink);
-            } else {
-                List<NormalizedSample> converted = adapter.convert(fileItem, context);
-                if (converted != null) for (NormalizedSample s : converted) childSink.accept(s);
+            try {
+                if (adapter instanceof StreamingDatasetSourceAdapter) {
+                    ((StreamingDatasetSourceAdapter) adapter).stream(fileItem, context, childSink);
+                } else {
+                    List<NormalizedSample> converted = adapter.convert(fileItem, context);
+                    if (converted != null) for (NormalizedSample s : converted) childSink.accept(s);
+                }
+            } catch (AdapterSupport.ResourceLimitException | AdapterSupport.UnsupportedDocumentException ex) {
+                // A single unextractable or oversized child file must not discard the rest of
+                // the folder; log the explicit limitation and continue with other files.
+                context.log("[forge.dataset] [FolderAdapter] Skipping child file " + file.getAbsolutePath()
+                        + ": " + ex.getMessage());
+            } catch (Exception ex) {
+                context.log("[forge.dataset] [FolderAdapter] Child file extraction failed "
+                        + file.getAbsolutePath() + ": " + ex.getMessage());
             }
         }
     }

@@ -14,6 +14,8 @@ import eu.kalafatic.evolution.forge.data.api.source.DatasetSourceStats;
 import eu.kalafatic.evolution.forge.data.api.source.SourceAdapterRegistry;
 import eu.kalafatic.evolution.forge.data.impl.source.DatasetMetadataFilter;
 
+import org.json.JSONObject;
+
 import java.io.File;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -117,6 +119,12 @@ public class DatasetPreparationService {
         }
 
         String cacheKey = computeCacheKey(checkedItems, context.getTargetUsableBytes(), context.getValidationSplitRatio(), context.getMinQualityScore());
+        // Cache key includes the preparation/qualification policy version and the cleaning
+        // pipeline version so artifacts produced by an older pipeline implementation are never
+        // silently reused after logic fixes.
+        cacheKey = cacheKey + "_prep_" + eu.kalafatic.evolution.forge.data.api.artifact.DatasetQualification.PREPARATION_VERSION
+                + "_qual_" + eu.kalafatic.evolution.forge.data.api.artifact.DatasetQualification.QUALITY_POLICY_VERSION
+                + "_clean_" + eu.kalafatic.evolution.forge.data.impl.service.PreparationDiagnostics.CLEANING_PIPELINE_VERSION;
         eu.kalafatic.evolution.forge.data.api.service.SemanticSimilarityConfig cacheSemantic = context.getSemanticSimilarityConfig();
         if (cacheSemantic != null && cacheSemantic.isEnabled()) {
             cacheKey = cacheKey + "_sem_" + Integer.toHexString(cacheSemantic.toJson().toString().hashCode());
@@ -126,7 +134,9 @@ public class DatasetPreparationService {
         }
         File cacheFile = new File(outputDir, "prepared_" + cacheKey + ".evodata");
 
-        // Re-use cached evodata artifact if exact sources & configuration match
+        // Re-use cached evodata artifact if exact sources & configuration match AND the
+        // cached artifact reflects the current cleaning/qualification pipeline. A stale
+        // cached qualification verdict is never trusted blindly.
         if (cacheFile.exists() && cacheFile.length() > 0) {
             try {
                 EvoDatasetArtifact cachedArtifact = EvoDatasetArtifact.loadMetadataOnly(cacheFile);
@@ -134,7 +144,8 @@ public class DatasetPreparationService {
                         && cachedArtifact.getStatus() != EvoDatasetArtifact.Status.FAILED
                         && cachedArtifact.getStatus() != EvoDatasetArtifact.Status.CORRUPTED
                         && cachedArtifact.getReportedTrainSampleCount() > 0
-                        && cachedArtifact.getQualificationReport() != null) {
+                        && cachedArtifact.getQualificationReport() != null
+                        && isCurrentCleaningPipeline(cachedArtifact.getPreparationDiagnostics())) {
                     context.log("[FORGE-COMPILER] Reusing cached prepared dataset artifact: " + cacheFile.getName());
                     // When the caller requested an explicit target output file, publish a
                     // canonical copy at that path atomically (never silently return only the
@@ -145,7 +156,8 @@ public class DatasetPreparationService {
                         File requested = context.getTargetOutputFile();
                         if (!requested.getCanonicalFile().equals(cacheFile.getCanonicalFile())) {
                             if (requested.getParentFile() != null) requested.getParentFile().mkdirs();
-                            java.nio.file.Path tmp = java.nio.file.Paths.get(requested.getAbsolutePath() + ".cachecopy.tmp");
+                            java.nio.file.Path tmp = java.nio.file.Paths.get(requested.getAbsolutePath()
+                                    + ".cachecopy." + java.util.UUID.randomUUID().toString() + ".tmp");
                             try {
                                 java.nio.file.Files.copy(cacheFile.toPath(), tmp,
                                         java.nio.file.StandardCopyOption.REPLACE_EXISTING);
@@ -195,7 +207,7 @@ public class DatasetPreparationService {
                     logFinalSummary(context, result, effectiveFile.getAbsolutePath());
                     return result;
                 } else if (cachedArtifact != null) {
-                    context.log("[FORGE-COMPILER] Cached artifact lacks qualification report or is unusable; rebuilding: " + cacheFile.getName());
+                    context.log("[FORGE-COMPILER] Cached artifact lacks current cleaning/qualification pipeline or is unusable; rebuilding: " + cacheFile.getName());
                 }
             } catch (Exception ex) {
                 context.log("[FORGE-COMPILER] Cache artifact loading failed, rebuilding: " + ex.getMessage());
@@ -435,5 +447,18 @@ public class DatasetPreparationService {
             // Fall back to size+mtime when content cannot be read.
             return "unreadable:" + file.lastModified() + ":" + file.length();
         }
+    }
+
+    /**
+     * A cached artifact is reusable only when its preparation diagnostics record the current
+     * cleaning pipeline version. Artifacts produced by an older cleaning implementation must
+     * be rebuilt rather than silently reusing a stale qualification verdict.
+     */
+    private static boolean isCurrentCleaningPipeline(JSONObject preparationDiagnostics) {
+        if (preparationDiagnostics == null) return false;
+        JSONObject cleaning = preparationDiagnostics.optJSONObject("cleaning");
+        if (cleaning == null) return false;
+        String version = cleaning.optString("version", "");
+        return PreparationDiagnostics.CLEANING_PIPELINE_VERSION.equals(version);
     }
 }

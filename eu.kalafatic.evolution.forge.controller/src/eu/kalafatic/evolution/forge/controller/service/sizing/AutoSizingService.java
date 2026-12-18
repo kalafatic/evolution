@@ -19,16 +19,19 @@ import java.util.Set;
  */
 public final class AutoSizingService {
 
-    private static final String ALGORITHM_VERSION = "auto-sizing-v1";
+    private static final String ALGORITHM_VERSION = "auto-sizing-v3";
 
     /**
-     * Reference tokens-per-parameter for the DEFAULT (pre-experiment) selection. It is a
-     * documented, configurable heuristic — a data-sufficient starting point larger than the
-     * Chinchilla ~20 ratio (which produced the collapsed 3M-param model) but bounded. The
-     * authoritative selection is the quality-driven bounded search (not yet wired), not this
-     * formula.
+     * Reference single-epoch tokens-per-parameter BAND for candidate ranking. A candidate
+     * is only considered when it has at least {@link #MIN_TOKENS_PER_PARAM} tokens per
+     * parameter (an absurdly over-parameterised model can never be trained) and at most
+     * {@link #MAX_TOKENS_PER_PARAM} (an absurdly under-parameterised model cannot fit the
+     * data). Within that band candidates are ranked to prefer MORE capacity (lower
+     * tokens/param), so even a small corpus yields a model large enough to actually learn
+     * and produce valid text, rather than collapsing onto a sub-functional tiny model.
      */
-    private static final double TARGET_TOKENS_PER_PARAM = 8.0;
+    private static final double MIN_TOKENS_PER_PARAM = 0.5;
+    private static final double MAX_TOKENS_PER_PARAM = 500.0;
 
     private AutoSizingService() {}
 
@@ -42,10 +45,24 @@ public final class AutoSizingService {
     public static List<TrainingConfiguration> generateCandidates(DatasetProfile profile,
                                                                  HardwareProfile hw,
                                                                  int maxCandidates) {
+        return generateCandidates(profile, hw, maxCandidates, -1);
+    }
+
+    /**
+     * Candidate generation with an optional fixed vocabulary. Used when a tokenizer has
+     * already been fitted for a provisional vocabulary and the architecture is re-sized
+     * from actual tokenizer token counts without silently changing the tokenizer identity.
+     */
+    public static List<TrainingConfiguration> generateCandidates(DatasetProfile profile,
+                                                                 HardwareProfile hw,
+                                                                 int maxCandidates,
+                                                                 int fixedVocabSize) {
         int budget = maxCandidates > 0 ? maxCandidates : 6;
         long sizingTokens = Math.max(1024L, profile.effectiveTokens);
 
-        int vocab = ForgeAutoConfigurator.suggestVocabularySize(sizingTokens);
+        int vocab = fixedVocabSize > 0
+                ? Math.max(1024, fixedVocabSize)
+                : ForgeAutoConfigurator.suggestVocabularySize(sizingTokens);
         vocab = Math.max(1024, vocab);
 
         // Genuinely different architectures: vary width (dModel) and depth (blocks).
@@ -57,7 +74,6 @@ public final class AutoSizingService {
 
         for (int dModel : dModels) {
             for (int blocks : blocksPerD) {
-                if (candidates.size() >= budget * 2) break;
                 int heads = Math.max(1, dModel / 64);
                 int dff = 4 * dModel;
                 int seqLen = Math.min(4096, Math.max(128, dModel * 4));
@@ -65,13 +81,18 @@ public final class AutoSizingService {
 
                 // Data efficiency band: reject wildly over- or under-parameterized designs.
                 double tokensPerParam = (double) sizingTokens / Math.max(1, params);
-                if (tokensPerParam < 0.5 || tokensPerParam > 500.0) {
+                if (tokensPerParam < MIN_TOKENS_PER_PARAM || tokensPerParam > MAX_TOKENS_PER_PARAM) {
                     continue;
                 }
 
-                long deviceBytes = estimateDeviceBytes(params, seqLen, 32);
+                // Batch is derived from sequence length and the available accelerator budget;
+                // accumulation splits the effective batch into memory-bounded micro-batches.
+                long memoryForBatch = hw.gpuAvailable && hw.vramBytes > 0 ? hw.vramBytes : 0L;
+                int batchSize = ForgeAutoConfigurator.suggestBatchSize(seqLen, memoryForBatch);
+                int accumulationSteps = Math.min(4, Math.max(1, batchSize));
+                long deviceBytes = estimateDeviceBytes(params, seqLen, batchSize);
                 long heapBytes = eu.kalafatic.evolution.forge.controller.service.memory.MemoryAdmissionService
-                        .estimateTrainingWorkingSetBytes(params, seqLen, 32, blocks, dModel, dff);
+                        .estimateTrainingWorkingSetBytes(params, seqLen, batchSize, blocks, dModel, dff);
 
                 // Resource feasibility: reject candidates that exceed the budget.
                 if (hw.gpuAvailable && hw.vramBytes > 0 && deviceBytes > hw.vramBytes) {
@@ -96,7 +117,7 @@ public final class AutoSizingService {
                 candidates.add(TrainingConfiguration.builder()
                         .vocabSize(vocab).dModel(dModel).numHeads(heads).numBlocks(blocks)
                         .dff(dff).maxSeqLen(seqLen).paramCount(params).precision("F32")
-                        .learningRate(lr).batchSize(32).accumulationSteps(4)
+                        .learningRate(lr).batchSize(batchSize).accumulationSteps(accumulationSteps)
                         .weightDecay(0.01f).clipFactor(1.0f).epochs(epochs)
                         .estimatedVramBytes(deviceBytes).estimatedRamBytes(heapBytes)
                         .estimatedWorkloadTokens(workload)
@@ -105,20 +126,25 @@ public final class AutoSizingService {
                         .datasetProfileId(profile.profileId)
                         .hardwareProfileId(hw.toString())
                         .algorithmVersion(ALGORITHM_VERSION)
-                        .rationale(String.format("effectiveTokens=%d params=%d tokens/param=%.1f",
-                                sizingTokens, params, tokensPerParam))
+                        .rationale(String.format("effectiveTokens=%d params=%d tokens/param=%.1f batch=%d acc=%d",
+                                sizingTokens, params, tokensPerParam, batchSize, accumulationSteps))
                         .seed(42)
                         .build());
             }
         }
 
-        // Rank: prefer the candidate whose tokens-per-parameter is closest to the documented
-        // reference target (a data-sufficient middle ground — neither the largest model nor the
-        // collapsed-tiny one). The quality-driven bounded search is the authoritative selector.
+        // Rank by capacity, not by a fixed tokens/parameter anchor. Within the feasible
+        // band the LARGER model (lower tokens/parameter) is ranked first, because it has
+        // the capacity to actually fit/learn the corpus and produce valid text. The final
+        // candidate search still validates quality by measured loss; sizing must not
+        // pre-collapse a small corpus onto a sub-functional tiny architecture.
         candidates.sort((a, b) -> {
-            double ta = (double) a.estimatedWorkloadTokens / Math.max(1, a.paramCount);
-            double tb = (double) b.estimatedWorkloadTokens / Math.max(1, b.paramCount);
-            return Double.compare(Math.abs(ta - TARGET_TOKENS_PER_PARAM), Math.abs(tb - TARGET_TOKENS_PER_PARAM));
+            double ta = (double) sizingTokens / Math.max(1, a.paramCount);
+            double tb = (double) sizingTokens / Math.max(1, b.paramCount);
+            int cmp = Double.compare(ta, tb);
+            if (cmp != 0) return cmp;
+            int byId = a.configurationId().compareTo(b.configurationId());
+            return byId;
         });
 
         if (candidates.size() > budget) {
@@ -129,7 +155,12 @@ public final class AutoSizingService {
 
     /** Selects the top-ranked feasible candidate, or {@code null} when none is feasible. */
     public static TrainingConfiguration selectBest(DatasetProfile profile, HardwareProfile hw) {
-        List<TrainingConfiguration> candidates = generateCandidates(profile, hw, 6);
+        return selectBest(profile, hw, -1);
+    }
+
+    public static TrainingConfiguration selectBest(DatasetProfile profile, HardwareProfile hw,
+                                                   int fixedVocabSize) {
+        List<TrainingConfiguration> candidates = generateCandidates(profile, hw, 6, fixedVocabSize);
         return candidates.isEmpty() ? null : candidates.get(0);
     }
 

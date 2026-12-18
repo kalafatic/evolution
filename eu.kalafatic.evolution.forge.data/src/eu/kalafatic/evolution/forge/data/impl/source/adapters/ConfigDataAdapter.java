@@ -6,6 +6,7 @@ import eu.kalafatic.evolution.forge.data.api.source.DatasetInspection;
 import eu.kalafatic.evolution.forge.data.api.source.DatasetItem;
 import eu.kalafatic.evolution.forge.data.api.source.DatasetPreparationContext;
 import eu.kalafatic.evolution.forge.data.api.source.DatasetSourceAdapter;
+import eu.kalafatic.evolution.forge.data.api.source.StreamingDatasetSourceAdapter;
 
 import java.io.File;
 import java.nio.charset.StandardCharsets;
@@ -21,7 +22,7 @@ import java.util.Map;
  * than flattening records without keys. (This is a structural key-value extraction, not a
  * full YAML/TOML validator; malformed lines are preserved verbatim with a warning.)
  */
-public class ConfigDataAdapter implements DatasetSourceAdapter {
+public class ConfigDataAdapter implements StreamingDatasetSourceAdapter {
 
     @Override
     public boolean supports(DatasetItem item) {
@@ -123,5 +124,13 @@ public class ConfigDataAdapter implements DatasetSourceAdapter {
         context.log("[forge.dataset] [ConfigDataAdapter] Parsed " + file.getName() + ": keys=" + keys
                 + " warnings=" + warnings);
         return samples;
+    }
+
+    @Override
+    public void stream(DatasetItem item, DatasetPreparationContext context,
+                       java.util.function.Consumer<NormalizedSample> sink) throws Exception {
+        for (NormalizedSample s : convert(item, context)) {
+            if (s != null) LargeDocumentChunker.splitAndEmit(s, sink);
+        }
     }
 }

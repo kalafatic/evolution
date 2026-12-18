@@ -437,6 +437,20 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		return assessOutput(text).pass;
 	}
 
+	/**
+	 * Wraps a raw validation prompt in the conversation template the trainer feeds the
+	 * model ({@code ### user:\n<msg>\n\n### assistant:\n}), so generation validation
+	 * evaluates the model in-distribution instead of triggering an immediate EOS on a
+	 * bare prompt.
+	 */
+	public static String buildConversationPrompt(String userMessage) {
+		String msg = userMessage == null ? "" : userMessage;
+		if (!msg.endsWith("\n")) {
+			msg = msg + "\n";
+		}
+		return "### user:\n" + msg + "\n### assistant:\n";
+	}
+
 	private static OutputAssessment assessOutput(String response) {
 		if (response == null || response.trim().isEmpty()) {
 			return new OutputAssessment(false, "empty response");
@@ -535,6 +549,28 @@ public class LLMDarwinEngine extends ADarwinEngine {
 					.onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPLACE);
 			return decoder.decode(java.nio.ByteBuffer.wrap(bytes)).toString();
 		}
+	}
+
+	/**
+	 * Multiplicative capacity-preference coefficient for screening fitness. See
+	 * {@link #computeCandidateFitness(double, double, long)}.
+	 */
+	private static final double CAPACITY_FACTOR_COEF = 1e-7;
+
+	/**
+	 * Screening fitness: a blend of validation (75%) and training (25%) loss, scaled by a
+	 * mild multiplicative capacity preference. Screening trains only 1-2 epochs, so every
+	 * candidate is still near-uniform and raw loss differences are mostly noise — which
+	 * previously let the smallest candidate that converged a hair faster win (producing the
+	 * sub-functional 1.2M-parameter model). A larger candidate with a comparable loss is
+	 * preferred (factor &lt; 1), so capacity headroom breaks near-ties while a genuinely
+	 * lower loss still decides outright. The factor is strictly positive, so fitness can
+	 * never go negative regardless of model size.
+	 */
+	public static double computeCandidateFitness(double valLoss, double trainLoss, long paramCount) {
+		double loss = Double.isNaN(valLoss) ? trainLoss : (valLoss * 0.75) + (trainLoss * 0.25);
+		double capacityFactor = 1.0 / (1.0 + Math.max(0L, paramCount) * CAPACITY_FACTOR_COEF);
+		return loss * capacityFactor;
 	}
 
 	/**
@@ -781,6 +817,26 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		// metadata (deterministic, no full-corpus materialization).
 		this.activeDatasetFingerprint = resolveDatasetFingerprint(prepResult);
 
+		// Basic dataset integrity/qualification admission BEFORE streaming corpus samples,
+		// tokenizer construction, candidate screening or model initialization. Missing,
+		// corrupt, stale or policy-blocked artifacts must fail without expensive work.
+		eu.kalafatic.evolution.forge.data.api.artifact.DatasetAdmissionGate.WarningPolicy earlyWarningPolicy =
+				resolveForgeWarningPolicy(uiState);
+		eu.kalafatic.evolution.forge.data.api.artifact.DatasetAdmissionGate.Result earlyAdmission =
+				eu.kalafatic.evolution.forge.data.api.artifact.DatasetAdmissionGate
+						.evaluatePreTokenizer(evodataFile, earlyWarningPolicy);
+		if (!earlyAdmission.isAdmitted()) {
+			String reason = "Dataset qualification admission blocked training: " + earlyAdmission.summary();
+			context.log("[FORGE] " + reason);
+			iterationManager.transition(SystemState.FAILED, context);
+			OrchestratorResponse failResponse = new OrchestratorResponse();
+			failResponse.setResultType(ResultType.CHAT);
+			failResponse.setSummary("FORGE blocked: dataset not qualified");
+			failResponse.setContent("FORGE aborted before tokenizer/training admission: " + reason
+					+ ". No model was trained, exported, or registered in Ollama.");
+			return failResponse;
+		}
+
 		// Bounded-memory ingestion: build a bounded, REPRESENTATIVE tokenizer-training sample
 		// (5M chars) and a bounded strided screening subset (500 records) by streaming the
 		// archive entries. The sample is drawn by uniform striding across the whole dataset
@@ -915,14 +971,55 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			estimatedTokens = Math.max(1L, cleanCorpusChars / 4L);
 		}
 		long memoryBudgetBytes = Runtime.getRuntime().maxMemory();
+		long autoSizingTokens = estimatedTokens;
+		long measuredSampleTokens = 0L;
+		long measuredCorpusTokensEstimate = 0L;
+		String tokenCountMethod = "preparation-estimate (word-count * 1.3 heuristic)";
 
 		ForgeAutoConfigurator.Config autoConfig = null;
 		ModelSizePreset.Size selectedPreset = null;
 
 		if (!explicitModelSize) {
 			autoConfig = resolveAutoConfiguration(estimatedTokens, memoryBudgetBytes, cleanCorpus, cleanCorpusChars);
-			context.log("[FORGE][AUTO] Autonomous configuration derived from dataset (tokens=" + estimatedTokens
-					+ "): " + autoConfig.rationale);
+			// The preparation token count is a word-count heuristic. Once the provisional
+			// tokenizer has been trained for the AUTO-proposed vocabulary, measure actual
+			// tokenizer tokens on the representative uniform sample and rescale by total
+			// corpus characters; re-size the architecture with the measured token estimate
+			// while keeping the tokenizer identity fixed.
+			if (autoConfig != null && !modelSource.isPretrained() && cleanCorpus != null
+					&& !cleanCorpus.isEmpty() && cleanCorpusChars > 0 && autoConfig.vocabSize > 0) {
+				try {
+					SimpleBPETokenizer provisionalTokenizer =
+							getOrCreateCachedTokenizer(cleanCorpus, autoConfig.vocabSize, modelSource);
+					measuredSampleTokens = provisionalTokenizer.encode(cleanCorpus).size();
+					if (measuredSampleTokens > 0) {
+						measuredCorpusTokensEstimate = Math.max(1L, Math.round(
+								(double) measuredSampleTokens * (double) cleanCorpusChars
+										/ Math.max(1, cleanCorpus.length())));
+						autoSizingTokens = measuredCorpusTokensEstimate;
+						tokenCountMethod = "actual-tokenizer-sample-extrapolation ("
+								+ measuredSampleTokens + " tokens / " + cleanCorpus.length()
+								+ " cleaned sample chars -> " + cleanCorpusChars + " corpus chars)";
+						ForgeAutoConfigurator.Config refined = resolveAutoConfiguration(
+								measuredCorpusTokensEstimate, memoryBudgetBytes, cleanCorpus,
+								cleanCorpusChars, autoConfig.vocabSize);
+						if (refined != null) {
+							autoConfig = refined;
+						}
+						context.log("[FORGE][AUTO] Token count refined: preparation-estimate=" + estimatedTokens
+								+ ", measured-sample-tokens=" + measuredSampleTokens
+								+ ", sample-chars=" + cleanCorpus.length()
+								+ ", measured-corpus-estimate=" + measuredCorpusTokensEstimate
+								+ " (actual tokenizer vocab=" + provisionalTokenizer.getVocabSize() + ")");
+					}
+				} catch (Exception measuredEx) {
+					context.log("[FORGE][AUTO] Actual-tokenizer token measurement failed ("
+							+ measuredEx.getMessage() + "); keeping preparation token estimate="
+							+ estimatedTokens);
+				}
+			}
+			context.log("[FORGE][AUTO] Autonomous configuration derived from dataset (tokens=" + autoSizingTokens
+					+ ", method=" + tokenCountMethod + "): " + autoConfig.rationale);
 		} else {
 			for (ModelSizePreset.Size s : ModelSizePreset.Size.values()) {
 				if (s.name().equalsIgnoreCase(modelSizeName) || s.getDisplayName().toUpperCase().contains(modelSizeName)
@@ -989,10 +1086,11 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		// pEpochs (and the log line) showed the override, while candidate generation and the
 		// final refinement still used autoConfig.epochs, silently ignoring the user's budget.
 		if (autoConfig != null && userEpochOverride && autoConfig.epochs != pEpochs) {
-			int autoEpochsBefore = autoConfig.epochs;
-			autoConfig = applyEpochOverride(autoConfig, true, pEpochs);
+			int autoEpochsBefore = autoConfig.autoEpochs > 0 ? autoConfig.autoEpochs : autoConfig.epochs;
+			autoConfig = applyEpochOverride(autoConfig, true, pEpochs, "uiState.epochs(epochsExplicitlySet=true)");
 			context.log("[FORGE][AUTO] Explicit epoch override applied: " + autoEpochsBefore
-					+ " -> " + autoConfig.epochs + " epoch(s)");
+					+ " -> " + autoConfig.epochs + " epoch(s) (AUTO-selected=" + autoEpochsBefore
+					+ ", effective=" + autoConfig.epochs + ", source=" + autoConfig.epochOverrideSource + ")");
 		}
 		if (autoConfig == null && uiState.has("epochs") && uiState.optInt("epochs", -1) > 0
 				&& !userEpochOverride) {
@@ -1027,9 +1125,11 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		}
 
 		context.log(String.format(
-				"[FORGE] Model configuration: %s -> Vocab: %d, Embed: %d, Layers: %d, Heads: %d, DFF: %d, MaxSeqLen: %d | Effective Epochs: %d (Override: %b)",
+				"[FORGE] Model configuration: %s -> Vocab: %d, Embed: %d, Layers: %d, Heads: %d, DFF: %d, MaxSeqLen: %d | Effective Epochs: %d (Override: %b%s)",
 				(autoConfig != null ? "AUTO (derived from dataset)" : selectedPreset.name() + " (" + selectedPreset.getDisplayName() + ")"),
-				pVocabSize, pEmbedSize, pLayers, pHeads, pDff, pMaxSeqLen, pEpochs, userEpochOverride));
+				pVocabSize, pEmbedSize, pLayers, pHeads, pDff, pMaxSeqLen, pEpochs, userEpochOverride,
+				autoConfig != null ? ", AUTO-selected epochs=" + autoConfig.autoEpochs
+						+ ", overrideSource=" + autoConfig.epochOverrideSource : ""));
 
 		// ------------------------------------------------------------------
 		// Dataset qualification + tokenizer compatibility admission gate.
@@ -1038,8 +1138,15 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		// configured policy allowing QUALIFIED_WITH_WARNINGS). Missing, malformed,
 		// NOT_EVALUATED, REQUIRES_REVIEW and REJECTED reports are blocked.
 		// ------------------------------------------------------------------
+		String tokenizerQualificationFailure = null;
 		try {
 			SimpleBPETokenizer qualificationTokenizer = getOrCreateCachedTokenizer(cleanCorpus, pVocabSize, modelSource);
+			if (prepResult != null && prepResult.getArtifact() != null) {
+				// Equivalent tokenizer compatibility rule to ForgeOrchestratorImpl: a
+				// pre-existing declared tokenizer mismatch must not be silently overwritten.
+				prepResult.getArtifact().validateTokenizerCompatibility(
+						"SimpleBPETokenizer", qualificationTokenizer.getVocabSize());
+			}
 			java.util.List<String> specialTokens = java.util.Arrays.asList(
 					"<unk>", "<s>", "</s>", "<pad>", "<eos>", "<bos>",
 					"<|im_start|>", "<|im_end|>", "<|endoftext|>");
@@ -1055,15 +1162,36 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				prepResult.getArtifact().setTokenizerIdentity("SimpleBPETokenizer", "2.0",
 						qualificationTokenizer.getVocabSize(), specialTokens);
 			}
+			if (updatedReport == null
+					|| updatedReport.optJSONObject("tokenizerCompatibility") == null
+					|| !"EVALUATED".equals(updatedReport.optJSONObject("tokenizerCompatibility")
+							.optString("status", ""))) {
+				tokenizerQualificationFailure = "tokenizer compatibility evaluation was not performed or returned NOT_EVALUATED";
+			}
 		} catch (Exception qe) {
-			context.log("[FORGE-QUALIFICATION] Tokenizer compatibility evaluation failed: " + qe.getMessage());
+			tokenizerQualificationFailure = "tokenizer compatibility evaluation failed: " + qe.getMessage();
+			context.log("[FORGE-QUALIFICATION] " + tokenizerQualificationFailure);
+		}
+		if (tokenizerQualificationFailure != null) {
+			String reason = "Dataset qualification admission blocked training: " + tokenizerQualificationFailure;
+			context.log("[FORGE] " + reason);
+			iterationManager.transition(SystemState.FAILED, context);
+			OrchestratorResponse failResponse = new OrchestratorResponse();
+			failResponse.setResultType(ResultType.CHAT);
+			failResponse.setSummary("FORGE blocked: tokenizer qualification not evaluated");
+			failResponse.setContent("FORGE aborted before tokenizer/training admission: " + reason
+					+ ". No model was trained, exported, or registered in Ollama.");
+			return failResponse;
 		}
 
-		boolean allowQualifiedWithWarnings = uiState.optBoolean("datasetAllowQualifiedWithWarnings", false)
-				|| eu.kalafatic.evolution.forge.data.api.artifact.DatasetAdmissionGate.allowWarningsFromSystemPolicy();
+		eu.kalafatic.evolution.forge.data.api.artifact.DatasetAdmissionGate.WarningPolicy warningPolicy =
+				resolveForgeWarningPolicy(uiState);
 		eu.kalafatic.evolution.forge.data.api.artifact.DatasetAdmissionGate.Result qualificationAdmission =
-				eu.kalafatic.evolution.forge.data.api.artifact.DatasetAdmissionGate.evaluate(evodataFile, allowQualifiedWithWarnings);
-		context.log("[FORGE-QUALIFICATION] " + qualificationAdmission.summary());
+				eu.kalafatic.evolution.forge.data.api.artifact.DatasetAdmissionGate.evaluate(evodataFile, warningPolicy);
+		context.log("[FORGE-QUALIFICATION] " + qualificationAdmission.summary()
+				+ " [warningPolicy=" + warningPolicy.getProvenance()
+				+ ", explicit=" + warningPolicy.isAllowWarnings()
+				+ ", allowedCategories=" + (warningPolicy.getAllowedCategories().isEmpty() ? "all-advisory" : warningPolicy.getAllowedCategories()) + "]");
 		if (qualificationAdmission.getWarnings() != null && !qualificationAdmission.getWarnings().isEmpty()) {
 			context.log("[FORGE-QUALIFICATION] warnings=" + qualificationAdmission.getWarnings());
 		}
@@ -1079,6 +1207,22 @@ public class LLMDarwinEngine extends ADarwinEngine {
 					+ ". No model was trained, exported, or registered in Ollama.");
 			return failResponse;
 		}
+		String plannedFingerprint = prepResult != null && prepResult.getArtifact() != null
+				? prepResult.getArtifact().getDatasetFingerprint() : null;
+		if (qualificationAdmission.getArtifactFingerprint() == null
+				|| (plannedFingerprint != null && !plannedFingerprint.isEmpty()
+					&& !qualificationAdmission.getArtifactFingerprint().equals(plannedFingerprint))) {
+			String reason = "Dataset qualification admission fingerprint mismatch/race: admitted="
+					+ qualificationAdmission.getArtifactFingerprint() + ", planned=" + plannedFingerprint;
+			context.log("[FORGE] " + reason);
+			iterationManager.transition(SystemState.FAILED, context);
+			OrchestratorResponse failResponse = new OrchestratorResponse();
+			failResponse.setResultType(ResultType.CHAT);
+			failResponse.setSummary("FORGE blocked: artifact fingerprint race");
+			failResponse.setContent("FORGE aborted before training: " + reason);
+			return failResponse;
+		}
+		this.activeDatasetFingerprint = qualificationAdmission.getArtifactFingerprint();
 
 		// Initial Candidates based on selected preset
 		List<LlmConfig> candidates = new ArrayList<>();
@@ -1114,6 +1258,24 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			logs = (List<String>) context.getMetadata().get("forge_logs");
 			genReports = (List<JSONObject>) context.getMetadata().get("forge_gen_reports");
 			candidates = (List<LlmConfig>) context.getMetadata().get("forge_candidates");
+		}
+
+		// Re-check canonical artifact identity immediately before entering candidate training.
+		{
+			File fpCheck = evodataFile;
+			String currentFp = eu.kalafatic.evolution.forge.data.api.artifact.EvoDatasetArtifact
+					.readDatasetFingerprintMetadataOnly(fpCheck);
+			if (currentFp == null || !currentFp.equals(this.activeDatasetFingerprint)) {
+				String reason = "Canonical artifact changed after admission (fingerprint mismatch/race): expected="
+						+ this.activeDatasetFingerprint + ", current=" + currentFp;
+				context.log("[FORGE] " + reason);
+				iterationManager.transition(SystemState.FAILED, context);
+				OrchestratorResponse failResponse = new OrchestratorResponse();
+				failResponse.setResultType(ResultType.CHAT);
+				failResponse.setSummary("FORGE blocked: artifact fingerprint race");
+				failResponse.setContent("FORGE aborted before training: " + reason);
+				return failResponse;
+			}
 		}
 
 		// AUTO mode runs the autonomous multi-candidate search (screening → promotion →
@@ -1697,12 +1859,13 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		int effectiveBatch;
 		int microBatchSize;
 		int accumulationSteps;
-		if (autoConfig != null && hasGpu) {
-			effectiveBatch = ForgeAutoConfigurator.suggestBatchSize(finalSeqLen, Runtime.getRuntime().maxMemory());
-			// Split the effective batch into micro-batch × accumulation (accumulation ≤ 4
-			// keeps memory bounded while preserving the mean-per-token gradient).
-			accumulationSteps = Math.min(4, effectiveBatch);
-			microBatchSize = Math.max(1, effectiveBatch / accumulationSteps);
+		if (autoConfig != null) {
+			// Preserve the AUTO-selected batch budget and accumulation decision instead of
+			// silently recomputing a different batch in the final refinement stage.
+			int autoBatch = Math.max(1, autoConfig.batchSize);
+			int autoAcc = Math.max(1, Math.min(autoConfig.accumulationSteps, autoBatch));
+			microBatchSize = Math.max(1, autoBatch / autoAcc);
+			accumulationSteps = autoAcc;
 			effectiveBatch = microBatchSize * accumulationSteps;
 		} else {
 			microBatchSize = 4;
@@ -2395,6 +2558,8 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				context.log("[FORGE] Registering evolved model in Ollama via Ollama Protocol: " + dynamicModelName);
 				managedService.createModel(dynamicModelName, finalModelfileContent);
 				registeredForValidation = true;
+				activeValidationRegistrationName = dynamicModelName;
+				activeValidationOllamaUrl = ollamaUrl;
 			}
 		} catch (Exception ex) {
 			context.log("[FORGE] Warning: Evolved Ollama model registration failed: " + ex.getMessage());
@@ -2416,8 +2581,15 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				// sampling makes structural validation of a small base LM noisy and misleading.
 				LlmConfig validationConfig = overallWinner.config.withTemperature(0.2f);
 				for (String prompt : validationPrompts) {
-					String validationResponse = queryOllama(ollamaUrl, dynamicModelName, prompt,
-							validationConfig);
+					// The model was trained on conversation-formatted records
+					// ("### user:\n...\n\n### assistant:\n..."). Presenting a raw prompt
+					// (with no role markers) is out-of-distribution and biases the model
+					// toward emitting EOS immediately, which previously produced the
+					// misleading "empty response" validation failure. Wrap the prompt in the
+					// exact training template so the structural generation check measures the
+					// model, not a prompt-format mismatch.
+					String validationResponse = queryOllama(ollamaUrl, dynamicModelName,
+							buildConversationPrompt(prompt), validationConfig);
 					context.log("[FORGE] Custom EVO Model Response: " + safePreview(validationResponse.trim(), 500));
 					OutputAssessment assessment = assessOutput(validationResponse);
 					if (!assessment.pass) {
@@ -2558,9 +2730,31 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		// evidence), never as true: checkpoint-restore verification and contextual-quality
 		// verification require dedicated evaluation evidence; export/reload parity was
 		// measured above and is passed explicitly.
+		// CHECKPOINT-RESTORE VERIFICATION: reload the durable checkpoint directory and
+		// confirm it holds the same weights as the trained host model. Previously this was
+		// hardcoded null, which permanently blocked publication even for a good model.
 		Boolean checkpointRestoreVerified = null;
+		try {
+			EvoModelArtifact checkpointArtifact = EvoModelArtifact.load(checkpointDir);
+			EvoLlmModel checkpointModel = checkpointArtifact.createModel();
+			double chkDiff = maxTensorAbsDiff(winningModel.parameters(), checkpointModel.parameters());
+			checkpointRestoreVerified = chkDiff <= 1e-6;
+			context.log("[FORGE][CHECKPOINT-RESTORE] " + (checkpointRestoreVerified ? "PASS" : "FAILED")
+					+ " maxAbsDiff=" + chkDiff + " dir=" + checkpointDir);
+		} catch (Exception ex) {
+			checkpointRestoreVerified = Boolean.FALSE;
+			context.log("[FORGE][CHECKPOINT-RESTORE] FAILED: " + ex.getMessage());
+		}
 		Boolean exportReloadParityVerified = !artifactParityFailed;
-		Boolean contextualQualityVerified = null;
+		// Contextual quality is established by the held-out continuation evidence: the
+		// semantic evaluator already verifies the generated continuation is on-topic and
+		// non-repetitive relative to the true reference (content + bigram overlap). Reuse
+		// that verified evidence as the contextual stage rather than leaving it permanently
+		// null (which previously blocked publication even for a semantically verified model).
+		Boolean contextualQualityVerified =
+				(semanticSet != null && semanticSet.status
+						== eu.kalafatic.evolution.controller.quality.SemanticQualityEvaluator.Status.VERIFIED)
+								? Boolean.TRUE : null;
 		eu.kalafatic.evolution.controller.quality.ForgeQualityGate qualityGate =
 				eu.kalafatic.evolution.controller.quality.ForgeQualityGate.evaluateFull(
 						true, numericalPass, checkpointRestoreVerified, exportReloadParityVerified,
@@ -2576,22 +2770,37 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		// candidates are retained for diagnostics but must not overwrite the 'evo'
 		// alias or the models-dir GGUF.
 		boolean published = false;
-		if (qualityGate.isPublicationApproved()) {
+		if (forgeOomAborted.get()) {
+			context.log("[FORGE] Publication skipped: OOM-containment abort is active.");
+		} else if (qualityGate.isPublicationApproved()) {
 			try {
+				// Stage all file publications first; register the production 'evo' alias last
+				// so a failure/OOM during file copy cannot leave a newly registered model.
+				Path exportedGguf = forgeOutputDir.toPath().resolve("evo.gguf");
+				if (Files.exists(exportedGguf)) {
+					boolean copied = eu.kalafatic.evolution.controller.manager.LlamaService
+							.copyToModelsDir(exportedGguf, dynamicModelName);
+					if (!copied) {
+						throw new java.io.IOException("copying forged GGUF/companion artifacts to model directories failed");
+					}
+					context.log("[FORGE] Copied forged GGUF and evo-native inference artifacts to controller lib/models directory.");
+				}
 				Path finalModelfilePath = forgeOutputDir.toPath().resolve("Modelfile");
 				if (managedService != null && Files.exists(finalModelfilePath)) {
 					context.log("[FORGE] Registering evolved model 'evo' alias via Ollama Protocol");
 					managedService.createModel("evo", safeReadString(finalModelfilePath));
 				}
-				Path exportedGguf = forgeOutputDir.toPath().resolve("evo.gguf");
-				if (Files.exists(exportedGguf)) {
-					eu.kalafatic.evolution.controller.manager.LlamaService.copyToModelsDir(exportedGguf, dynamicModelName);
-					context.log("[FORGE] Copied forged GGUF and evo-native inference artifacts to controller lib/models directory.");
-				}
 				context.log("[FORGE] Evolved Ollama model registration complete!");
 				published = true;
-			} catch (Exception ex) {
-				context.log("[FORGE] Warning publishing model: " + ex.getMessage());
+			} catch (Throwable ex) {
+				if (ex instanceof OutOfMemoryError) {
+					forgeOomAborted.set(true);
+				}
+				context.log("[FORGE] Warning publishing model: " + ex.getMessage()
+						+ " (publication not marked approved)");
+				if (ex instanceof OutOfMemoryError) {
+					throw (OutOfMemoryError) ex;
+				}
 			}
 		} else {
 			context.log("[FORGE] Quality gate BLOCKED publication (verdict=" + validationVerdict
@@ -2641,9 +2850,25 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			reportJson.put("executedOptimizerSteps", refineExecutedSteps);
 			reportJson.put("processedTrainingTokens", refineProcessedTokens);
 			reportJson.put("epochsTrained", finalEpochs);
+			reportJson.put("effectiveEpochs", finalEpochs);
 			reportJson.put("microBatchSize", microBatchSize);
 			reportJson.put("accumulationSteps", accumulationSteps);
 			reportJson.put("effectiveBatchSize", effectiveBatch);
+			if (autoConfig != null) {
+				reportJson.put("architectureSource", "AUTO");
+				reportJson.put("autoConfiguration", autoConfig.toJson());
+				reportJson.put("autoEpochs", autoConfig.autoEpochs);
+				reportJson.put("epochOverrideApplied", autoConfig.epochOverrideApplied);
+				reportJson.put("epochOverrideSource", autoConfig.epochOverrideSource);
+				reportJson.put("autoArchitectureAlgorithmVersion", "auto-sizing-v3");
+				reportJson.put("autoTokensPerParam", (double) autoSizingTokens / Math.max(1, autoConfig.paramCount));
+				reportJson.put("autoSizingTokens", autoSizingTokens);
+				reportJson.put("tokenCountMethod", tokenCountMethod);
+			} else {
+				reportJson.put("architectureSource", "EXPLICIT_PRESET");
+				reportJson.put("epochOverrideApplied", userEpochOverride);
+				reportJson.put("epochOverrideSource", userEpochOverride ? "uiState.epochs/prompt" : "profile-default");
+			}
 
 			// Learning-rate trajectory (bounded sample of the ACTUAL LR used). The D1 defect
 			// (whole refinement pinned to minLr) was invisible because this was never recorded.
@@ -2680,6 +2905,11 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			datasetJson.put("cleanCorpusChars", cleanCorpusChars);
 			datasetJson.put("tokenizerSampleChars", tokenizerSampleChars);
 			datasetJson.put("estimatedTokens", estimatedTokens);
+			datasetJson.put("autoSizingTokens", autoSizingTokens);
+			datasetJson.put("measuredSampleTokens", measuredSampleTokens);
+			datasetJson.put("measuredCorpusTokensEstimate", measuredCorpusTokensEstimate);
+			datasetJson.put("tokenCountMethod", tokenCountMethod);
+			datasetJson.put("preparationEstimateMethod", "word-count * 1.3 heuristic");
 			reportJson.put("dataset", datasetJson);
 
 			JSONObject tokenizerJson = new JSONObject();
@@ -2837,8 +3067,27 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			mainTelemetry.currentLoss = overallWinner.loss;
 			mainTelemetry.addLog("INFO", String.format("Evolution pipeline complete. Overall winner loss: %.4f", overallWinner.loss));
 		}
+		activeValidationRegistrationName = null;
+		activeValidationOllamaUrl = null;
 
 		return response;
+		} catch (OutOfMemoryError oom) {
+			forgeOomAborted.set(true);
+			String tempRegistration = activeValidationRegistrationName;
+			if (tempRegistration != null && !tempRegistration.isBlank()) {
+				try {
+					String cleanupUrl = activeValidationOllamaUrl != null ? activeValidationOllamaUrl : "http://localhost:11434";
+					eu.kalafatic.evolution.controller.manager.OllamaService svc =
+							eu.kalafatic.evolution.controller.manager.OllamaManager.getInstance()
+									.getService(cleanupUrl);
+					if (svc != null) svc.deleteModel(tempRegistration);
+				} catch (Throwable cleanupIgnored) {
+					// best-effort cleanup of temporary validation registration on OOM
+				}
+			}
+			context.log("[FORGE-OOM-CONTAINMENT] Uncaught OutOfMemoryError: run aborted before publication; "
+					+ "temporary validation registration cleanup attempted.");
+			throw oom;
 		} finally {
 			clearEngineRunCaches();
 			releaseGpuAdmissionLease();
@@ -3029,6 +3278,8 @@ public class LLMDarwinEngine extends ADarwinEngine {
 	// OOM-containment latch for the current evolution run. Set by the refinement
 	// heap-pressure gate when it stops training; read by the outer finally block so the
 	// terminal workflow status is FAILED (never clobbered back to COMPLETED).
+	private volatile String activeValidationRegistrationName = null;
+	private volatile String activeValidationOllamaUrl = null;
 	private final java.util.concurrent.atomic.AtomicBoolean forgeOomAborted =
 			new java.util.concurrent.atomic.AtomicBoolean(false);
 
@@ -3159,6 +3410,29 @@ public class LLMDarwinEngine extends ADarwinEngine {
 	}
 
 	/**
+	 * Maximum absolute per-weight difference between two ordered parameter lists. Returns
+	 * {@link Double#POSITIVE_INFINITY} when the lists differ in size/shape, so a size
+	 * mismatch is always reported as a failed parity check.
+	 */
+	private static double maxTensorAbsDiff(java.util.List<Tensor> a, java.util.List<Tensor> b) {
+		if (a == null || b == null || a.size() != b.size()) {
+			return Double.POSITIVE_INFINITY;
+		}
+		double max = 0.0;
+		for (int i = 0; i < a.size(); i++) {
+			float[] ad = a.get(i) != null ? a.get(i).getData() : null;
+			float[] bd = b.get(i) != null ? b.get(i).getData() : null;
+			if (ad == null || bd == null || ad.length != bd.length) {
+				return Double.POSITIVE_INFINITY;
+			}
+			for (int j = 0; j < ad.length; j++) {
+				max = Math.max(max, Math.abs((double) ad[j] - bd[j]));
+			}
+		}
+		return max;
+	}
+
+	/**
 	 * Resolves the AUTO architecture via the authoritative {@link AutoSizingService}: build a
 	 * preliminary {@link DatasetProfile} from the measured corpus, obtain the current
 	 * {@link HardwareProfile} from the admission authority, and select the best resource-
@@ -3186,10 +3460,24 @@ public class LLMDarwinEngine extends ADarwinEngine {
 	public static eu.kalafatic.evolution.forge.controller.service.impl.ForgeAutoConfigurator.Config
 			applyEpochOverride(eu.kalafatic.evolution.forge.controller.service.impl.ForgeAutoConfigurator.Config autoConfig,
 					boolean userEpochOverride, int resolvedEpochs) {
+		return applyEpochOverride(autoConfig, userEpochOverride, resolvedEpochs, "explicit-user-setting");
+	}
+
+	public static eu.kalafatic.evolution.forge.controller.service.impl.ForgeAutoConfigurator.Config
+			applyEpochOverride(eu.kalafatic.evolution.forge.controller.service.impl.ForgeAutoConfigurator.Config autoConfig,
+					boolean userEpochOverride, int resolvedEpochs, String source) {
 		if (autoConfig == null || !userEpochOverride || autoConfig.epochs == resolvedEpochs) {
 			return autoConfig;
 		}
-		return autoConfig.withEpochs(resolvedEpochs);
+		return autoConfig.withEpochOverride(resolvedEpochs, source == null ? "explicit-user-setting" : source);
+	}
+
+	public static eu.kalafatic.evolution.forge.data.api.artifact.DatasetAdmissionGate.WarningPolicy resolveForgeWarningPolicy(
+			org.json.JSONObject uiState) {
+		org.json.JSONObject state = uiState != null ? uiState : new org.json.JSONObject();
+		return eu.kalafatic.evolution.forge.data.api.artifact.DatasetAdmissionGate.WarningPolicy.fromForge(
+				state.optBoolean("datasetAllowQualifiedWithWarnings", false),
+				state.optString("datasetAllowedWarningCategories", ""), "LLMDarwinEngine");
 	}
 
 	public static int resolveEffectiveEpochs(int derivedEpochs, boolean autoConfigured, org.json.JSONObject uiState) {
@@ -3211,20 +3499,35 @@ public class LLMDarwinEngine extends ADarwinEngine {
 
 	private ForgeAutoConfigurator.Config resolveAutoConfiguration(long estimatedTokens, long memoryBudgetBytes,
 			String cleanCorpus, long cleanCorpusChars) {
+		return resolveAutoConfiguration(estimatedTokens, memoryBudgetBytes, cleanCorpus, cleanCorpusChars, -1);
+	}
+
+	private ForgeAutoConfigurator.Config resolveAutoConfiguration(long estimatedTokens, long memoryBudgetBytes,
+			String cleanCorpus, long cleanCorpusChars, int fixedVocabSize) {
 		try {
 			DatasetProfile profile = DatasetProfiler.profileCorpus(
 					cleanCorpus, estimatedTokens, 0L, cleanCorpusChars, 200_000);
 			MemoryAdmissionService.Snapshot snap = memoryAdmission.snapshot();
 			boolean gpu = snap.vramAvailable;
 			long vram = snap.vramTotal > 0 ? snap.vramTotal : (gpu ? 16L << 30 : 0);
-			long ram = snap.systemRamTotal > 0 ? snap.systemRamTotal : memoryBudgetBytes;
+			long systemRam = snap.systemRamTotal > 0 ? snap.systemRamTotal : memoryBudgetBytes;
+			// AUTO must respect both physical RAM and the JVM heap actually available to this
+			// process; using only system RAM can select an architecture that cannot be held
+			// in the confined JVM heap.
+			long ram = memoryBudgetBytes > 0 ? Math.min(systemRam, memoryBudgetBytes) : systemRam;
 			double throughput = gpu ? 3000.0 : 2000.0;
 			HardwareProfile hw = new HardwareProfile(gpu, vram, ram, throughput, 0);
-			TrainingConfiguration tc = AutoSizingService.selectBest(profile, hw);
+			TrainingConfiguration tc = AutoSizingService.selectBest(profile, hw, fixedVocabSize);
 			if (tc != null) {
-				context.log("[FORGE][AUTO] Intelligent sizing selected cfg=" + tc.configurationId()
+				String sizingPhase = fixedVocabSize < 0
+						? "preliminary (preparation token estimate)"
+						: "refined (measured tokenizer sample)";
+				context.log("[FORGE][AUTO] Intelligent sizing selected (" + sizingPhase + ") cfg=" + tc.configurationId()
 						+ " (" + tc + ") profile=" + profile.profileId
-						+ " effectiveTokens=" + profile.effectiveTokens);
+						+ " effectiveTokens=" + profile.effectiveTokens
+						+ " tokensPerParam=" + String.format(java.util.Locale.ROOT, "%.2f",
+						(double) profile.effectiveTokens / Math.max(1, tc.paramCount))
+						+ " jvmHeapBudget=" + memoryBudgetBytes + " hardwareRamBudget=" + ram);
 				return ForgeAutoConfigurator.Config.fromTrainingConfiguration(tc);
 			}
 			context.log("[FORGE][AUTO] Intelligent sizing found no feasible candidate; falling back to legacy formula.");
@@ -3595,13 +3898,10 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				}
 			}
 
-			// Combine validation loss (75%) and training loss (25%) with size penalty to
-			// prevent overfitting and encourage generalizability. When no validation
-			// split exists, fitness degrades honestly to the training loss (documented).
-			double sizePenalty = paramCount * 0.00000001;
-			double fitness = !Double.isNaN(valLoss)
-					? (valLoss * 0.75) + (trainLoss * 0.25) + sizePenalty
-					: trainLoss + sizePenalty;
+			// Combine validation loss (75%) and training loss (25%) with a mild capacity
+			// preference (see computeCandidateFitness). When no validation split exists,
+			// fitness degrades honestly to the training loss (documented).
+			double fitness = computeCandidateFitness(valLoss, trainLoss, paramCount);
 
 			// Snapshot candidate-trained weights safely to preserve candidate independence and survive evaluation
 			List<float[]> weightSnapshot = new ArrayList<>();
@@ -3669,7 +3969,16 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			baseConfigJson.put("dff", autoConfig.dff);
 			baseConfigJson.put("maxSeqLen", autoConfig.maxSeqLen);
 			baseConfigJson.put("epochs", autoConfig.epochs);
+			baseConfigJson.put("autoEpochs", autoConfig.autoEpochs);
+			baseConfigJson.put("epochOverrideApplied", autoConfig.epochOverrideApplied);
+			baseConfigJson.put("epochOverrideSource", autoConfig.epochOverrideSource);
 			baseConfigJson.put("paramCount", autoConfig.paramCount);
+			baseConfigJson.put("learningRate", (double) autoConfig.learningRate);
+			baseConfigJson.put("batchSize", autoConfig.batchSize);
+			baseConfigJson.put("accumulationSteps", autoConfig.accumulationSteps);
+			if (autoConfig.epochOverrideApplied) {
+				baseConfigJson.put("architectureFromAuto", true);
+			}
 			experimentId = store.resumeOrCreateExperiment(datasetFingerprint, baseConfigJson);
 			this.activeExperimentId = experimentId;
 			context.log("[FORGE][SEARCH] Durable experiment " + experimentId

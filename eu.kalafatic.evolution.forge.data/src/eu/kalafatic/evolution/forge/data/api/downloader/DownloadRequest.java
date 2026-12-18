@@ -14,6 +14,7 @@ public class DownloadRequest {
     private int readTimeoutMs = 10000;
     private String userAgent = "EVO-Forge-Client/2.6";
     private final Map<String, String> headers = new HashMap<>();
+    private java.util.function.BooleanSupplier cancellationSupplier = () -> false;
 
     public DownloadRequest(String url) {
         this.url = url;
@@ -65,6 +66,15 @@ public class DownloadRequest {
 
     public DownloadRequest addHeader(String key, String value) {
         this.headers.put(key, value);
+        return this;
+    }
+
+    public java.util.function.BooleanSupplier getCancellationSupplier() {
+        return cancellationSupplier;
+    }
+
+    public DownloadRequest setCancellationSupplier(java.util.function.BooleanSupplier supplier) {
+        this.cancellationSupplier = supplier != null ? supplier : () -> false;
         return this;
     }
 }

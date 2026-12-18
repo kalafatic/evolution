@@ -2258,21 +2258,49 @@ public class ForgeSettingsDialog extends Dialog {
 
         StringBuilder svg = new StringBuilder();
 
-        // X domain: steps when available, else epochs.
+        // X domain: steps when available, else epochs. Adaptive to the measured
+        // history: when the history begins near the start we show the full planned
+        // horizon (progress view); if a bounded/truncated history starts later we fit
+        // the measured span so the trajectory is not crammed into a corner.
         boolean useSteps = snap.totalSteps > 0;
-        double xMax = useSteps ? Math.max(1, snap.totalSteps) : Math.max(1, snap.totalEpochs);
-        double xMin = 0;
-
-        // Y domain: auto-scaled to data; clamp to sensible loss ranges.
+        List<ForgeTelemetrySnapshot.HistoryPoint> measured = new ArrayList<>();
         List<Double> losses = new ArrayList<>();
         for (ForgeTelemetrySnapshot.HistoryPoint p : snap.history) {
-            if (p.loss > 0) losses.add(p.loss);
+            if (p.loss > 0) {
+                measured.add(p);
+                losses.add(p.loss);
+            }
         }
-        double yAxisMax = snap.configuredDesiredLoss > 0 ? snap.configuredDesiredLoss : 3.0;
-        for (Double l : losses) yAxisMax = Math.max(yAxisMax, l);
-        yAxisMax = Math.min(12.0, yAxisMax * 1.1 + 0.25);
-        if (losses.isEmpty()) yAxisMax = Math.max(3.0, yAxisMax);
-        final double yMax = yAxisMax;
+        double firstMeasuredX = measured.isEmpty() ? 0.0
+                : (useSteps ? measured.get(0).step : measured.get(0).epoch);
+        double lastMeasuredX = measured.isEmpty() ? 0.0
+                : (useSteps ? measured.get(measured.size() - 1).step : measured.get(measured.size() - 1).epoch);
+        final double xMin;
+        final double xMax;
+        if (useSteps) {
+            double planned = Math.max(1.0, snap.totalSteps);
+            double current = Math.max(lastMeasuredX, snap.currentStep);
+            if (measured.isEmpty() || firstMeasuredX <= Math.max(2.0, planned * 0.02)) {
+                xMin = 0.0;
+            } else {
+                double span = Math.max(1.0, lastMeasuredX - firstMeasuredX);
+                xMin = Math.max(0.0, firstMeasuredX - span * 0.04);
+            }
+            xMax = Math.max(1.0, Math.max(planned, current));
+        } else {
+            xMin = 0.0;
+            xMax = Math.max(1.0, Math.max(snap.totalEpochs, lastMeasuredX));
+        }
+
+        // Y domain: auto-scaled to data; clamp to sensible loss ranges.
+        final double yMax;
+        {
+            double yAxisMax = snap.configuredDesiredLoss > 0 ? snap.configuredDesiredLoss : 3.0;
+            for (Double l : losses) yAxisMax = Math.max(yAxisMax, l);
+            yAxisMax = Math.min(12.0, yAxisMax * 1.1 + 0.25);
+            if (losses.isEmpty()) yAxisMax = Math.max(3.0, yAxisMax);
+            yMax = yAxisMax;
+        }
         double yMin = 0;
 
         java.util.function.DoubleUnaryOperator xOf = v -> padL + (v - xMin) / Math.max(1.0, xMax - xMin) * plotW;
@@ -2319,8 +2347,8 @@ public class ForgeSettingsDialog extends Dialog {
                 "<line x1=\"%d\" y1=\"%d\" x2=\"%d\" y2=\"%d\" stroke=\"#10b981\" stroke-width=\"2\" stroke-dasharray=\"6,4\" />",
                 padL, targetY, padL + plotW, targetY));
             svg.append(String.format(
-                "<text x=\"%d\" y=\"%d\" font-size=\"11\" font-weight=\"600\" fill=\"#10b981\">Target Finish Loss &lt; %.3f (config)</text>",
-                padL + plotW - 260, Math.max(padT + 14, targetY - 8), snap.configuredDesiredLoss));
+                "<text x=\"%d\" y=\"%d\" font-size=\"11\" font-weight=\"600\" fill=\"#10b981\" text-anchor=\"end\">Target Finish Loss &lt; %.3f (config)</text>",
+                padL + plotW - 4, Math.max(padT + 14, targetY - 8), snap.configuredDesiredLoss));
         }
 
         // Actual measured loss series
@@ -2329,19 +2357,24 @@ public class ForgeSettingsDialog extends Dialog {
             StringBuilder dots = new StringBuilder();
             boolean first = true;
             int lastX = padL, lastY = padT + plotH;
-            for (ForgeTelemetrySnapshot.HistoryPoint p : snap.history) {
-                if (p.loss <= 0) continue;
+            // Render the polyline at full resolution but limit interactive dots so
+            // the SVG stays light and the trajectory remains readable.
+            int dotStride = Math.max(1, measured.size() / 220);
+            for (int idx = 0; idx < measured.size(); idx++) {
+                ForgeTelemetrySnapshot.HistoryPoint p = measured.get(idx);
                 double xv = useSteps ? p.step : p.epoch;
-                int x = (int) xOf.applyAsDouble(Math.min(xMax, Math.max(0, xv)));
+                int x = (int) xOf.applyAsDouble(Math.min(xMax, Math.max(xMin, xv)));
                 int y = (int) yOf.applyAsDouble(Math.min(yMax, Math.max(0, p.loss)));
                 if (!first) points.append(" ");
                 points.append(x).append(",").append(y);
                 first = false;
                 lastX = x;
                 lastY = y;
-                dots.append(String.format(
-                    "<circle cx=\"%d\" cy=\"%d\" r=\"3.5\" fill=\"#60a5fa\" stroke=\"#0f172a\" stroke-width=\"1\" class=\"dot\" data-tooltip=\"Epoch %d | Step %d | Loss %.4f\" />",
-                    x, y, p.epoch, p.step, p.loss));
+                if (idx % dotStride == 0 || idx == measured.size() - 1) {
+                    dots.append(String.format(
+                        "<circle cx=\"%d\" cy=\"%d\" r=\"3\" fill=\"#60a5fa\" stroke=\"#0f172a\" stroke-width=\"1\" class=\"dot\" data-tooltip=\"Epoch %d | Step %d | Loss %.4f\" />",
+                        x, y, p.epoch, p.step, p.loss));
+                }
             }
             if (!first) {
                 svg.append(String.format(
@@ -2360,10 +2393,13 @@ public class ForgeSettingsDialog extends Dialog {
             // Validation loss series (when present)
             StringBuilder valPoints = new StringBuilder();
             boolean valFirst = true;
-            for (ForgeTelemetrySnapshot.HistoryPoint p : snap.history) {
+            int valStride = Math.max(1, snap.history.size() / 400);
+            for (int idx = 0; idx < snap.history.size(); idx++) {
+                ForgeTelemetrySnapshot.HistoryPoint p = snap.history.get(idx);
                 if (p.valLoss <= 0) continue;
+                if (idx % valStride != 0 && idx != snap.history.size() - 1) continue;
                 double xv = useSteps ? p.step : p.epoch;
-                int x = (int) xOf.applyAsDouble(Math.min(xMax, Math.max(0, xv)));
+                int x = (int) xOf.applyAsDouble(Math.min(xMax, Math.max(xMin, xv)));
                 int y = (int) yOf.applyAsDouble(Math.min(yMax, Math.max(0, p.valLoss)));
                 if (!valFirst) valPoints.append(" ");
                 valPoints.append(x).append(",").append(y);
@@ -2376,7 +2412,7 @@ public class ForgeSettingsDialog extends Dialog {
             }
 
             // PROJECTED LOSS: fitted from the measured history only.
-            String proj = buildMeasuredProjection(snap, xOf, yOf, xMax, useSteps);
+            String proj = buildMeasuredProjection(snap, measured, xOf, yOf, xMin, xMax, useSteps, yMax);
             if (proj != null) {
                 svg.append(proj);
             }
@@ -2415,17 +2451,22 @@ public class ForgeSettingsDialog extends Dialog {
      * the most recent window (max 8 points). Returns null when insufficient
      * history exists: no projection is fabricated from less than 3 points.
      */
+    /**
+     * Projects the loss from the most recent measured points using a linear fit over a
+     * bounded recent window (up to 48 points). The projection is deliberately bounded:
+     * it stops when the trend reaches the configured target loss (or a small floor) and
+     * never plunges negative or runs as a flat zero line to the end of the planned steps.
+     * Returns null when fewer than 3 measured points exist: no projection is fabricated.
+     */
     private static String buildMeasuredProjection(ForgeTelemetrySnapshot snap,
+                                                  List<ForgeTelemetrySnapshot.HistoryPoint> usable,
                                                   java.util.function.DoubleUnaryOperator xOf,
                                                   java.util.function.DoubleUnaryOperator yOf,
-                                                  double xMax, boolean useSteps) {
-        List<ForgeTelemetrySnapshot.HistoryPoint> usable = new ArrayList<>();
-        for (ForgeTelemetrySnapshot.HistoryPoint p : snap.history) {
-            if (p.loss > 0) usable.add(p);
-        }
-        if (usable.size() < 3) return null;
+                                                  double xMin, double xMax,
+                                                  boolean useSteps, double yMax) {
+        if (usable == null || usable.size() < 3) return null;
 
-        int windowSize = Math.min(8, usable.size());
+        int windowSize = Math.min(48, usable.size());
         List<ForgeTelemetrySnapshot.HistoryPoint> window = usable.subList(usable.size() - windowSize, usable.size());
         int n = window.size();
         double sumX = 0, sumY = 0, sumXY = 0, sumXX = 0;
@@ -2443,22 +2484,43 @@ public class ForgeSettingsDialog extends Dialog {
         double intercept = (sumY - slope * sumX) / n;
 
         double lastX = useSteps ? window.get(n - 1).step : window.get(n - 1).epoch;
-        if (lastX >= xMax - 1) return null;
+        double firstWindowX = useSteps ? window.get(0).step : window.get(0).epoch;
+        if (lastX >= xMax - 1e-6) return null;
+
+        double span = Math.max(1.0, lastX - firstWindowX);
+        double remaining = xMax - lastX;
+        double horizon = Math.min(remaining, Math.max(span * 2.0, (xMax - xMin) * 0.15));
+        if (horizon <= 0.0) return null;
+        double endX = lastX + horizon;
+        double target = snap.configuredDesiredLoss;
+        if (slope < -1e-12) {
+            if (target > 0.0) {
+                double crossX = (target - intercept) / slope;
+                if (crossX > lastX) endX = Math.min(endX, crossX);
+            }
+            double floor = 0.02;
+            double floorX = (floor - intercept) / slope;
+            if (floorX > lastX) endX = Math.min(endX, floorX);
+        }
+        if (endX <= lastX) return null;
 
         StringBuilder proj = new StringBuilder();
         int steps = 24;
-        double firstLoss = Math.max(0.0, intercept + slope * lastX);
-        proj.append((int) xOf.applyAsDouble(lastX)).append(",").append((int) yOf.applyAsDouble(Math.min(12.0, firstLoss)));
-        for (int i = 1; i <= steps; i++) {
-            double x = lastX + (xMax - lastX) * i / steps;
-            double y = Math.max(0.0, intercept + slope * x);
-            proj.append(" ").append((int) xOf.applyAsDouble(x)).append(",").append((int) yOf.applyAsDouble(Math.min(12.0, y)));
+        for (int i = 0; i <= steps; i++) {
+            double x = lastX + (endX - lastX) * i / steps;
+            double y = intercept + slope * x;
+            y = Math.max(0.02, Math.min(yMax, y));
+            if (i > 0) proj.append(" ");
+            proj.append((int) xOf.applyAsDouble(x)).append(",").append((int) yOf.applyAsDouble(y));
         }
         String trend = slope < 0 ? "decreasing trend" : "non-decreasing trend";
+        int labelX = (int) xOf.applyAsDouble(lastX) + 10;
+        int maxLabelX = (int) xOf.applyAsDouble(xMax) - 270;
+        if (labelX > maxLabelX) labelX = Math.max((int) xOf.applyAsDouble(xMin) + 4, maxLabelX);
         return String.format(
             "<polyline points=\"%s\" fill=\"none\" stroke=\"#c084fc\" stroke-width=\"2\" stroke-dasharray=\"6,4\" opacity=\"0.9\" />" +
             "<text x=\"%d\" y=\"%d\" font-size=\"10\" fill=\"#c084fc\">Projected (linear fit of last %d measured points, %s)</text>",
-            proj.toString(), (int) xOf.applyAsDouble(lastX) + 10, 26, n, trend);
+            proj.toString(), labelX, 26, n, trend);
     }
 
     // ---------- GRAPH 2: CAPACITY BUDGET ----------
@@ -2510,17 +2572,17 @@ public class ForgeSettingsDialog extends Dialog {
             }
         }
         if (budgetSec > 0) sb.append(" | Budget: ").append(formatDuration(budgetSec));
-        if (snap.budgetConsumption > 0) sb.append(" | Consumption: ").append(String.format("%.0f%%", snap.budgetConsumption * 100.0));
+        if (snap.budgetConsumption > 0) sb.append(" | Projected budget use: ").append(String.format("%.0f%%", snap.budgetConsumption * 100.0));
         return sb.toString();
     }
 
     private static String buildCapacityBudgetSvg(ForgeTelemetrySnapshot snap, double budgetHours, double estSec) {
         int width = 720;
         int height = 300;
-        int padL = 220;
+        int padL = 250;
         int padR = 45;
-        int padT = 30;
-        int padB = 40;
+        int padT = 36;
+        int padB = 46;
         int plotW = width - padL - padR;
         int plotH = height - padT - padB;
 
@@ -2530,60 +2592,85 @@ public class ForgeSettingsDialog extends Dialog {
         // Terminal-aware total (same logic as ForgeTelemetrySnapshot.estimateTotalSeconds):
         // a completed/cancelled/failed run has no projected total beyond its elapsed time.
         double estTotal = snap.estimatedTotalSeconds > 0 ? snap.estimatedTotalSeconds : estSec;
-
-        double xMax = Math.max(1.0, Math.max(budgetSec > 0 ? budgetSec : 0, estTotal > 0 ? estTotal : 0) * 1.2);
+        double maxValue = Math.max(1.0, Math.max(elapsed, Math.max(remaining > 0 ? remaining : 0.0,
+                Math.max(estTotal > 0 ? estTotal : 0.0, budgetSec > 0 ? budgetSec : 0.0))));
+        double xMax = maxValue * 1.15;
 
         StringBuilder svg = new StringBuilder();
 
-        // Budget reference line
+        // Top row: status on the left, budget reference label right-aligned.
+        svg.append(String.format(
+            "<text x=\"%d\" y=\"%d\" font-size=\"12\" font-weight=\"700\" fill=\"%s\">%s</text>",
+            padL, padT, budgetStateColor(snap), budgetStateLabel(snap)));
         if (budgetSec > 0) {
             int bx = padL + (int) (Math.min(budgetSec, xMax) / xMax * plotW);
             svg.append(String.format(
-                "<line x1=\"%d\" y1=\"%d\" x2=\"%d\" y2=\"%d\" stroke=\"#f59e0b\" stroke-width=\"2\" stroke-dasharray=\"6,4\" />",
-                bx, padT, bx, padT + plotH));
+                "<text x=\"%d\" y=\"%d\" font-size=\"11\" font-weight=\"600\" fill=\"#f59e0b\" text-anchor=\"end\">Target Duration Budget: %s</text>",
+                padL + plotW, padT, formatDuration(budgetSec)));
             svg.append(String.format(
-                "<text x=\"%d\" y=\"%d\" font-size=\"11\" font-weight=\"600\" fill=\"#f59e0b\">Target Duration Budget: %s</text>",
-                Math.min(bx + 6, padL + plotW - 250), padT + 12, formatDuration(budgetSec)));
+                "<line x1=\"%d\" y1=\"%d\" x2=\"%d\" y2=\"%d\" stroke=\"#f59e0b\" stroke-width=\"2\" stroke-dasharray=\"6,4\" />",
+                bx, padT + 8, bx, padT + plotH));
         }
 
         double[] bars = { elapsed, remaining >= 0 ? remaining : 0, estTotal > 0 ? estTotal : 0 };
         String[] labels = { "Actual Elapsed (measured)", "Estimated Remaining (measured ETA)", "Estimated Total Duration" };
         String[] colors = { "#60a5fa", "#c084fc", "#f87171" };
 
-        int rowH = 44;
+        int barH = 24;
+        int rowGap = 26;
+        int firstBarY = padT + 30;
         for (int i = 0; i < bars.length; i++) {
-            int barY = padT + 40 + i * (rowH + 14);
-            int fill = (int) (Math.min(bars[i], xMax) / xMax * plotW);
+            int barY = firstBarY + i * (barH + rowGap);
+            int fill = (int) (Math.min(Math.max(0.0, bars[i]), xMax) / xMax * plotW);
             String color = colors[i];
-            if (bars[i] <= 0) {
+            boolean hasValue = bars[i] > 0;
+            if (!hasValue) {
                 color = "#33415c";
-                fill = 6;
+                fill = 4;
             }
+            // Right-aligned label fully outside the plot area so bars never cover it.
             svg.append(String.format(
-                "<text x=\"%d\" y=\"%d\" font-size=\"11\" fill=\"#c3d0e5\">%s</text>",
-                padL - 8, barY + 16, labels[i]));
+                "<text x=\"%d\" y=\"%d\" font-size=\"11\" fill=\"#c3d0e5\" text-anchor=\"end\">%s</text>",
+                padL - 12, barY + 16, labels[i]));
+            // Track
             svg.append(String.format(
-                "<rect x=\"%d\" y=\"%d\" width=\"%d\" height=\"22\" rx=\"4\" fill=\"%s\" stroke=\"#1e293b\" stroke-width=\"1\" class=\"dot\" data-tooltip=\"%s: %s\" />",
-                padL, barY, Math.max(fill, 2), color, labels[i], bars[i] > 0 ? formatDuration(bars[i]) : "N/A"));
-            if (bars[i] > 0) {
+                "<rect x=\"%d\" y=\"%d\" width=\"%d\" height=\"%d\" rx=\"4\" fill=\"#162033\" stroke=\"#33415c\" stroke-width=\"1\" />",
+                padL, barY, plotW, barH));
+            svg.append(String.format(
+                "<rect x=\"%d\" y=\"%d\" width=\"%d\" height=\"%d\" rx=\"4\" fill=\"%s\" stroke=\"#1e293b\" stroke-width=\"1\" class=\"dot\" data-tooltip=\"%s: %s\" />",
+                padL, barY, Math.max(fill, 2), barH, color, labels[i],
+                hasValue ? formatDuration(bars[i]) : "N/A"));
+            String valueText = hasValue ? formatDuration(bars[i]) : "N/A";
+            if (fill >= plotW - 90) {
                 svg.append(String.format(
-                    "<text x=\"%d\" y=\"%d\" font-size=\"11\" font-weight=\"700\" fill=\"#0b1220\">%s</text>",
-                    padL + 8, barY + 15, formatDuration(bars[i])));
+                    "<text x=\"%d\" y=\"%d\" font-size=\"11\" font-weight=\"700\" fill=\"#0b1220\" text-anchor=\"end\">%s</text>",
+                    padL + Math.max(fill, 2) - 8, barY + 16, valueText));
+            } else {
+                svg.append(String.format(
+                    "<text x=\"%d\" y=\"%d\" font-size=\"11\" font-weight=\"600\" fill=\"%s\">%s</text>",
+                    padL + Math.max(fill, 2) + 8, barY + 16, hasValue ? "#e2e8f0" : "#8ea3c0", valueText));
             }
         }
 
-        // Axes
+        // Duration axis with ticks at 0, mid and max scale.
+        int axisY = padT + plotH;
         svg.append(String.format(
             "<line x1=\"%d\" y1=\"%d\" x2=\"%d\" y2=\"%d\" stroke=\"#46597a\" stroke-width=\"2\" />",
-            padL, padT + 30, padL + plotW, padT + 30));
+            padL, axisY, padL + plotW, axisY));
+        double[] ticks = { 0.0, xMax / 2.0, xMax };
+        String[] anchors = { "start", "middle", "end" };
+        for (int t = 0; t < ticks.length; t++) {
+            int tx = padL + (int) (ticks[t] / xMax * plotW);
+            svg.append(String.format(
+                "<line x1=\"%d\" y1=\"%d\" x2=\"%d\" y2=\"%d\" stroke=\"#46597a\" stroke-width=\"1\" />",
+                tx, axisY, tx, axisY + 4));
+            svg.append(String.format(
+                "<text x=\"%d\" y=\"%d\" font-size=\"9\" fill=\"#8ea3c0\" text-anchor=\"%s\">%s</text>",
+                tx, axisY + 16, anchors[t], t == 0 ? "0" : formatDuration(ticks[t])));
+        }
         svg.append(String.format(
             "<text x=\"%d\" y=\"%d\" font-size=\"10\" fill=\"#8ea3c0\" text-anchor=\"middle\">Duration</text>",
-            padL + plotW / 2, height - 8));
-
-        // Status badge text
-        svg.append(String.format(
-            "<text x=\"%d\" y=\"%d\" font-size=\"13\" font-weight=\"700\" fill=\"%s\">%s</text>",
-            padL, padT + 28, budgetStateColor(snap), budgetStateLabel(snap)));
+            padL + plotW / 2, height - 6));
         return svg.toString();
     }
 
@@ -2646,8 +2733,8 @@ public class ForgeSettingsDialog extends Dialog {
         // 1. Calculation Progress / Time
         int timeFillW = (int) (Math.min(100.0, progressPct) / 100.0 * plotW);
         svg.append(String.format(
-            "<text x=\"%d\" y=\"%d\" font-size=\"11\" font-weight=\"600\" fill=\"#c3d0e5\">Calculation Progress / Time</text>",
-            padL - 8, barY[0] + 12));
+            "<text x=\"%d\" y=\"%d\" font-size=\"11\" font-weight=\"600\" fill=\"#c3d0e5\" text-anchor=\"end\">Calculation Progress / Time</text>",
+            padL - 12, barY[0] + 12));
         svg.append(String.format(
             "<rect x=\"%d\" y=\"%d\" width=\"%d\" height=\"%d\" rx=\"4\" fill=\"#1e293b\" stroke=\"#33415c\" stroke-width=\"1\" />",
             padL, barY[0], plotW, barH));
@@ -2668,8 +2755,8 @@ public class ForgeSettingsDialog extends Dialog {
         int memFillW = (int) (memPct / 100.0 * plotW);
         String memBarColor = memPct > 85.0 ? "#ef4444" : (memPct > 65.0 ? "#f59e0b" : "#10b981");
         svg.append(String.format(
-            "<text x=\"%d\" y=\"%d\" font-size=\"11\" font-weight=\"600\" fill=\"#c3d0e5\">Allocated System RAM / Memory Usage</text>",
-            padL - 8, barY[1] + 12));
+            "<text x=\"%d\" y=\"%d\" font-size=\"11\" font-weight=\"600\" fill=\"#c3d0e5\" text-anchor=\"end\">Allocated System RAM / Memory Usage</text>",
+            padL - 12, barY[1] + 12));
         svg.append(String.format(
             "<rect x=\"%d\" y=\"%d\" width=\"%d\" height=\"%d\" rx=\"4\" fill=\"#1e293b\" stroke=\"#33415c\" stroke-width=\"1\" />",
             padL, barY[1], plotW, barH));
@@ -2688,8 +2775,8 @@ public class ForgeSettingsDialog extends Dialog {
         double tpsPct = tpsAvailable ? Math.min(100.0, tps / 2000.0 * 100.0) : 0.0;
         int tpsFillW = (int) (tpsPct / 100.0 * plotW);
         svg.append(String.format(
-            "<text x=\"%d\" y=\"%d\" font-size=\"11\" font-weight=\"600\" fill=\"#c3d0e5\">Token Throughput (Tokens / sec)</text>",
-            padL - 8, barY[2] + 12));
+            "<text x=\"%d\" y=\"%d\" font-size=\"11\" font-weight=\"600\" fill=\"#c3d0e5\" text-anchor=\"end\">Token Throughput (Tokens / sec)</text>",
+            padL - 12, barY[2] + 12));
         svg.append(String.format(
             "<rect x=\"%d\" y=\"%d\" width=\"%d\" height=\"%d\" rx=\"4\" fill=\"#1e293b\" stroke=\"#33415c\" stroke-width=\"1\" />",
             padL, barY[2], plotW, barH));
@@ -2707,8 +2794,8 @@ public class ForgeSettingsDialog extends Dialog {
         // 4. Process CPU Utilization (real measurement)
         int cpuFillW = (int) (Math.min(100.0, Math.max(0.0, cpu)) / 100.0 * plotW);
         svg.append(String.format(
-            "<text x=\"%d\" y=\"%d\" font-size=\"11\" font-weight=\"600\" fill=\"#c3d0e5\">Process CPU Utilization (measured)</text>",
-            padL - 8, barY[3] + 12));
+            "<text x=\"%d\" y=\"%d\" font-size=\"11\" font-weight=\"600\" fill=\"#c3d0e5\" text-anchor=\"end\">Process CPU Utilization (measured)</text>",
+            padL - 12, barY[3] + 12));
         svg.append(String.format(
             "<rect x=\"%d\" y=\"%d\" width=\"%d\" height=\"%d\" rx=\"4\" fill=\"#1e293b\" stroke=\"#33415c\" stroke-width=\"1\" />",
             padL, barY[3], plotW, barH));

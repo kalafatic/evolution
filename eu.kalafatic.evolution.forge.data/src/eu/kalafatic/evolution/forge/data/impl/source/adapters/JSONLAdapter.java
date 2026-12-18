@@ -1,5 +1,6 @@
 package eu.kalafatic.evolution.forge.data.impl.source.adapters;
 
+import eu.kalafatic.evolution.forge.data.api.CanonicalSampleMetadata;
 import eu.kalafatic.evolution.forge.data.api.NormalizedMessage;
 import eu.kalafatic.evolution.forge.data.api.NormalizedSample;
 import eu.kalafatic.evolution.forge.data.api.TrainingSampleType;
@@ -127,6 +128,21 @@ public class JSONLAdapter implements StreamingDatasetSourceAdapter {
             JSONObject meta = json.optJSONObject("metadata");
             if (meta != null) {
                 for (Object k : meta.keySet()) sample.getMetadata().put(String.valueOf(k), meta.opt(String.valueOf(k)));
+            }
+            String splitRaw = null;
+            for (String k : new String[]{"sourceSplit", "split", "partition"}) {
+                if (json.has(k) && !json.isNull(k)) {
+                    String v = json.optString(k, "");
+                    if (!v.isBlank()) { splitRaw = v; break; }
+                }
+            }
+            if (splitRaw != null) CanonicalSampleMetadata.applySourceSplit(sample, splitRaw);
+            else {
+                Object metaSplit = sample.getMetadata().get(CanonicalSampleMetadata.SOURCE_SPLIT);
+                if (metaSplit == null) {
+                    Object ms = sample.getMetadata().get("split");
+                    if (ms != null) CanonicalSampleMetadata.applySourceSplit(sample, String.valueOf(ms));
+                }
             }
         }
         return sample;

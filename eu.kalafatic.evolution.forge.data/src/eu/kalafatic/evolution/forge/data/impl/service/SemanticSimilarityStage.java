@@ -63,6 +63,14 @@ public final class SemanticSimilarityStage {
 
     public static StageResult run(File trainSpool, File valSpool, Path workDir,
                                   SemanticSimilarityConfig config, SemanticEmbeddingProvider provider) {
+        return run(trainSpool, valSpool, workDir, config, provider, null);
+    }
+
+    public static StageResult run(File trainSpool, File valSpool, Path workDir,
+                                  SemanticSimilarityConfig config, SemanticEmbeddingProvider provider,
+                                  java.util.function.BooleanSupplier cancellationSupplier) {
+        final java.util.function.BooleanSupplier cancellation = cancellationSupplier != null
+                ? cancellationSupplier : () -> false;
         StageResult result = new StageResult();
         JSONObject report = new JSONObject();
         report.put("schemaVersion", "evodata-semantic-similarity-1");
@@ -123,6 +131,7 @@ public final class SemanticSimilarityStage {
         RandomAccessFile union = null;
         RandomAccessFile hashes = null;
         BufferedWriter pairWriter = null;
+        long[] progress = new long[2]; // records parsed, provider batches
         try {
             Files.deleteIfExists(vectorsFile);
             Files.deleteIfExists(chainFile);
@@ -185,9 +194,14 @@ public final class SemanticSimilarityStage {
                         batchVal.add(spoolVal[sp]);
                         batchIndexes.add(recordIndex);
                         recordIndex++;
+                        progress[0] = recordIndex;
+                        if (cancellation.getAsBoolean()) throw new java.util.concurrent.CancellationException("Semantic similarity cancelled");
                         if (!spoolVal[sp]) trainLineCount++;
                         if (batchTexts.size() >= batchSize) {
+                            if (cancellation.getAsBoolean()) throw new java.util.concurrent.CancellationException("Semantic similarity cancelled");
                             List<float[]> vecs = provider.embed(new ArrayList<>(batchTexts));
+                            progress[1]++;
+                            if (cancellation.getAsBoolean()) throw new java.util.concurrent.CancellationException("Semantic similarity cancelled");
                             if (vecs == null || vecs.size() != batchTexts.size()) {
                                 throw new IllegalStateException("embedding provider returned "
                                         + (vecs == null ? "null" : vecs.size())
@@ -217,7 +231,10 @@ public final class SemanticSimilarityStage {
                 }
             }
             if (!batchTexts.isEmpty()) {
+                if (cancellation.getAsBoolean()) throw new java.util.concurrent.CancellationException("Semantic similarity cancelled");
                 List<float[]> vecs = provider.embed(new ArrayList<>(batchTexts));
+                progress[1]++;
+                if (cancellation.getAsBoolean()) throw new java.util.concurrent.CancellationException("Semantic similarity cancelled");
                 if (vecs == null || vecs.size() != batchTexts.size()) {
                     throw new IllegalStateException("embedding provider returned "
                             + (vecs == null ? "null" : vecs.size())
@@ -290,9 +307,17 @@ public final class SemanticSimilarityStage {
             report.put("available", true);
             report.put("method", activeMethod);
             report.put("model", activeModel);
+            report.put("embeddingModelIdentity", activeModel);
+            report.put("endpoint", activeMethod);
             report.put("providerModel", activeModel);
+            report.put("provider", provider.provenance());
+            report.put("processingCounts", new JSONObject()
+                    .put("recordsProcessed", recordIndex)
+                    .put("providerBatches", progress[1])
+                    .put("failureCount", 0));
             report.put("recordsProcessed", recordIndex);
             report.put("dimension", dimension);
+            report.put("vectorDimension", dimension);
             report.put("candidateComparisons", candidateComparisons);
             report.put("candidatePairs", candidatePairs);
             report.put("outcomes", outcomeJson);
@@ -350,7 +375,26 @@ public final class SemanticSimilarityStage {
             result.groupFile = null;
             result.repartitionRequired = false;
             result.available = false;
-            result.report = unavailable(report, ex.getClass().getSimpleName() + ": " + ex.getMessage());
+            if (ex instanceof java.util.concurrent.CancellationException) {
+                report.put("status", "CANCELLED");
+                report.put("available", false);
+                report.put("cancelled", true);
+                report.put("reason", ex.getMessage() != null ? ex.getMessage() : "cancelled");
+                report.put("recordsProcessedBeforeCancel", progress[0]);
+                report.put("providerBatchesBeforeCancel", progress[1]);
+                report.put("provider", provider != null ? provider.provenance() : new JSONObject());
+                report.put("removalPolicy", "PRESERVE_ALL_RECORDS");
+                report.put("autoRemovedRecords", 0L);
+                result.report = report;
+                return result;
+            }
+            JSONObject unavailableReport = unavailable(report,
+                    ex.getClass().getSimpleName() + ": " + ex.getMessage());
+            unavailableReport.put("failureCount", 1);
+            unavailableReport.put("processedBeforeFailure", progress[0]);
+            unavailableReport.put("providerBatchesBeforeFailure", progress[1]);
+            unavailableReport.put("provider", provider != null ? provider.provenance() : new JSONObject());
+            result.report = unavailableReport;
             return result;
         }
     }

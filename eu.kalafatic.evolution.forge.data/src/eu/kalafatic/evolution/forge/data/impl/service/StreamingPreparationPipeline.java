@@ -227,9 +227,16 @@ public final class StreamingPreparationPipeline {
                 if (cancelled || session.isTargetReached()) break;
             }
 
-            session.finalizePartitions(sourceConfig != null ? sourceConfig.getSourceType() : "MULTI_SOURCE");
+            try {
+                session.finalizePartitions(sourceConfig != null ? sourceConfig.getSourceType() : "MULTI_SOURCE");
+            } catch (java.util.concurrent.CancellationException cex) {
+                result.setStatus(DatasetPreparationResult.Status.CANCELLED);
+                log(context, "[FORGE-PROCESS] Dataset preparation cancelled: " + cex.getMessage()
+                        + "; previous datasets untouched.");
+                return;
+            }
 
-            if (cancelled) {
+            if (cancelled || context.isCancelled()) {
                 result.setStatus(DatasetPreparationResult.Status.CANCELLED);
                 log(context, "[FORGE-PROCESS] Dataset preparation cancelled; previous datasets untouched.");
                 return;
@@ -253,10 +260,15 @@ public final class StreamingPreparationPipeline {
                 return;
             }
 
-            int familyCount = 0, familyDocs = 0;
-            for (Integer v : session.templateFamilies().values()) if (v >= 2) { familyCount++; familyDocs += v; }
-            log(context, String.format("[FORGE-QUALITY] qualityRejections=%s templateFamilies=%d templateDocuments=%d",
-                    session.qualityRejectReasons(), familyCount, familyDocs));
+            JSONObject templateSummary = session.templateFamilySummary();
+            int familyCount = templateSummary.optInt("templateFamiliesCount", 0);
+            long familyDocs = templateSummary.optLong("templateFamilyDocuments", 0);
+            log(context, String.format("[FORGE-QUALITY] qualityRejections=%s templateFamilies=%d templateDocuments=%d templatesObserved=%d templatesTrackedExactly=%d templatesEstimated=%d templatesNotClassified=%d",
+                    session.qualityRejectReasons(), familyCount, familyDocs,
+                    templateSummary.optLong("templateKeysObserved", 0),
+                    templateSummary.optLong("templateKeysTrackedExactly", 0),
+                    templateSummary.optLong("templateKeysEstimated", 0),
+                    templateSummary.optLong("templateKeysNotClassified", 0)));
 
             session.populateStats(stats);
             boolean partial = !result.getFailedSources().isEmpty() && !result.getSuccessfulSources().isEmpty();

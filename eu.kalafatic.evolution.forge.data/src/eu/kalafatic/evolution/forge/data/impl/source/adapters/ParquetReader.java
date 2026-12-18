@@ -61,6 +61,26 @@ public final class ParquetReader {
 
     private ParquetReader() {}
 
+    /** Explicit bounded row-group memory policy (fail explicitly, never OOM). */
+    private static long maxRowGroupBytes() {
+        long configured = Long.getLong("evolution.dataset.parquet.maxRowGroupBytes", -1L);
+        if (configured > 0) return configured;
+        long adaptive = Math.max(16L * 1024L * 1024L, Runtime.getRuntime().maxMemory() / 8L);
+        return Math.min(512L * 1024L * 1024L, adaptive);
+    }
+
+    private static long maxPageBytes() {
+        long configured = Long.getLong("evolution.dataset.parquet.maxPageBytes", -1L);
+        if (configured > 0) return configured;
+        long adaptive = Math.max(8L * 1024L * 1024L, Runtime.getRuntime().maxMemory() / 16L);
+        return Math.min(128L * 1024L * 1024L, adaptive);
+    }
+
+    private static long maxFooterBytes() {
+        return Long.getLong("evolution.dataset.parquet.maxFooterBytes", 32L * 1024L * 1024L);
+    }
+
+
     // ------------------------------------------------------------------
     // Public API
     // ------------------------------------------------------------------
@@ -93,7 +113,20 @@ public final class ParquetReader {
 
     private static void forEachRowInGroup(RandomAccessFile raf, RowGroupMeta rg, List<Leaf> schemaTree,
                                           Consumer<JSONObject> consumer) throws IOException {
+        if (rg.numRows > Integer.MAX_VALUE) {
+            throw new IOException("Parquet row group has too many rows: " + rg.numRows);
+        }
+        long estimate = rg.totalByteSize;
+        if (estimate <= 0) {
+            for (ColumnMeta cm : rg.columns) estimate += Math.max(cm.totalUncompressedSize, cm.totalCompressedSize);
+        }
+        long limit = maxRowGroupBytes();
+        if (estimate > limit) {
+            throw new IOException("Parquet row group estimated uncompressed size " + estimate
+                    + " bytes exceeds explicit limit " + limit + " bytes (set evolution.dataset.parquet.maxRowGroupBytes)");
+        }
         int numRows = (int) rg.numRows;
+        if (numRows <= 0) return;
         List<Leaf> decodedLeaves = new ArrayList<>();
         List<Object[]> columns = new ArrayList<>();
         for (ColumnMeta cm : rg.columns) {
@@ -216,12 +249,14 @@ public final class ParquetReader {
         int codec;
         long numValues;
         long totalCompressedSize;
+        long totalUncompressedSize;
         long dataPageOffset;
         long dictionaryPageOffset = -1;
     }
 
     private static final class RowGroupMeta {
         long numRows;
+        long totalByteSize;
         List<ColumnMeta> columns = new ArrayList<>();
     }
 
@@ -282,6 +317,10 @@ public final class ParquetReader {
             raf.readFully(tail);
             long footerLen = readU32LE(tail, 0);
             if (footerLen <= 0 || footerLen > len) return null;
+            if (footerLen > maxFooterBytes()) {
+                throw new IOException("Parquet footer length " + footerLen
+                        + " exceeds explicit limit " + maxFooterBytes());
+            }
             raf.seek(len - 8 - footerLen);
             byte[] footerBytes = new byte[(int) footerLen];
             raf.readFully(footerBytes);
@@ -344,7 +383,7 @@ public final class ParquetReader {
             parseStruct(c, (fieldId, type) -> {
                 switch (fieldId) {
                     case 1: rg.columns = parseColumns(c); break;
-                    case 2: c.readZigZag(); break; // total_byte_size
+                    case 2: rg.totalByteSize = c.readZigZag(); break; // total_byte_size
                     case 3: rg.numRows = c.readZigZag(); break;
                     case 4: c.skip(type); break; // sorting_columns
                     case 5: c.readZigZag(); break; // file_offset
@@ -384,7 +423,7 @@ public final class ParquetReader {
                 case 3: cm.path = c.readStringList(); break;
                 case 4: cm.codec = (int) c.readZigZag(); break;
                 case 5: cm.numValues = c.readZigZag(); break;
-                case 6: c.readZigZag(); break; // total_uncompressed_size
+                case 6: cm.totalUncompressedSize = c.readZigZag(); break; // total_uncompressed_size
                 case 7: cm.totalCompressedSize = c.readZigZag(); break;
                 case 8: c.skip(type); break; // key_value_metadata
                 case 9: cm.dataPageOffset = c.readZigZag(); break;
@@ -514,7 +553,13 @@ public final class ParquetReader {
             }
         });
         int headerLen = c.pos;
-        int compressedSize = (int) comp[0];
+        long compressedSizeLong = comp[0];
+        long pageLimit = maxPageBytes();
+        if (compressedSizeLong > pageLimit || uncomp[0] > pageLimit) {
+            throw new IOException("Parquet page size exceeds explicit limit " + pageLimit
+                    + " bytes (compressed=" + compressedSizeLong + ", uncompressed=" + uncomp[0] + ")");
+        }
+        int compressedSize = (int) compressedSizeLong;
         raf.seek(offset + headerLen);
         byte[] compressed = new byte[compressedSize];
         raf.readFully(compressed);

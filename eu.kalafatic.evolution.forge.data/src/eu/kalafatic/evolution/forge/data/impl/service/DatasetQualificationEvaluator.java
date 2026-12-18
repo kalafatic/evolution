@@ -74,6 +74,7 @@ public final class DatasetQualificationEvaluator {
                                             List<String> failedSources, String requestedLanguage,
                                             String sourceType) {
         JSONObject report = baseReport();
+        JSONArray recordDiagnostics = new JSONArray();
         long totalKnown = trainCount + valCount;
         int stride = (int) Math.max(1L, (totalKnown + SAMPLE_TARGET_RECORDS - 1) / SAMPLE_TARGET_RECORDS);
         QualityState q = new QualityState();
@@ -159,8 +160,10 @@ public final class DatasetQualificationEvaluator {
 
                     String declaredLang = sample.getLanguage();
                     String detectedLang = str(sample.getMetadata().get("detectedLanguage"), "");
-                    if (!declaredLang.isBlank() && !detectedLang.isBlank()
-                            && !"unknown".equals(detectedLang) && !declaredLang.equalsIgnoreCase(detectedLang)) {
+                    double detectedConfidence = toDouble(sample.getMetadata().get("languageConfidence"), 0.0);
+                    if (declaredLang != null && !declaredLang.isBlank() && !detectedLang.isBlank()
+                            && !"unknown".equals(detectedLang) && detectedConfidence >= 0.55
+                            && !declaredLang.equalsIgnoreCase(detectedLang)) {
                         q.languageMismatch++;
                     }
                     if (requestedLanguage != null && !requestedLanguage.isBlank()
@@ -168,7 +171,24 @@ public final class DatasetQualificationEvaluator {
                             && !requestedLanguage.equalsIgnoreCase(detectedLang)) {
                         q.requestedLanguageMismatch++;
                     }
-                    inspectRecordQuality(sample, trimmed, q);
+                    List<String> recordFlags = new ArrayList<>();
+                    int recordSeverity = inspectRecordQuality(sample, trimmed, q, recordFlags);
+                    if (!recordFlags.isEmpty()) {
+                        JSONObject rd = new JSONObject();
+                        rd.put("recordIndex", totalRecords - 1);
+                        rd.put("partition", isVal ? "validation" : "training");
+                        rd.put("hash", sample.getHash());
+                        rd.put("severity", recordSeverity);
+                        rd.put("decision", recordSeverity >= 3 ? "REJECT" : recordSeverity == 2 ? "REVIEW" : "WARNING");
+                        JSONArray reasonArr = new JSONArray();
+                        for (String rf : recordFlags) reasonArr.put(rf);
+                        rd.put("reasons", reasonArr);
+                        rd.put("detectedLanguage", detectedLang);
+                        if (declaredLang != null && !declaredLang.isBlank()) rd.put("declaredLanguage", declaredLang);
+                        rd.put("contentClass", cls);
+                        rd.put("length", len);
+                        recordDiagnostics.put(rd);
+                    }
 
                     if (globalIndex % stride == 0) {
                         sampleRecords++;
@@ -216,6 +236,8 @@ public final class DatasetQualificationEvaluator {
                 .put("truncated", q.truncated)
                 .put("metadataOnly", q.metadataOnly));
         report.put("contentQuality", contentQuality);
+        report.put("recordDiagnostics", recordDiagnostics);
+        report.put("evaluatorVersion", DatasetQualification.QUALITY_POLICY_VERSION);
 
         report.put("acceptedRecords", totalRecords);
         report.put("preparationRejectedRecords", rejectedPrep);
@@ -308,7 +330,9 @@ public final class DatasetQualificationEvaluator {
             JSONArray pw = prepDiagnostics.optJSONArray("warnings");
             if (pw != null) for (int i = 0; i < pw.length(); i++) warnings.put("PREPARATION: " + pw.optString(i));
             long extWarnings = prepDiagnostics.optLong("extractionWarningsTotal", 0);
-            if (extWarnings > 0) warnings.put("EXTRACTION_WARNINGS: " + extWarnings + " extraction warning(s) recorded");
+            // Extraction limitations are recorded as diagnostics, not dataset blockers.
+            report.put("extractionWarningsTotal", extWarnings);
+            report.put("recordsRepairedDuringPreparation", prepDiagnostics.optLong("recordsRepaired", 0));
         }
         if (!leakageVerified) warnings.put("LEAKAGE_UNVERIFIED: leakage report missing or not verified");
         if (valRecords == 0 && trainRecords > 0) warnings.put("VALIDATION_EMPTY: validation partition contains no records");
@@ -333,12 +357,36 @@ public final class DatasetQualificationEvaluator {
             warnings.put("LANGUAGE_DECLARATION_MISMATCH: " + q.languageMismatch
                     + " record(s) have declared language differing from detected language");
         }
-        if (q.review > 0) warnings.put("REVIEW_RECORDS: " + q.review + " record(s) flagged for review");
-        if (q.reject > 0) warnings.put("REJECT_RECORDS: " + q.reject + " record(s) exhibit severe quality defects");
-        if (q.metadataOverhead > 0) warnings.put("METADATA_OVERHEAD: " + q.metadataOverhead + " record(s)");
-        if (q.metadataOnly > 0) warnings.put("METADATA_ONLY: " + q.metadataOnly + " metadata-only record(s)");
+        // Isolated defective records are reported in contentQuality decisions/reasons and
+        // recordDiagnostics, but only a material share of warnings/review records is escalated
+        // into dataset-level warning/block categories. This prevents a handful of defective
+        // records from invalidating an otherwise useful dataset.
+        double warningShare = totalRecords == 0 ? 0.0 : (double) q.warning / totalRecords;
+        double reviewShare = totalRecords == 0 ? 0.0 : (double) q.review / totalRecords;
+        boolean materialWarning = q.warning > 0 && (warningShare > 0.05 || q.warning >= 25);
+        boolean materialReview = q.review > 0 && reviewShare > 0.05;
+        boolean materialReject = q.reject > 0 && (double) q.reject / Math.max(1, totalRecords) > 0.05;
+        if (materialWarning) warnings.put("QUALITY_WARNING_RECORDS: " + q.warning + " record(s) have minor content warnings");
+        if (materialReview) warnings.put("REVIEW_RECORDS: " + q.review + " record(s) flagged for review");
+        if (materialReject) warnings.put("REJECT_RECORDS: " + q.reject + " record(s) exhibit severe quality defects");
+        boolean materialMetadata = q.metadataOverhead > 0 && (double) q.metadataOverhead / Math.max(1, totalRecords) > 0.05;
+        if (materialMetadata) warnings.put("METADATA_OVERHEAD: " + q.metadataOverhead + " record(s)");
+        boolean materialMetadataOnly = q.metadataOnly > 0 && (double) q.metadataOnly / Math.max(1, totalRecords) > 0.05;
+        if (materialMetadataOnly) warnings.put("METADATA_ONLY: " + q.metadataOnly + " metadata-only record(s)");
+        report.put("isolatedRecordFindings", new JSONObject()
+                .put("warningRecords", q.warning)
+                .put("reviewRecords", q.review)
+                .put("rejectRecords", q.reject)
+                .put("warningShare", round(warningShare))
+                .put("reviewShare", round(reviewShare)));
         warnings.put("TOKENIZER_NOT_EVALUATED: tokenizer compatibility has not been evaluated yet");
         report.put("warnings", warnings);
+        report.put("warningDetails", buildWarningDetails(warnings));
+        JSONArray diagnosticLimitations = new JSONArray();
+        if (prepDiagnostics != null && prepDiagnostics.optJSONArray("diagnosticLimitations") != null) {
+            diagnosticLimitations = prepDiagnostics.optJSONArray("diagnosticLimitations");
+        }
+        report.put("diagnosticLimitations", diagnosticLimitations);
         report.put("unsupportedContent", new JSONObject()
                 .put("failedSources", new JSONArray(failedSources == null ? List.of() : failedSources))
                 .put("preparationWarnings", prepDiagnostics != null && prepDiagnostics.optJSONArray("warnings") != null
@@ -378,17 +426,15 @@ public final class DatasetQualificationEvaluator {
         }
     }
 
-    private static void inspectRecordQuality(NormalizedSample sample, String text, QualityState q) {
+    private static int inspectRecordQuality(NormalizedSample sample, String text, QualityState q, List<String> flags) {
         int severity = 0;
-        List<String> flags = new ArrayList<>();
         int len = text.length();
         if (text.trim().isEmpty()) {
             flags.add("empty_or_near_empty"); severity = Math.max(severity, 3); q.extremelyShort++;
         } else if (len < 20 || countWords(text) < 3) {
-            // Short conversational turns are common in valid dialogue corpora: record as a
-            // warning rather than a review/reject condition, while genuinely empty records
-            // remain severe.
-            flags.add("very_short_record"); severity = Math.max(severity, 1); q.extremelyShort++;
+            // Short conversational turns and concise answers are legitimate content; only
+            // genuinely empty records are severe. Count for diagnostics without flagging.
+            q.extremelyShort++;
         }
         int replacement = 0, control = 0, invalidSurrogate = 0;
         for (int i = 0; i < text.length(); i++) {
@@ -401,27 +447,52 @@ public final class DatasetQualificationEvaluator {
         if (replacement > 0) q.replacementChars++;
         if (control > 0) q.controlChars++;
         if (invalidSurrogate > 0) q.invalidSurrogate++;
-        if (replacement * 100 > Math.max(1, len) * 2 || control * 100 > Math.max(1, len) * 2 || invalidSurrogate > 0) {
+        if ((replacement + control) * 100 > Math.max(1, len) * 2 || invalidSurrogate > 0) {
             flags.add("corrupted_or_binary_text"); severity = Math.max(severity, 3); q.binary++;
         } else if (replacement > 0 || control > 0) {
-            flags.add("minor_control_or_replacement_chars"); severity = Math.max(severity, 2);
+            // Source corruption can be a real data defect. Up to ~1% is a warning;
+            // more than 1% is review-worthy; over 2% is severe (handled above).
+            boolean minor = (replacement + control) * 1000L <= Math.max(1L, (long) len) * 10L;
+            flags.add("minor_control_or_replacement_chars"); severity = Math.max(severity, minor ? 1 : 2);
         }
         if (longestRepeatRun(text) > Math.max(40, Math.min(2000, len / 2)) && len > 40) {
             flags.add("repeated_characters"); severity = Math.max(severity, 2); q.repeatedChars++;
         }
+        Object classObj = sample.getMetadata().get(ContentClassifier.METADATA_KEY);
+        String contentClass = classObj == null ? ContentClassifier.UNKNOWN : String.valueOf(classObj);
+        boolean conversational = ContentClassifier.CONVERSATION.equals(contentClass)
+                || sample.getType() == TrainingSampleType.CONVERSATION
+                || sample.getType() == TrainingSampleType.CHAT;
         if (hasRepeatedSentences(text)) {
-            flags.add("repeated_sentences_or_paragraphs"); severity = Math.max(severity, 2); q.repeatedSentences++;
+            // Instruction-following conversations legitimately quote/rewrite source text;
+            // only flag degenerate repetition where nearly all content is identical.
+            if (!conversational || isDegenerateRepetition(text)) {
+                flags.add("repeated_sentences_or_paragraphs"); severity = Math.max(severity, 2); q.repeatedSentences++;
+            }
         }
         if (hasRepeatedParagraphs(text)) {
-            flags.add("repeated_paragraphs"); severity = Math.max(severity, 2); q.repeatedParagraphs++;
+            if (!conversational || isDegenerateRepetition(text)) {
+                flags.add("repeated_paragraphs"); severity = Math.max(severity, 2); q.repeatedParagraphs++;
+            }
         }
         String lower = text.toLowerCase(Locale.ROOT);
         int html = countOccurrences(lower, "<div") + countOccurrences(lower, "<span") + countOccurrences(lower, "</p>")
                 + countOccurrences(lower, "&nbsp;") + countOccurrences(lower, "javascript:");
-        if (html >= 2) { flags.add("html_residue"); severity = Math.max(severity, 2); q.htmlResidue++; }
-        int mojibake = countOccurrences(text, "Ã") + countOccurrences(text, "Â") + countOccurrences(text, "â€") + countOccurrences(text, "ï¿½");
+        // Code/JSX/HTML examples inside conversations or code documents are legitimate content,
+        // not extraction residue.
+        boolean codeLikeContext = ContentClassifier.CONVERSATION.equals(contentClass)
+                || ContentClassifier.SOURCE_CODE.equals(contentClass)
+                || ContentClassifier.CONFIGURATION.equals(contentClass)
+                || ContentClassifier.STRUCTURED_TABLE.equals(contentClass)
+                || ContentClassifier.TECHNICAL_DOCUMENTATION.equals(contentClass);
+        if (html >= 2 && !codeLikeContext) {
+            boolean markupExample = text.indexOf('`') >= 0 || text.contains("&lt;")
+                    || lower.contains("example") || lower.contains("markup");
+            flags.add("html_residue"); severity = Math.max(severity, markupExample ? 1 : 2); q.htmlResidue++;
+        }
+        int mojibake = countMojibakeSequences(text);
         if (mojibake >= 2) { flags.add("broken_encoding"); severity = Math.max(severity, 2); q.brokenEncoding++; }
-        if (len > 200_000) { flags.add("extremely_long_record"); severity = Math.max(severity, 1); q.extremelyLong++; }
+        if (len > 200_000) { q.extremelyLong++; } // diagnostic count only; long useful documents are preserved
         String meta = String.valueOf(sample.getMetadata());
         if (meta.length() > Math.max(2048, len * 2)) { flags.add("metadata_overhead"); severity = Math.max(severity, 1); q.metadataOverhead++; }
         if (sample.getType() == TrainingSampleType.CONVERSATION || sample.getType() == TrainingSampleType.CHAT) {
@@ -442,18 +513,49 @@ public final class DatasetQualificationEvaluator {
         if (ContentClassifier.METADATA_ONLY.equals(sample.getMetadata().get(ContentClassifier.METADATA_KEY))) {
             flags.add("metadata_only_record"); severity = Math.max(severity, 1);
         }
-        int balanced = imbalance(text, '{', '}') + imbalance(text, '(', ')');
-        if (balanced > 0 && len > 40 && !ContentClassifier.SOURCE_CODE.equals(sample.getMetadata().get(ContentClassifier.METADATA_KEY))) {
+        // Bracket imbalance is only weak evidence of truncation in plain prose.
+        // Technical/mathematical documents legitimately contain asymmetric notation
+        // (LaTeX, intervals, code snippets, matrices), so do not classify those as
+        // possible truncation.
+        boolean mathOrCodeText = ContentClassifier.TECHNICAL_DOCUMENTATION.equals(contentClass)
+                || text.indexOf('$') >= 0 || text.indexOf('`') >= 0 || text.indexOf('\\') >= 0
+                || text.indexOf('=') >= 0 || text.indexOf('^') >= 0 || text.indexOf('_') >= 0
+                || text.indexOf('|') >= 0 || text.indexOf('∫') >= 0 || text.indexOf('∑') >= 0
+                || text.indexOf('√') >= 0 || text.indexOf('π') >= 0
+                || text.indexOf('≤') >= 0 || text.indexOf('≥') >= 0;
+        if (!codeLikeContext && !mathOrCodeText && len > 120 && hasMeaningfulBracketImbalance(text)) {
             flags.add("unbalanced_brackets_possible_truncation"); severity = Math.max(severity, 1); q.truncated++;
         }
         if (flags.isEmpty()) {
             q.accept++;
-            return;
+            return 0;
         }
         for (String f : flags) q.reasonCounts.merge(f, 1L, Long::sum);
         if (severity >= 3) q.reject++;
         else if (severity == 2) q.review++;
         else q.warning++;
+        return severity;
+    }
+
+    /** Counts only real mojibake byte-sequence patterns; standalone Â/Ã accents in
+     * mathematical notation (e.g. operator Â, unit vectors) are not broken encoding. */
+    private static int countMojibakeSequences(String text) {
+        if (text == null || text.isEmpty()) return 0;
+        int count = 0;
+        int len = text.length();
+        for (int i = 0; i < len; i++) {
+            char c = text.charAt(i);
+            if (c == 'Ã' && i + 1 < len && text.charAt(i + 1) >= 0x80 && text.charAt(i + 1) <= 0xBF) {
+                count++; i++;
+            } else if (c == 'Â' && i + 1 < len && text.charAt(i + 1) >= 0x80 && text.charAt(i + 1) <= 0xBF) {
+                count++; i++;
+            } else if (c == 'â' && i + 1 < len && text.charAt(i + 1) == '€') {
+                count++; i++;
+            } else if (c == 'ï' && i + 2 < len && text.charAt(i + 1) == '¿' && text.charAt(i + 2) == '½') {
+                count++; i += 2;
+            }
+        }
+        return count;
     }
 
     private static int countWords(String s) {
@@ -588,9 +690,15 @@ public final class DatasetQualificationEvaluator {
             counts.merge(t, 1, Integer::sum);
         }
         if (total < 4) return false;
-        int repeats = 0;
-        for (Integer c : counts.values()) if (c >= 2) repeats += c;
-        return repeats >= Math.max(3, total / 2);
+        int repeats = 0, maxCount = 0;
+        for (Integer c : counts.values()) {
+            if (c >= 2) repeats += c;
+            if (c > maxCount) maxCount = c;
+        }
+        // Creative writing, songs and poems legitimately repeat choruses/refrains.
+        // Flag only degenerate repetition that dominates the document.
+        return repeats >= Math.max(4, (int) Math.ceil(total * 0.70))
+                || (maxCount >= 4 && repeats >= (int) Math.ceil(total * 0.55));
     }
 
     private static boolean hasRepeatedParagraphs(String text) {
@@ -605,8 +713,46 @@ public final class DatasetQualificationEvaluator {
             counts.merge(t, 1, Integer::sum);
         }
         if (total < 3) return false;
-        for (Integer c : counts.values()) if (c >= 3) return true;
-        return false;
+        int repeats = 0, maxCount = 0;
+        for (Integer c : counts.values()) {
+            if (c >= 2) repeats += c;
+            if (c > maxCount) maxCount = c;
+        }
+        return (repeats >= (int) Math.ceil(total * 0.70) && maxCount >= 2)
+                || (maxCount >= 4 && repeats >= (int) Math.ceil(total * 0.55));
+    }
+
+    private static boolean isDegenerateRepetition(String text) {
+        String[] parts = text.split("[.!?]+\\s+|\\r?\\n{2,}");
+        if (parts.length < 4) return false;
+        Map<String, Integer> counts = new HashMap<>();
+        int total = 0, max = 0;
+        for (String p : parts) {
+            String t = p.trim().toLowerCase(Locale.ROOT);
+            if (t.length() < 15) continue;
+            total++;
+            int c = counts.merge(t, 1, Integer::sum);
+            if (c > max) max = c;
+        }
+        return total >= 4 && max >= 6 && counts.size() * 5 <= total;
+    }
+
+    private static boolean hasMeaningfulBracketImbalance(String text) {
+        // Remove numbered/lettered list markers only at line starts: "1)", "2.", "A)"
+        // are punctuation, not unmatched grouping brackets. Do not treat parenthetical
+        // tokens such as "(call them X)" as list markers.
+        String sanitized = text.replaceAll("(?m)^\\s*(?:\\d{1,4}|[A-Za-z])[.)](?=\\s|$)", " ");
+        int balanced = imbalance(sanitized, '{', '}') + imbalance(sanitized, '(', ')');
+        if (balanced <= 0) return false;
+        // Prose commonly includes unmatched math/emoticon parentheses; only flag when
+        // imbalance is more than a single stray symbol in a very long document.
+        int opens = 0, closes = 0;
+        for (int i = 0; i < sanitized.length(); i++) {
+            char c = sanitized.charAt(i);
+            if (c == '(' || c == '{') opens++;
+            else if (c == ')' || c == '}') closes++;
+        }
+        return balanced >= 2 && balanced * 20 >= Math.max(1, Math.min(opens, closes));
     }
 
     private static int countOccurrences(String text, String needle) {
@@ -623,6 +769,14 @@ public final class DatasetQualificationEvaluator {
             else if (c == close) { if (depth == 0) bad++; else depth--; }
         }
         return Math.abs(depth) + bad;
+    }
+
+    private static double toDouble(Object obj, double fallback) {
+        if (obj instanceof Number n) return n.doubleValue();
+        if (obj != null) {
+            try { return Double.parseDouble(String.valueOf(obj)); } catch (Exception ignored) {}
+        }
+        return fallback;
     }
 
     private static String str(Object obj, String fallback) {
@@ -713,7 +867,7 @@ public final class DatasetQualificationEvaluator {
             verdict = Verdict.REJECTED; reasons.add("severe content-quality rejection ratio " + round(rejectRatio));
         } else if (reviewRatio > 0.30) {
             verdict = Verdict.REQUIRES_REVIEW; reasons.add("content-quality review ratio " + round(reviewRatio));
-        } else if (warning > 0 || review > 0 || hasAnyWarning(report)) {
+        } else if (hasAnyWarning(report)) {
             verdict = Verdict.QUALIFIED_WITH_WARNINGS;
         } else {
             verdict = Verdict.QUALIFIED;
@@ -733,6 +887,26 @@ public final class DatasetQualificationEvaluator {
         JSONArray arr = new JSONArray();
         for (String r : reasons) arr.put(r);
         report.put("qualificationReasons", arr);
+    }
+
+    private static JSONArray buildWarningDetails(JSONArray warnings) {
+        JSONArray details = new JSONArray();
+        if (warnings == null) return details;
+        for (int wi = 0; wi < warnings.length(); wi++) {
+            String w = warnings.optString(wi);
+            String code = DatasetQualification.warningCode(w);
+            int colon = w.indexOf(':');
+            String message = colon >= 0 ? w.substring(colon + 1).trim() : w;
+            JSONObject detail = new JSONObject();
+            detail.put("code", code);
+            detail.put("category", DatasetQualification.warningCategory(code));
+            detail.put("severity", DatasetQualification.warningSeverity(code));
+            detail.put("provenance", "DatasetQualificationEvaluator");
+            detail.put("message", message);
+            detail.put("warning", w);
+            details.put(detail);
+        }
+        return details;
     }
 
     private static boolean hasAnyWarning(JSONObject report) {
@@ -769,6 +943,7 @@ public final class DatasetQualificationEvaluator {
             newWarn.put("TOKENIZER_SUITABILITY: " + tok.optString("suitabilityReason", "tokenizer suitability issues"));
         }
         report.put("warnings", newWarn);
+        report.put("warningDetails", buildWarningDetails(newWarn));
         String fp = artifact.getDatasetFingerprint();
         if (fp != null) report.put("datasetFingerprint", fp);
         rebuildVerdict(report);

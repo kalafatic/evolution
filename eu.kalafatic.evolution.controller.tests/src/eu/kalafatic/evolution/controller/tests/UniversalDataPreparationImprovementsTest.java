@@ -356,10 +356,7 @@ public class UniversalDataPreparationImprovementsTest {
     @Test
     public void pdfAdapterExtractsTextStreamsAndRejectsImageOnlyPdf() throws Exception {
         File pdf = tempFolder.newFile("simple.pdf");
-        String pdfText = "%PDF-1.4\n1 0 obj<</Length 44>>stream\n"
-                + "BT /F1 12 Tf (Hello PDF knowledge) Tj ET\n"
-                + "endstream\nendobj\n%%EOF\n";
-        Files.writeString(pdf.toPath(), pdfText, StandardCharsets.ISO_8859_1);
+        Files.write(pdf.toPath(), PDFFixtures.simpleTextPdf());
         List<NormalizedSample> samples = convert(pdf, "FILE");
         assertEquals(1, samples.size());
         assertTrue(samples.get(0).toFullText().contains("Hello PDF knowledge"));
@@ -370,8 +367,15 @@ public class UniversalDataPreparationImprovementsTest {
         // PDF with no text operators (e.g. scanned image) must be reported as unextractable,
         // never silently turned into garbage text.
         File empty = tempFolder.newFile("image_only.pdf");
-        Files.writeString(empty.toPath(), "%PDF-1.4\n1 0 obj<</Subtype /Image>>stream\nBINARYIMAGEDATA\nendstream\n%%EOF\n",
-                StandardCharsets.ISO_8859_1);
-        assertTrue(convert(empty, "FILE").isEmpty());
+        Files.write(empty.toPath(), PDFFixtures.imageOnlyScanned());
+        boolean rejected = false;
+        try {
+            convert(empty, "FILE");
+        } catch (Exception ex) {
+            rejected = true;
+            assertTrue("image-only PDF must report OCR requirement: " + ex.getMessage(),
+                    ex.getMessage() != null && ex.getMessage().toLowerCase(java.util.Locale.ROOT).contains("ocr"));
+        }
+        assertTrue("image-only PDF must fail explicitly (never empty success without OCR)", rejected);
     }
 }

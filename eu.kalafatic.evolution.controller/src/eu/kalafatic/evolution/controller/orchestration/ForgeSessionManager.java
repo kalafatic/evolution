@@ -197,7 +197,39 @@ public class ForgeSessionManager {
             synchronized (history) {
                 history.add(sample);
                 if (history.size() > 1000) {
+                    compactHistoryLocked();
+                }
+            }
+        }
+
+        /**
+         * Keeps the telemetry history bounded at ~1000 samples while preserving the
+         * complete training trajectory: the oldest sample and the newest 900 samples
+         * are kept verbatim, and older samples are deterministically decimated. This
+         * prevents long runs from losing their early loss curve (the previous
+         * remove(0) behavior left the live graph showing only the last ~1000 steps).
+         */
+        private void compactHistoryLocked() {
+            final int maxSamples = 1000;
+            final int keepRecent = 900;
+            while (history.size() > maxSamples) {
+                int size = history.size();
+                int split = Math.max(0, size - Math.min(keepRecent, size));
+                if (split <= 1) {
                     history.remove(0);
+                    continue;
+                }
+                List<MetricSample> compacted = new ArrayList<>(Math.min(maxSamples, size));
+                compacted.add(history.get(0));
+                for (int i = 2; i < split; i += 2) {
+                    compacted.add(history.get(i));
+                }
+                compacted.addAll(history.subList(split, size));
+                if (compacted.size() >= size) {
+                    history.remove(0);
+                } else {
+                    history.clear();
+                    history.addAll(compacted);
                 }
             }
         }

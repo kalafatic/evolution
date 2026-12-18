@@ -6,6 +6,7 @@ import eu.kalafatic.evolution.forge.data.api.source.DatasetInspection;
 import eu.kalafatic.evolution.forge.data.api.source.DatasetItem;
 import eu.kalafatic.evolution.forge.data.api.source.DatasetPreparationContext;
 import eu.kalafatic.evolution.forge.data.api.source.DatasetSourceAdapter;
+import eu.kalafatic.evolution.forge.data.api.source.StreamingDatasetSourceAdapter;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.NamedNodeMap;
@@ -22,7 +23,7 @@ import java.util.Map;
  * Secure XML adapter (XXE / DOCTYPE disabled). Preserves the element hierarchy as
  * indented {@code path: value} / attribute lines rather than flattening the document.
  */
-public class XMLAdapter implements DatasetSourceAdapter {
+public class XMLAdapter implements StreamingDatasetSourceAdapter {
 
     @Override
     public boolean supports(DatasetItem item) {
@@ -135,5 +136,13 @@ public class XMLAdapter implements DatasetSourceAdapter {
         String first = local(els.get(0));
         for (Element e : els) if (!local(e).equals(first)) return false;
         return true;
+    }
+
+    @Override
+    public void stream(DatasetItem item, DatasetPreparationContext context,
+                       java.util.function.Consumer<NormalizedSample> sink) throws Exception {
+        for (NormalizedSample s : convert(item, context)) {
+            if (s != null) LargeDocumentChunker.splitAndEmit(s, sink);
+        }
     }
 }

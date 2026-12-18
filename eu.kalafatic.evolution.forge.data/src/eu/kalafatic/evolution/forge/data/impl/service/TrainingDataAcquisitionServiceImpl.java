@@ -214,6 +214,9 @@ public class TrainingDataAcquisitionServiceImpl implements TrainingDataAcquisiti
                     }
                     DatasetSource source = sources.get(sourceIndex++);
                     if (source == null || !attemptedSourceNames.add(source.getSourceName())) continue;
+                    if (source instanceof eu.kalafatic.evolution.forge.data.impl.source.HuggingFaceDatasetSource hfSource) {
+                        hfSource.setCancellationSupplier(request::isCancellationRequested);
+                    }
                     DatasetSourceConfig cfg = source.getConfig();
                     String srcRepo = cfg != null ? cfg.getRepository() : source.getSourceName();
                     String srcCfg = cfg != null && cfg.getConfiguration() != null ? cfg.getConfiguration() : "default";
@@ -254,6 +257,23 @@ public class TrainingDataAcquisitionServiceImpl implements TrainingDataAcquisiti
                             }
                             NormalizedSample s = source.next();
                             if (s == null) continue;
+                            // Preserve official validation/dev/test split provenance from
+                            // dataset sources without forcing the default "train" label onto
+                            // sources that have no predefined validation partition.
+                            if (!s.getMetadata().containsKey(
+                                    eu.kalafatic.evolution.forge.data.api.CanonicalSampleMetadata.SOURCE_SPLIT)) {
+                                String srcType = cfg != null && cfg.getSourceType() != null
+                                        ? cfg.getSourceType().toLowerCase(java.util.Locale.ROOT) : "";
+                                if (srcType.contains("hugging") || srcType.contains("oasst")) {
+                                    String splitNorm = eu.kalafatic.evolution.forge.data.api.CanonicalSampleMetadata
+                                            .normalizeSplitLabel(cfg != null ? cfg.getSplit() : null);
+                                    if ("validation".equals(splitNorm)) {
+                                        s.getMetadata().put(
+                                                eu.kalafatic.evolution.forge.data.api.CanonicalSampleMetadata.SOURCE_SPLIT,
+                                                "validation");
+                                    }
+                                }
+                            }
                             StreamingPreparationSession.IngestResult ir = session.ingest(s, sourceFormat, sourcePath, transformation);
                             if (ir == StreamingPreparationSession.IngestResult.CANCELLED) {
                                 cancellationRequested = true;
@@ -318,7 +338,17 @@ public class TrainingDataAcquisitionServiceImpl implements TrainingDataAcquisiti
                             session.amplifiedBytes(), session.acceptedBytes()));
                 }
             }
-            session.finalizePartitions(artifactConfig != null ? artifactConfig.getSourceType() : "ACQUISITION");
+            try {
+                session.finalizePartitions(artifactConfig != null ? artifactConfig.getSourceType() : "ACQUISITION");
+            } catch (java.util.concurrent.CancellationException cex) {
+                cancellationRequested = true;
+                log("[ACQUISITION LOG] Cancelled during semantic analysis: " + cex.getMessage()
+                        + "; previous artifacts untouched.");
+            }
+            if (request.isCancellationRequested()) {
+                cancellationRequested = true;
+                session.noteCancellation();
+            }
 
             DatasetSourceStats stats = new DatasetSourceStats();
             session.populateStats(stats);

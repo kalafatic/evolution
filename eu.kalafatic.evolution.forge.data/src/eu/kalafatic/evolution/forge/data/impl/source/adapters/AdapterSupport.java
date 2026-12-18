@@ -31,6 +31,11 @@ final class AdapterSupport {
         ResourceLimitException(String message) { super(message); }
     }
 
+    /** Explicit failure for documents that cannot be extracted with the available capability. */
+    static final class UnsupportedDocumentException extends RuntimeException {
+        UnsupportedDocumentException(String message) { super(message); }
+    }
+
     static String ext(File f) {
         if (f == null) return "";
         String n = f.getName().toLowerCase(Locale.ROOT);

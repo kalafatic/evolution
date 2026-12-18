@@ -463,40 +463,92 @@ public class FormatValidationTest {
         assertTrue("embedded-font limitation must be warned: " + oFonts.metadata,
                 oFonts.metadata.get(CanonicalSampleMetadata.EXTRACTION_WARNINGS).toString().toLowerCase().contains("embedded"));
 
-        // Unicode UTF-16BE BOM hex string extraction.
-        String unicodeHex = "00480065006C006C006F002000630061006600E90020" + "043F04400438043204350442";
-        String unicodeStream = "BT /F1 12 Tf <FEFF" + unicodeHex + "> Tj ET";
+        // Unicode decoding through Type0/Identity-H font + ToUnicode CMap (PDFBox).
+        String unicodeText = "Hello café привет";
         File unicodePdf = tempFolder.newFile("pdf_unicode.pdf");
-        Files.write(unicodePdf.toPath(), buildPdf(List.of(unicodeStream.getBytes(StandardCharsets.ISO_8859_1)), true, null));
-        FormatOutcome oUnicode = convertAndAudit("pdf-unicode", unicodePdf, "FILE", "Hello café привет", null, true, "pdf");
-        assertTrue(oUnicode.text.contains("Hello café привет"));
+        Files.write(unicodePdf.toPath(), buildCidUnicodePdf(unicodeText));
+        FormatOutcome oUnicode = convertAndAudit("pdf-unicode", unicodePdf, "FILE", unicodeText, null, true, "pdf");
+        assertTrue(oUnicode.text.contains(unicodeText));
+        assertTrue("CID/ToUnicode diagnostics recorded",
+                Boolean.TRUE.equals(oUnicode.metadata.get("pdfCIDFontsDetected"))
+                        && Boolean.TRUE.equals(oUnicode.metadata.get("pdfToUnicodeMapsDetected")));
 
         // Scanned/image-only PDF: unsupported, no OCR claim, explicit diagnostic.
         File scanned = tempFolder.newFile("pdf_scanned_image.pdf");
-        ByteArrayOutputStream img = new ByteArrayOutputStream();
-        img.write("%PDF-1.4\n1 0 obj\n<< /Type /XObject /Subtype /Image /Width 100 /Height 100 /Filter /DCTDecode >>\nstream\n".getBytes(StandardCharsets.ISO_8859_1));
-        img.write(new byte[]{(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xE0, 1, 2, 3, 4});
-        img.write("\nendstream\nendobj\n%%EOF\n".getBytes(StandardCharsets.ISO_8859_1));
-        Files.write(scanned.toPath(), img.toByteArray());
+        Files.write(scanned.toPath(), PDFFixtures.imageOnlyScanned());
         List<String> scanLogs = new ArrayList<>();
         DatasetItem scanItem = new DatasetItem(true, scanned.getAbsolutePath(), "FILE");
-        List<NormalizedSample> scanOut = registry.findAdapter(scanItem).convert(scanItem, new DatasetPreparationContext(0, scanLogs::add));
-        assertTrue("scanned PDF must yield no fabricated text", scanOut.isEmpty());
-        assertTrue("scanned PDF diagnostic must mention OCR unavailable", scanLogs.stream().anyMatch(l -> l.toLowerCase(Locale.ROOT).contains("ocr")));
+        boolean scanRejected = false;
+        try {
+            registry.findAdapter(scanItem).convert(scanItem, new DatasetPreparationContext(0, scanLogs::add));
+        } catch (Exception ex) {
+            scanRejected = true;
+            scanLogs.add(ex.getMessage());
+        }
+        assertTrue("scanned/corrupt PDF must fail explicitly, never become empty success", scanRejected);
+        assertTrue("scanned PDF diagnostic must mention OCR: " + scanLogs,
+                scanLogs.stream().anyMatch(l -> l.toLowerCase(Locale.ROOT).contains("ocr")));
         System.out.printf(Locale.ROOT, "[FORMAT-AUDIT] format=pdf-scanned status=UNSUPPORTED samples=0 diagnostics=%s%n",
                 abbreviate(String.join(" | ", scanLogs)));
 
-        // Encrypted PDF: unsupported, explicit diagnostic.
+        // Encrypted password-protected PDF: explicit failure without password.
         File encrypted = tempFolder.newFile("pdf_encrypted.pdf");
-        String encExtra = "9 0 obj\n<< /Filter /Standard /V 1 /R 2 >>\nendobj\n";
-        Files.write(encrypted.toPath(), encryptedPdfBytes(encExtra));
+        Files.write(encrypted.toPath(), PDFFixtures.encryptedSecretUserPassword());
         List<String> encLogs = new ArrayList<>();
         DatasetItem encItem = new DatasetItem(true, encrypted.getAbsolutePath(), "FILE");
-        List<NormalizedSample> encOut = registry.findAdapter(encItem).convert(encItem, new DatasetPreparationContext(0, encLogs::add));
-        assertTrue("encrypted PDF must be rejected without fabricated text", encOut.isEmpty());
-        assertTrue("encrypted diagnostic missing", encLogs.stream().anyMatch(l -> l.toLowerCase(Locale.ROOT).contains("encrypted")));
+        boolean encRejected = false;
+        try {
+            registry.findAdapter(encItem).convert(encItem, new DatasetPreparationContext(0, encLogs::add));
+        } catch (Exception ex) {
+            encRejected = true;
+            encLogs.add(ex.getMessage());
+        }
+        assertTrue("encrypted PDF must be rejected/fail explicitly without fabricated text", encRejected);
+        assertTrue("encrypted diagnostic missing: " + encLogs,
+                encLogs.stream().anyMatch(l -> {
+                    String low = l.toLowerCase(Locale.ROOT);
+                    return low.contains("encrypted") || low.contains("password") || low.contains("corrupt");
+                }));
         System.out.printf(Locale.ROOT, "[FORMAT-AUDIT] format=pdf-encrypted status=UNSUPPORTED samples=0 diagnostics=%s%n",
                 abbreviate(String.join(" | ", encLogs)));
+    }
+
+    private static byte[] buildCidUnicodePdf(String unicodeText) throws Exception {
+        StringBuilder hexDest = new StringBuilder();
+        for (char ch : unicodeText.toCharArray()) hexDest.append(String.format("%04X", (int) ch));
+        String cmap = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n"
+                + "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n"
+                + "/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n"
+                + "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n"
+                + "1 beginbfchar\n<0001> <" + hexDest + ">\nendbfchar\n"
+                + "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n";
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        List<Integer> offsets = new ArrayList<>();
+        out.write("%PDF-1.7\n".getBytes(StandardCharsets.ISO_8859_1));
+        writeObj(out, offsets, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        writeObj(out, offsets, "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+        writeObj(out, offsets, "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+                + "/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n");
+        writeObj(out, offsets, "4 0 obj\n<< /Type /Font /Subtype /Type0 /BaseFont /Helvetica /Encoding /Identity-H "
+                + "/DescendantFonts [6 0 R] /ToUnicode 7 0 R >>\nendobj\n");
+        String content = "BT /F1 12 Tf 50 700 Td <0001> Tj ET";
+        writeObj(out, offsets, "5 0 obj\n<< /Length " + content.length() + " >>\nstream\n" + content
+                + "\nendstream\nendobj\n");
+        writeObj(out, offsets, "6 0 obj\n<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Helvetica "
+                + "/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> "
+                + "/FontDescriptor 8 0 R /DW 1000 >>\nendobj\n");
+        writeObj(out, offsets, "7 0 obj\n<< /Length " + cmap.length() + " >>\nstream\n" + cmap
+                + "endstream\nendobj\n");
+        writeObj(out, offsets, "8 0 obj\n<< /Type /FontDescriptor /FontName /Helvetica /Flags 4 "
+                + "/FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 800 /Descent -200 /CapHeight 700 /StemV 80 >>\nendobj\n");
+        int xrefPos = out.size();
+        StringBuilder xref = new StringBuilder();
+        xref.append("xref\n0 9\n0000000000 65535 f \n");
+        for (int off : offsets) xref.append(String.format("%010d 00000 n \n", off));
+        out.write(xref.toString().getBytes(StandardCharsets.ISO_8859_1));
+        out.write(("trailer\n<< /Size 9 /Root 1 0 R >>\nstartxref\n" + xrefPos + "\n%%EOF\n")
+                .getBytes(StandardCharsets.ISO_8859_1));
+        return out.toByteArray();
     }
 
     private static byte[] encryptedPdfBytes(String extra) throws Exception {

@@ -73,13 +73,17 @@ public final class CandidateConfig {
         Set<String> seen = new LinkedHashSet<>();
         List<CandidateConfig> out = new ArrayList<>();
 
-        // First: the base architecture (baseline), with its AUTO-derived learning rate.
+        // First: the base architecture (baseline), preserving the authoritative AUTO
+        // learning rate, batch budget and accumulation decision.
+        int baseBatch = base.batchSize > 0 ? base.batchSize
+                : ForgeAutoConfigurator.suggestBatchSize(base.maxSeqLen, Long.MAX_VALUE);
+        int baseAcc = base.accumulationSteps > 0 ? base.accumulationSteps : Math.min(4, Math.max(1, baseBatch));
+        float baseLr = base.learningRate > 0f ? base.learningRate
+                : ForgeAutoConfigurator.suggestLearningRate(base.paramCount);
         CandidateConfig baseline = new CandidateConfig(
                 base.vocabSize, base.dModel, base.numHeads, base.numBlocks, base.dff,
-                base.maxSeqLen, base.epochs,
-                ForgeAutoConfigurator.suggestLearningRate(base.paramCount),
-                ForgeAutoConfigurator.suggestBatchSize(base.maxSeqLen, Long.MAX_VALUE),
-                4, 0.01f, 4.0f, "baseline " + base.dModel + "/" + base.numBlocks);
+                base.maxSeqLen, base.epochs, baseLr, baseBatch, baseAcc,
+                0.01f, 4.0f, "baseline " + base.dModel + "/" + base.numBlocks);
         seen.add(baseline.signature());
         out.add(baseline);
 
@@ -90,12 +94,11 @@ public final class CandidateConfig {
                 for (float lm : lrMultipliers) {
                     if (out.size() >= maxCandidates) break;
                     long params = ForgeAutoConfigurator.countParameters(base.vocabSize, dModel, heads, blocks, dff);
-                    float lr = ForgeAutoConfigurator.suggestLearningRate(params) * lm;
-                    int batch = ForgeAutoConfigurator.suggestBatchSize(base.maxSeqLen, Long.MAX_VALUE);
+                    float lr = baseLr * lm;
                     CandidateConfig c = new CandidateConfig(
                             base.vocabSize, dModel, heads, blocks, dff,
-                            base.maxSeqLen, base.epochs, lr, batch,
-                            Math.min(4, batch), 0.01f, 4.0f,
+                            base.maxSeqLen, base.epochs, lr, baseBatch, baseAcc,
+                            0.01f, 4.0f,
                             String.format("dModel=%d blocks=%d lr=%.1e", dModel, blocks, lr));
                     if (seen.add(c.signature())) {
                         out.add(c);

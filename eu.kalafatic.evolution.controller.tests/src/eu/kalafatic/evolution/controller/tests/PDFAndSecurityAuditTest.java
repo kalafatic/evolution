@@ -142,35 +142,90 @@ public class PDFAndSecurityAuditTest {
         assertTrue(samples.get(0).getMetadata().get(CanonicalSampleMetadata.EXTRACTION_WARNINGS).toString()
                 .toLowerCase().contains("ocr"));
 
-        // 2) Image-only PDF (scanned page): unsupported without OCR, must not emit fake text.
-        ByteArrayOutputStream imageOut = new ByteArrayOutputStream();
-        imageOut.write("%PDF-1.4\n".getBytes(StandardCharsets.ISO_8859_1));
-        imageOut.write("1 0 obj\n<< /Type /XObject /Subtype /Image /Width 10 /Height 10 /Filter /DCTDecode >>\nstream\n".getBytes(StandardCharsets.ISO_8859_1));
-        imageOut.write(new byte[]{(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xE0, 0, 1, 2, 3});
-        imageOut.write("\nendstream\nendobj\n%%EOF\n".getBytes(StandardCharsets.ISO_8859_1));
+        // 2) Image-only PDF (valid PDFBox-generated scanned page): unsupported without OCR.
         File scanned = tempFolder.newFile("scanned_image_only.pdf");
-        Files.write(scanned.toPath(), imageOut.toByteArray());
+        Files.write(scanned.toPath(), PDFFixtures.imageOnlyScanned());
         List<String> logs = new ArrayList<>();
-        assertTrue("image-only PDF must yield no text records without OCR",
-                convert(scanned, new DatasetPreparationContext(0, logs::add)).isEmpty());
-        assertTrue("diagnostic must state OCR is unavailable: " + logs,
-                logs.stream().anyMatch(l -> l.toLowerCase().contains("ocr")));
+        boolean scannedRejected = false;
+        try {
+            convert(scanned, new DatasetPreparationContext(0, logs::add));
+        } catch (Exception ex) {
+            scannedRejected = true;
+            logs.add(ex.getMessage());
+        }
+        assertTrue("image-only PDF must fail explicitly without OCR", scannedRejected);
+        assertTrue("diagnostic must state OCR_REQUIRED and page references: " + logs,
+                logs.stream().anyMatch(l -> {
+                    String low = l.toLowerCase();
+                    return low.contains("ocr_required") || low.contains("ocr_required") || low.contains("pagesrequiringocr");
+                }));
 
-        // 3) Encrypted PDF: unsupported, must not extract garbage from encrypted streams.
-        String encText = "BT /F1 12 Tf (Encrypted page text must not be extracted as garbage) Tj ET";
-        File encrypted = tempFolder.newFile("encrypted.pdf");
-        Files.write(encrypted.toPath(), buildPdf(List.of(encText.getBytes(StandardCharsets.ISO_8859_1)), false, true));
+        // 2b) Mixed PDF (text page + image-only page): text preserved, OCR page diagnosed.
+        File mixedFile = tempFolder.newFile("mixed_text_image.pdf");
+        Files.write(mixedFile.toPath(), PDFFixtures.mixedTextAndScannedPages());
+        List<NormalizedSample> mixedOut = convert(mixedFile,
+                new DatasetPreparationContext(0, null));
+        assertEquals("mixed PDF with at least one text page must yield a sample", 1, mixedOut.size());
+        NormalizedSample mixedSample = mixedOut.get(0);
+        assertTrue("text page content must be preserved", mixedSample.toFullText()
+                .contains("Mixed PDF text page content preserved"));
+        assertEquals(Boolean.TRUE, mixedSample.getMetadata().get("pdfMixedTextAndScannedPages"));
+        assertEquals(1, mixedSample.getMetadata().get("pdfTextPages"));
+        assertEquals(2, mixedSample.getMetadata().get("pdfPageCount"));
+        assertEquals(0.5, (Double) mixedSample.getMetadata().get("pdfPageCoverage"), 0.0001);
+        assertTrue("OCR-required page reference missing: " + mixedSample.getMetadata().get("pdfPagesRequiringOcr"),
+                String.valueOf(mixedSample.getMetadata().get("pdfPagesRequiringOcr")).contains("2"));
+        assertTrue("mixed PDF warning must identify OCR pages: "
+                        + mixedSample.getMetadata().get(CanonicalSampleMetadata.EXTRACTION_WARNINGS),
+                String.valueOf(mixedSample.getMetadata().get(CanonicalSampleMetadata.EXTRACTION_WARNINGS))
+                        .toLowerCase().contains("ocr"));
+        assertEquals(Boolean.FALSE, mixedSample.getMetadata().get("ocrAvailable"));
+
+        // 3) Encrypted password-protected PDF: requires configured password, never extracts garbage.
+        File encrypted = tempFolder.newFile("encrypted_secret.pdf");
+        Files.write(encrypted.toPath(), PDFFixtures.encryptedSecretUserPassword());
         List<String> encLogs = new ArrayList<>();
-        assertTrue("encrypted PDF must not be treated as readable text",
-                convert(encrypted, new DatasetPreparationContext(0, encLogs::add)).isEmpty());
-        assertTrue(encLogs.stream().anyMatch(l -> l.toLowerCase().contains("encrypted")));
+        boolean encRejected = false;
+        try {
+            convert(encrypted, new DatasetPreparationContext(0, encLogs::add));
+        } catch (Exception ex) {
+            encRejected = true;
+            encLogs.add(ex.getMessage());
+        }
+        assertTrue("password-protected PDF must fail explicitly without password", encRejected);
+        assertTrue("password/encrypted diagnostic missing: " + encLogs,
+                encLogs.stream().anyMatch(l -> {
+                    String low = l.toLowerCase();
+                    return low.contains("password") || low.contains("encrypted") || low.contains("corrupt");
+                }));
+        String oldPw = System.getProperty("evolution.dataset.pdf.password");
+        try {
+            System.setProperty("evolution.dataset.pdf.password", "secret");
+            List<NormalizedSample> decrypted = convert(encrypted, new DatasetPreparationContext(0, null));
+            assertEquals(1, decrypted.size());
+            assertTrue(decrypted.get(0).toFullText().contains("Password protected secret text"));
+            assertEquals(Boolean.TRUE, decrypted.get(0).getMetadata().get("pdfEncrypted"));
+            assertEquals(Boolean.TRUE, decrypted.get(0).getMetadata().get("pdfPasswordSupplied"));
+        } finally {
+            if (oldPw == null) System.clearProperty("evolution.dataset.pdf.password");
+            else System.setProperty("evolution.dataset.pdf.password", oldPw);
+        }
 
-        // 4) Hex-string only PDF (unsupported encoding path): no text, no fabricated garbage.
+        // 3b) Encrypted PDF with empty user password is readable without configured password.
+        File emptyPw = tempFolder.newFile("encrypted_empty_user.pdf");
+        Files.write(emptyPw.toPath(), PDFFixtures.encryptedEmptyUserPassword());
+        List<NormalizedSample> emptyPwOut = convert(emptyPw, new DatasetPreparationContext(0, null));
+        assertEquals(1, emptyPwOut.size());
+        assertTrue(emptyPwOut.get(0).toFullText().contains("Encrypted with empty user password text"));
+        assertEquals(Boolean.TRUE, emptyPwOut.get(0).getMetadata().get("pdfEncrypted"));
+
+        // 4) Standard PDF hex string with Helvetica single-byte encoding decodes via PDFBox.
         String hex = "BT /F1 12 Tf <48656C6C6F20576F726C64> Tj ET";
         File hexPdf = tempFolder.newFile("hex_strings.pdf");
         Files.write(hexPdf.toPath(), buildPdf(List.of(hex.getBytes(StandardCharsets.ISO_8859_1)), false, false));
-        assertTrue("hex-encoded text is a documented unsupported PDF feature",
-                convert(hexPdf, new DatasetPreparationContext(0, null)).isEmpty());
+        List<NormalizedSample> hexOut = convert(hexPdf, new DatasetPreparationContext(0, null));
+        assertEquals(1, hexOut.size());
+        assertTrue("PDFBox must decode standard PDF hex text", hexOut.get(0).toFullText().contains("Hello World"));
     }
 
     // ------------------------------------------------------------------

@@ -42,7 +42,7 @@ public class NormalizedSample {
     private String category;
     private String source;
     private double qualityScore = 1.0;
-    private String language = "en";
+    private String language = null; // explicit source declaration only; detector supplies evidence separately
     private int tokenCount = 0;
     private int charCount = 0;
     private String hash;

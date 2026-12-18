@@ -11,7 +11,8 @@ public class DataCleaner implements DataNormalizer {
     private boolean normalizeWhitespace = true;
     private boolean stripHtml = true;
     private int minCharLength = 10;
-    private int maxCharLength = 100000;
+    /** 0 or negative means no arbitrary maximum length rejection. */
+    private int maxCharLength = 0;
 
     public DataCleaner() {}
 
@@ -81,7 +82,7 @@ public class DataCleaner implements DataNormalizer {
 
         // 4. Length checks (allow short meaningful code statements like "int x = 1;")
         int effMinLength = isCode ? Math.min(3, minCharLength) : minCharLength;
-        if (rawText.length() < effMinLength || rawText.length() > maxCharLength) {
+        if (rawText.length() < effMinLength || (maxCharLength > 0 && rawText.length() > maxCharLength)) {
             return null;
         }
 
@@ -103,8 +104,15 @@ public class DataCleaner implements DataNormalizer {
             text = text.replaceAll("\n{3,}", "\n\n").trim();
         }
 
-        // 3. HTML stripping if configured (suppressed for CODE samples to preserve Java generics <T>, XML, JSX)
-        if (stripHtml && !isCode && (text.contains("<html") || text.contains("<div") || text.contains("<p>") || text.contains("<body") || text.contains("<!DOCTYPE"))) {
+        // 3. HTML stripping if configured (suppressed for CODE samples to preserve Java generics <T>, XML, JSX).
+        //    Useful markup examples in prose (backticks, escaped tags or explicitly described as
+        //    examples/snippets) are preserved rather than destroyed.
+        String lower = text.toLowerCase(java.util.Locale.ROOT);
+        boolean markupExample = text.indexOf('`') >= 0 || text.contains("&lt;")
+                || lower.contains("example") || lower.contains("snippet") || lower.contains("sample html");
+        if (stripHtml && !isCode && !markupExample
+                && (text.contains("<html") || text.contains("<div") || text.contains("<p>") || text.contains("<body") || text.contains("<!DOCTYPE"))) {
+            text = text.replaceAll("(?is)<(script|style)[^>]*>.*?</\\1>", " ");
             text = text.replaceAll("<[^>]*>", " ");
             text = text.replaceAll("\\s+", " ").trim();
         }

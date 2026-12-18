@@ -11,6 +11,7 @@ import java.io.InputStreamReader;
 import java.io.Reader;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
 
@@ -49,6 +50,113 @@ final class LargeDocumentChunker {
                     + "' (" + file.length() + " bytes) exceeds the safe in-memory extraction limit ("
                     + limit + " bytes) for the current heap; explicit failure instead of risking OOM");
         }
+    }
+
+
+    /**
+     * Splits an already converted text sample into bounded chunks with explicit provenance
+     * when it exceeds the large-document chunk budget. Small samples are passed unchanged.
+     */
+    static void splitAndEmit(NormalizedSample sample, java.util.function.Consumer<NormalizedSample> sink) {
+        if (sample == null) return;
+        String text = sample.toFullText();
+        if (text == null) text = "";
+        int chunkChars = chunkChars();
+        if (text.length() <= chunkChars) {
+            sink.accept(sample);
+            return;
+        }
+        int count = 0;
+        StringBuilder scan = new StringBuilder();
+        boolean started = false;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (!started) {
+                if (Character.isWhitespace(c)) continue;
+                started = true;
+            }
+            scan.append(c);
+            if (scan.length() >= chunkChars) {
+                int split = splitStringBoundary(scan, chunkChars);
+                if (split > 0) count++;
+                scan.delete(0, split);
+            }
+        }
+        if (scan.toString().stripTrailing().length() > 0) count++;
+        if (count <= 1) { sink.accept(sample); return; }
+        int index = 0;
+        started = false;
+        int chunkStart = 0;
+        StringBuilder chunk = new StringBuilder();
+        int i = 0;
+        while (i < text.length()) {
+            char c = text.charAt(i++);
+            if (!started) {
+                if (Character.isWhitespace(c)) { chunkStart++; continue; }
+                started = true;
+            }
+            chunk.append(c);
+            if (chunk.length() >= chunkChars) {
+                int split = splitStringBoundary(chunk, chunkChars);
+                String part = chunk.substring(0, split);
+                String rest = chunk.substring(split);
+                chunk.setLength(0);
+                chunk.append(rest);
+                emitSplit(sample, part, index++, count, chunkStart, chunkStart + part.length(), sink);
+                chunkStart += part.length();
+            }
+        }
+        if (chunk.length() > 0) {
+            String part = chunk.toString().stripTrailing();
+            if (!part.isEmpty()) {
+                emitSplit(sample, part, index++, Math.max(count, index), chunkStart,
+                        chunkStart + part.length(), sink);
+            }
+        }
+    }
+
+    private static boolean hasNonWhitespace(String text) {
+        for (int i = 0; i < text.length(); i++) if (!Character.isWhitespace(text.charAt(i))) return true;
+        return false;
+    }
+
+    private static int splitStringBoundary(StringBuilder chunk, int chunkChars) {
+        int len = chunk.length();
+        int min = Math.max(0, len - Math.max(4096, len / 10));
+        int split = -1;
+        for (int i = len - 1; i >= min; i--) if (chunk.charAt(i) == '\n') { split = i + 1; break; }
+        if (split <= 0) {
+            for (int i = len - 1; i >= min; i--) if (Character.isWhitespace(chunk.charAt(i))) { split = i + 1; break; }
+        }
+        if (split <= 0 || split >= len) split = Math.min(len, chunkChars);
+        return split;
+    }
+
+    private static void emitSplit(NormalizedSample original, String part, int chunkIndex, int chunkCount,
+                                  long start, long end, java.util.function.Consumer<NormalizedSample> sink) {
+        NormalizedSample copy = new NormalizedSample();
+        copy.setId(original.getId());
+        copy.setType(original.getType());
+        copy.setText(part);
+        copy.setSource(original.getSource());
+        copy.setQualityScore(original.getQualityScore());
+        if (original.getLanguage() != null) copy.setLanguage(original.getLanguage());
+        if (original.getCategory() != null) copy.setCategory(original.getCategory());
+        for (Map.Entry<String, Object> e : original.getMetadata().entrySet()) {
+            Object v = e.getValue();
+            if (v instanceof List<?> list) copy.getMetadata().put(e.getKey(), new java.util.ArrayList<>(list));
+            else copy.getMetadata().put(e.getKey(), v);
+        }
+        CanonicalSampleMetadata.addTransformation(copy, "large-document-chunking");
+        Map<String, Object> meta = copy.getMetadata();
+        meta.put("largeDocumentChunking", true);
+        meta.put("sourceDocumentId", original.getSource() != null ? original.getSource() : "document");
+        meta.put("chunkIndex", chunkIndex);
+        meta.put("chunkCount", chunkCount);
+        meta.put("chunkCharStart", start);
+        meta.put("chunkCharEnd", end);
+        meta.put("chunkingPreservesContent", true);
+        sink.accept(copy);
     }
 
     static void streamPlainText(File file, DatasetPreparationContext context,

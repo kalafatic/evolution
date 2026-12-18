@@ -148,6 +148,22 @@ public class ForgeOrchestratorImpl implements ForgeOrchestrator {
                 evodataFile = prepResult.getArtifact().getArtifactFile();
             }
 
+            // Basic dataset integrity/admission check BEFORE expensive tokenizer work.
+            // Tokenizer compatibility is verified after the tokenizer has been built; invalid
+            // or unqualified artifacts must fail without constructing a tokenizer/corpus.
+            eu.kalafatic.evolution.forge.data.api.artifact.DatasetAdmissionGate.WarningPolicy preAdmissionPolicy =
+                    job.admissionWarningPolicy();
+            eu.kalafatic.evolution.forge.data.api.artifact.DatasetAdmissionGate.Result preAdmission =
+                    eu.kalafatic.evolution.forge.data.api.artifact.DatasetAdmissionGate
+                            .evaluatePreTokenizer(evodataFile, preAdmissionPolicy);
+            if (!preAdmission.isAdmitted()) {
+                String failureStr = "Dataset qualification admission blocked training: " + preAdmission.summary();
+                logToFile(logFile, "[ERROR] " + failureStr);
+                job.setState(JobState.FAILED);
+                job.setFailureReason(failureStr);
+                return job;
+            }
+
             // Bounded tokenizer-training sample streamed from the archive (train + val).
             final int TOKENIZER_SAMPLE_CHARS = 5_000_000;
             StringBuilder tokenizerSampleBuilder = new StringBuilder();
@@ -242,6 +258,17 @@ public class ForgeOrchestratorImpl implements ForgeOrchestrator {
                     prepResult.getArtifact().setTokenizerIdentity("SimpleBPETokenizer", "2.0",
                             tokenizer.getVocabSize(), tokenizerSpecialTokens);
                 }
+                if (tokenizerQualification == null
+                        || tokenizerQualification.optJSONObject("tokenizerCompatibility") == null
+                        || !"EVALUATED".equals(tokenizerQualification.optJSONObject("tokenizerCompatibility")
+                                .optString("status", ""))) {
+                    String failMsg = "Tokenizer qualification evaluation failed or was not performed for "
+                            + evodataFile;
+                    logToFile(logFile, "[ERROR] " + failMsg);
+                    job.setState(JobState.FAILED);
+                    job.setFailureReason(failMsg);
+                    return job;
+                }
                 String canonicalFp = null;
                 if (prepResult != null && prepResult.getArtifact() != null) {
                     canonicalFp = prepResult.getArtifact().getDatasetFingerprint();
@@ -263,17 +290,24 @@ public class ForgeOrchestratorImpl implements ForgeOrchestrator {
             } catch (Exception ex) {
                 logToFile(logFile, "[FORGE][WARN] Could not record tokenizer identity / dataset fingerprint: " + ex.getMessage());
                 tokenizerQualification = null;
+                String failMsg = "Tokenizer qualification evaluation failed: " + ex.getMessage();
+                logToFile(logFile, "[ERROR] " + failMsg);
+                job.setState(JobState.FAILED);
+                job.setFailureReason(failMsg);
+                return job;
             }
 
             // Dataset qualification admission gate: training may proceed only when the
             // canonical artifact carries a valid QUALIFIED (or explicitly allowed
             // QUALIFIED_WITH_WARNINGS) qualification report. Missing/invalid/NOT_EVALUATED/
             // REQUIRES_REVIEW/REJECTED reports are always blocked.
-            boolean allowWarnings = job.isAllowQualifiedWithWarnings()
-                    || eu.kalafatic.evolution.forge.data.api.artifact.DatasetAdmissionGate.allowWarningsFromSystemPolicy();
+            eu.kalafatic.evolution.forge.data.api.artifact.DatasetAdmissionGate.WarningPolicy warningPolicy =
+                    job.admissionWarningPolicy();
             eu.kalafatic.evolution.forge.data.api.artifact.DatasetAdmissionGate.Result admission =
-                    eu.kalafatic.evolution.forge.data.api.artifact.DatasetAdmissionGate.evaluate(evodataFile, allowWarnings);
-            logToFile(logFile, "[FORGE-QUALIFICATION] " + admission.summary());
+                    eu.kalafatic.evolution.forge.data.api.artifact.DatasetAdmissionGate.evaluate(evodataFile, warningPolicy);
+            logToFile(logFile, "[FORGE-QUALIFICATION] " + admission.summary()
+                    + " [warningPolicy=" + warningPolicy.getProvenance()
+                    + (warningPolicy.isAllowWarnings() ? ", explicit=true" : ", explicit=false") + "]");
             if (admission.getWarnings() != null && !admission.getWarnings().isEmpty()) {
                 logToFile(logFile, "[FORGE-QUALIFICATION] warnings=" + admission.getWarnings());
             }
@@ -284,7 +318,19 @@ public class ForgeOrchestratorImpl implements ForgeOrchestrator {
                 job.setFailureReason(failureStr);
                 return job;
             }
-            final String datasetFingerprint = datasetFingerprintHolder[0];
+            String plannedFingerprint = prepResult != null && prepResult.getArtifact() != null
+                    ? prepResult.getArtifact().getDatasetFingerprint() : datasetFingerprintHolder[0];
+            if (admission.getArtifactFingerprint() == null
+                    || (plannedFingerprint != null && !plannedFingerprint.isEmpty()
+                        && !admission.getArtifactFingerprint().equals(plannedFingerprint))) {
+                String failureStr = "Dataset qualification admission fingerprint mismatch/race: admitted="
+                        + admission.getArtifactFingerprint() + ", planned=" + plannedFingerprint;
+                logToFile(logFile, "[ERROR] " + failureStr);
+                job.setState(JobState.FAILED);
+                job.setFailureReason(failureStr);
+                return job;
+            }
+            final String datasetFingerprint = admission.getArtifactFingerprint();
 
             DatasetBuilder datasetBuilder = new DatasetBuilder();
 
@@ -306,6 +352,19 @@ public class ForgeOrchestratorImpl implements ForgeOrchestrator {
                 return job;
             }
             logToFile(logFile, "Preflight validation PASSED.");
+
+            // Re-check the published artifact identity immediately before training starts so
+            // concurrent replacement cannot silently switch training to an unadmitted artifact.
+            String currentFp = eu.kalafatic.evolution.forge.data.api.artifact.EvoDatasetArtifact
+                    .readDatasetFingerprintMetadataOnly(evodataFile);
+            if (currentFp == null || !currentFp.equals(datasetFingerprint)) {
+                String failureStr = "Canonical artifact changed after admission (fingerprint mismatch/race): expected="
+                        + datasetFingerprint + ", current=" + currentFp;
+                logToFile(logFile, "[ERROR] " + failureStr);
+                job.setState(JobState.FAILED);
+                job.setFailureReason(failureStr);
+                return job;
+            }
 
             // STAGE 4: TRAINING
             job.setState(JobState.TRAINING);

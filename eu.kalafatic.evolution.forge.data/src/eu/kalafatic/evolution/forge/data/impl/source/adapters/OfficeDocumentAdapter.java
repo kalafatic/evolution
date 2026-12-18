@@ -6,6 +6,7 @@ import eu.kalafatic.evolution.forge.data.api.source.DatasetInspection;
 import eu.kalafatic.evolution.forge.data.api.source.DatasetItem;
 import eu.kalafatic.evolution.forge.data.api.source.DatasetPreparationContext;
 import eu.kalafatic.evolution.forge.data.api.source.DatasetSourceAdapter;
+import eu.kalafatic.evolution.forge.data.api.source.StreamingDatasetSourceAdapter;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.NamedNodeMap;
@@ -35,7 +36,7 @@ import java.util.zip.ZipFile;
  * no external entities) and embedded macros/objects are never executed or extracted. This
  * is a structural text extractor, not a layout/format renderer.</p>
  */
-public class OfficeDocumentAdapter implements DatasetSourceAdapter {
+public class OfficeDocumentAdapter implements StreamingDatasetSourceAdapter {
 
     private static final Pattern SLIDE = Pattern.compile("ppt/slides/slide(\\d+)\\.xml");
     private static final int MAX_XML_ENTRY_BYTES = 128 * 1024 * 1024;
@@ -494,5 +495,13 @@ public class OfficeDocumentAdapter implements DatasetSourceAdapter {
         NodeList list = el.getElementsByTagNameNS("*", elementLocal);
         if (list.getLength() > 0) return attr((Element) list.item(0), attrLocal);
         return null;
+    }
+
+    @Override
+    public void stream(DatasetItem item, DatasetPreparationContext context,
+                       java.util.function.Consumer<NormalizedSample> sink) throws Exception {
+        for (NormalizedSample s : convert(item, context)) {
+            if (s != null) LargeDocumentChunker.splitAndEmit(s, sink);
+        }
     }
 }

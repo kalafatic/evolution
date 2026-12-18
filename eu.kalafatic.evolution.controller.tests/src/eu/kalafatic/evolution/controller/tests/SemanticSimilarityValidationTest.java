@@ -506,8 +506,165 @@ public class SemanticSimilarityValidationTest {
         }
     }
 
+    @Test
+    public void enrHttpProviderSupportsLegacyEndpointRetryAndFailureProvenance() throws Exception {
+        try (MockHttpServer server = new MockHttpServer()) {
+            server.embedNotFound = true;
+            server.openAiNotFound = true;
+            server.legacyMode = true;
+            server.start();
+            SemanticSimilarityConfig cfg = new SemanticSimilarityConfig();
+            cfg.setBaseUrl("http://127.0.0.1:" + server.port());
+            cfg.setModelId("local-embed-model");
+            cfg.setMaxRetries(1);
+            cfg.setRetryDelayMs(5);
+            EnrHttpEmbeddingProvider provider = new EnrHttpEmbeddingProvider(cfg);
+            List<float[]> out = provider.embed(List.of("legacy-a", "legacy-b"));
+            assertEquals(2, out.size());
+            assertEquals(3, out.get(0).length);
+            assertEquals("enr-http:/api/embeddings", provider.method());
+            JSONObject prov = provider.provenance();
+            assertEquals("enr-http:/api/embeddings", prov.optString("endpoint"));
+            assertTrue(prov.optLong("endpointFallbacks") >= 2);
+            assertEquals(3, prov.optInt("vectorDimension"));
+            assertEquals(0, prov.optLong("failedRequests"));
+
+            // Server restart/transient 503: provider retries and recovers, recording provenance.
+            server.embedNotFound = false;
+            server.openAiNotFound = false;
+            server.legacyMode = false;
+            server.failFirstRequests = 1;
+            server.failStatus = 503;
+            EnrHttpEmbeddingProvider retryProvider = new EnrHttpEmbeddingProvider(cfg);
+            List<float[]> retried = retryProvider.embed(List.of("after-restart"));
+            assertEquals(1, retried.size());
+            // fixed-size successful mock returns two embeddings for /api/embed only when body has two inputs;
+            // server response adapts to input count below.
+            JSONObject retryProv = retryProvider.provenance();
+            assertEquals("enr-http:/api/embed", retryProv.optString("endpoint"));
+            assertTrue("retry count must be recorded", retryProv.optLong("retries") >= 1);
+            assertTrue("restart recovery must be recorded", retryProv.optLong("serverRestartRecoveries") >= 1);
+
+            // Malformed JSON response is an explicit failure, never zero-vector success.
+            server.malformed = true;
+            EnrHttpEmbeddingProvider badProvider = new EnrHttpEmbeddingProvider(cfg);
+            try {
+                badProvider.embed(List.of("bad-json"));
+                fail("malformed embedding response must fail");
+            } catch (Exception expected) {
+                assertTrue(expected.getMessage().toLowerCase(Locale.ROOT).contains("invalid")
+                        || expected.getMessage().toLowerCase(Locale.ROOT).contains("json"));
+            }
+            assertTrue(badProvider.provenance().optLong("failedRequests") >= 1);
+            server.malformed = false;
+
+            // HTTP 500 permanent failure (after retries) is explicit and counted.
+            server.embedNotFound = false;
+            server.openAiNotFound = false;
+            server.legacyMode = false;
+            server.failStatus = 500;
+            server.failFirstRequests = 100;
+            EnrHttpEmbeddingProvider errProvider = new EnrHttpEmbeddingProvider(cfg);
+            try {
+                errProvider.embed(List.of("http-error"));
+                fail("HTTP 500 must fail");
+            } catch (Exception expected) {
+                assertTrue(expected.getMessage().contains("500"));
+            }
+            assertTrue(errProvider.provenance().optLong("failedRequests") >= 1);
+        }
+    }
+
+    @Test
+    public void semanticStageReportsProviderFailureAsUnavailableNotZeroSimilarity() throws Exception {
+        File dir = tempFolder.newFolder("semantic_failure");
+        File train = new File(dir, "train.jsonl");
+        File val = new File(dir, "val.jsonl");
+        writeSpool(train, List.of(NormalizedSample.createTextSample("Failure test document one about systems.", "1")));
+        writeSpool(val, List.of(NormalizedSample.createTextSample("Failure test document two about systems.", "2")));
+        SemanticSimilarityConfig cfg = new SemanticSimilarityConfig();
+        cfg.setEnabled(true);
+        cfg.setModelId("failure-model");
+        cfg.setExhaustiveComparison(true);
+        SemanticEmbeddingProvider failing = new SemanticEmbeddingProvider() {
+            @Override public String method() { return "failing-provider"; }
+            @Override public String modelId() { return "failure-model"; }
+            @Override public List<float[]> embed(List<String> texts) { throw new IllegalStateException("simulated provider outage"); }
+        };
+        Path work = tempFolder.newFolder("semantic_failure_work").toPath();
+        SemanticSimilarityStage.StageResult result = SemanticSimilarityStage.run(train, val, work,
+                cfg, failing, () -> false);
+        assertEquals("UNAVAILABLE", result.report.optString("status"));
+        assertFalse(result.available);
+        assertTrue(result.report.optString("reason").contains("simulated provider outage"));
+        assertEquals(1, result.report.optLong("failureCount"));
+        assertEquals(0, result.report.optJSONObject("outcomes").optLong("DUPLICATE"));
+        assertEquals(0, result.report.optJSONObject("outcomes").optLong("RELATED"));
+        assertNull(result.pairReportFile);
+        // No partial temporary report should remain.
+        assertFalse(new File(work.toFile(), "semantic_report.jsonl").exists());
+        assertFalse(new File(work.toFile(), "semantic.groups.tsv").exists());
+    }
+
+    @Test
+    public void semanticStageCancellationAbortsCleanlyAndPreservesPreviousArtifact() throws Exception {
+        File sourceDir = tempFolder.newFolder("semantic_cancel_src");
+        List<String> texts = new ArrayList<>();
+        for (int i = 0; i < 12; i++) {
+            String a = "Cancellation semantic document " + i + " group pair main with unique content " + (i * 37 + 1) + ".";
+            String b = "Cancellation semantic document " + i + " near variant with unique content " + (i * 37 + 2) + ".";
+            Files.writeString(new File(sourceDir, String.format("c%02d_a.txt", i)).toPath(), a, StandardCharsets.UTF_8);
+            Files.writeString(new File(sourceDir, String.format("c%02d_b.txt", i)).toPath(), b, StandardCharsets.UTF_8);
+            texts.add(a); texts.add(b);
+        }
+        File outDir = tempFolder.newFolder("semantic_cancel_out");
+        File target = new File(outDir, "cancel_target.evodata");
+        // First produce a previous valid artifact (semantic disabled), preserving it through cancellation.
+        DatasetPreparationContext baselineCtx = new DatasetPreparationContext(0, null);
+        baselineCtx.setTargetOutputFile(target);
+        DatasetPreparationResult baseline = new DatasetPreparationService().prepareDatasets(
+                List.of(new DatasetItem(true, sourceDir.getAbsolutePath(), "FOLDER")), baselineCtx, outDir);
+        assertEquals(DatasetPreparationResult.Status.SUCCESS, baseline.getStatus());
+        assertTrue(target.isFile());
+        byte[] previousBytes = Files.readAllBytes(target.toPath());
+
+        java.util.concurrent.atomic.AtomicBoolean cancelFlag = new java.util.concurrent.atomic.AtomicBoolean(false);
+        SemanticSimilarityConfig cfg = new SemanticSimilarityConfig();
+        cfg.setEnabled(true);
+        cfg.setModelId("cancel-model");
+        cfg.setExhaustiveComparison(true);
+        cfg.setBatchSize(2);
+        SemanticEmbeddingProvider provider = new SemanticEmbeddingProvider() {
+            @Override public String method() { return "cancel-provider"; }
+            @Override public String modelId() { return "cancel-model"; }
+            @Override public List<float[]> embed(List<String> batch) {
+                cancelFlag.set(true); // cancellation triggered during semantic analysis
+                List<float[]> out = new ArrayList<>();
+                for (int i = 0; i < batch.size(); i++) out.add(new float[]{1f, 0f, 0f});
+                return out;
+            }
+        };
+        DatasetPreparationContext ctx = new DatasetPreparationContext(0, null);
+        ctx.setTargetOutputFile(target);
+        ctx.setSemanticSimilarityConfig(cfg);
+        ctx.setSemanticEmbeddingProvider(provider);
+        ctx.setCancellationSupplier(cancelFlag::get);
+        DatasetPreparationResult cancelled = new DatasetPreparationService().prepareDatasets(
+                List.of(new DatasetItem(true, sourceDir.getAbsolutePath(), "FOLDER")), ctx, outDir);
+        assertEquals(DatasetPreparationResult.Status.CANCELLED, cancelled.getStatus());
+        assertTrue("previous valid artifact must remain byte-identical after semantic cancellation",
+                java.util.Arrays.equals(previousBytes, Files.readAllBytes(target.toPath())));
+        assertFalse("cancelled artifact write must not leave deterministic temp artifacts named target.evodata.tmp",
+                new File(target.getAbsolutePath() + ".tmp").exists());
+    }
+
     private static final class MockHttpServer implements AutoCloseable {
         volatile boolean embedNotFound;
+        volatile boolean openAiNotFound;
+        volatile boolean legacyMode;
+        volatile boolean malformed;
+        volatile int failFirstRequests;
+        volatile int failStatus = 503;
         volatile String lastBody = "";
         private ServerSocket socket;
         private Thread thread;
@@ -550,15 +707,45 @@ public class SemanticSimilarityValidationTest {
             String path = header.split(" ")[1];
             int status = 200;
             String response;
-            if (path.equals("/api/embed")) {
+            int inputCount = 1;
+            try {
+                JSONObject bodyJson = new JSONObject(lastBody);
+                if (bodyJson.has("input")) {
+                    if (bodyJson.get("input") instanceof JSONArray arr) inputCount = Math.max(1, arr.length());
+                    else inputCount = 1;
+                }
+            } catch (Exception ignored) {}
+            if (failFirstRequests > 0) {
+                failFirstRequests--;
+                status = failStatus;
+                response = "{\"error\":\"temporary server failure\"}";
+            } else if (malformed) {
+                response = "{not-json";
+            } else if (path.equals("/api/embed")) {
                 if (embedNotFound) {
                     status = 404;
                     response = "{\"error\":\"not found\"}";
                 } else {
-                    response = "{\"model\":\"local-embed-model\",\"embeddings\":[[0.5,0.5,0.5],[0.25,0.25,0.25]]}";
+                    JSONArray embs = new JSONArray();
+                    for (int i = 0; i < inputCount; i++) {
+                        embs.put(new JSONArray(List.of(0.5, 0.5, 0.5)));
+                    }
+                    response = new JSONObject().put("model", "local-embed-model").put("embeddings", embs).toString();
                 }
             } else if (path.equals("/v1/embeddings")) {
-                response = "{\"object\":\"list\",\"data\":[{\"index\":0,\"embedding\":[0.25,0.5,0.75]}]}";
+                if (openAiNotFound) {
+                    status = 404;
+                    response = "{\"error\":\"not found\"}";
+                } else {
+                    JSONArray data = new JSONArray();
+                    for (int i = 0; i < inputCount; i++) {
+                        data.put(new JSONObject().put("index", i)
+                                .put("embedding", new JSONArray(List.of(0.25, 0.5, 0.75))));
+                    }
+                    response = new JSONObject().put("object", "list").put("data", data).toString();
+                }
+            } else if (path.equals("/api/embeddings") && legacyMode) {
+                response = "{\"embedding\":[0.125,0.25,0.5]}";
             } else {
                 status = 404;
                 response = "{\"error\":\"unknown\"}";

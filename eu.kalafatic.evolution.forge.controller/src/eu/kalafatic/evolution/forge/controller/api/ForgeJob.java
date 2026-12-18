@@ -311,6 +311,11 @@ public class ForgeJob {
      * QUALIFIED_WITH_WARNINGS. Defaults to false; warnings are never auto-accepted.
      */
     private boolean allowQualifiedWithWarnings = false;
+    /**
+     * Optional comma-separated warning categories allowed by an explicit admission policy.
+     * Blank means all advisory warning categories (legacy explicit opt-in semantics).
+     */
+    private String allowedQualifiedWarningCategories = "";
 
     public ForgeJob(String jobId) {
         this.jobId = jobId;
@@ -418,4 +423,12 @@ public class ForgeJob {
 
     public boolean isAllowQualifiedWithWarnings() { return allowQualifiedWithWarnings; }
     public void setAllowQualifiedWithWarnings(boolean allowQualifiedWithWarnings) { this.allowQualifiedWithWarnings = allowQualifiedWithWarnings; }
+    public String getAllowedQualifiedWarningCategories() { return allowedQualifiedWarningCategories; }
+    public eu.kalafatic.evolution.forge.data.api.artifact.DatasetAdmissionGate.WarningPolicy admissionWarningPolicy() {
+        return eu.kalafatic.evolution.forge.data.api.artifact.DatasetAdmissionGate.WarningPolicy.fromForge(
+                allowQualifiedWithWarnings, allowedQualifiedWarningCategories, "ForgeJob");
+    }
+    public void setAllowedQualifiedWarningCategories(String allowedQualifiedWarningCategories) {
+        this.allowedQualifiedWarningCategories = allowedQualifiedWarningCategories == null ? "" : allowedQualifiedWarningCategories;
+    }
 }

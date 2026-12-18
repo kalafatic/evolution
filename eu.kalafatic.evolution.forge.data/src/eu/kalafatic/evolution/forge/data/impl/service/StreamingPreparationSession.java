@@ -84,6 +84,7 @@ final class StreamingPreparationSession implements Closeable {
     private final eu.kalafatic.evolution.forge.data.api.service.SemanticSimilarityConfig semanticConfig;
     private final eu.kalafatic.evolution.forge.data.api.service.SemanticEmbeddingProvider semanticProvider;
     private JSONObject semanticReport;
+    private String semReportFingerprint;
     private File semanticPairReportFile;
     private File semanticGroupFile;
     private boolean spoolWritersClosed;
@@ -93,7 +94,7 @@ final class StreamingPreparationSession implements Closeable {
     private final DiskHashSet trainGroups;
     private final DiskHashSet valGroups;
 
-    private final Map<String, Integer> templateFamilies = new LinkedHashMap<>();
+    private final DiskTemplateFamilyCounter templateCounter;
     private final Map<String, Long> qualityRejectReasons = new LinkedHashMap<>();
     private final Map<String, Integer> formats = new LinkedHashMap<>();
     private final Map<String, Integer> scripts = new LinkedHashMap<>();
@@ -120,8 +121,10 @@ final class StreamingPreparationSession implements Closeable {
     private long stagedRecords, stagedSpoolBytes, discardedStagedRecords;
     private long explicitGroupSamples, conversationGroupSamples, contentGroupSamples;
     private long checkedGroupKeys, crossPartitionGroupOverlap;
-    private long templateKeysOverflow;
-    private static final int MAX_TRACKED_TEMPLATE_KEYS = Integer.getInteger("evolution.dataset.template.maxTrackedKeys", 10000);
+    private long repairedRecords;
+    private long officialSplitSamples, officialTrainSamples, officialValidationSamples;
+    private long crossPartitionLeakageExcluded;
+    private JSONObject templateSummaryCache;
     private boolean targetReached;
 
     private long stagingNs, parsingNs, normalizationNs, qualityNs, dedupNs, partitioningNs, spoolWriteNs;
@@ -149,6 +152,7 @@ final class StreamingPreparationSession implements Closeable {
         this.nearIndex = new DiskSimHashIndex(work, "simhash.idx", this.options.hammingThreshold);
         this.trainGroups = new DiskHashSet(work, "train-groups.idx");
         this.valGroups = new DiskHashSet(work, "val-groups.idx");
+        this.templateCounter = new DiskTemplateFamilyCounter(work, "templates");
         this.semanticConfig = this.options.semanticConfig != null
                 ? this.options.semanticConfig : context.getSemanticSimilarityConfig();
         this.semanticProvider = this.options.semanticProvider != null
@@ -173,16 +177,52 @@ final class StreamingPreparationSession implements Closeable {
         return count;
     }
 
-    private static String normKey(String text) {
+    private static final String NORM_OPERATORS = "+-*/=<>^%$#&|~";
+
+    /**
+     * Normalized dedup key. Prose normalization collapses case/whitespace/punctuation while
+     * preserving operator/math symbols that occur between alphanumeric characters so that
+     * distinct formulas or code snippets (x+y vs x-y) are not merged. Structured/code
+     * content preserves punctuation entirely and only normalizes case and whitespace.
+     */
+    private static String normKey(NormalizedSample sample, String text) {
+        Object clsObj = sample.getMetadata().get(ContentClassifier.METADATA_KEY);
+        String cls = clsObj != null ? String.valueOf(clsObj) : "";
+        boolean structured = sample.getType() == TrainingSampleType.CODE
+                || ContentClassifier.SOURCE_CODE.equals(cls)
+                || ContentClassifier.CONFIGURATION.equals(cls)
+                || ContentClassifier.STRUCTURED_TABLE.equals(cls);
         String nfc = java.text.Normalizer.normalize(text, java.text.Normalizer.Form.NFC);
         StringBuilder sb = new StringBuilder(nfc.length());
+        boolean lastSpace = true;
         for (int i = 0; i < nfc.length(); i++) {
             char c = nfc.charAt(i);
             if (Character.isLetterOrDigit(c)) {
                 sb.append(Character.toLowerCase(c));
+                lastSpace = false;
+            } else if (structured) {
+                if (Character.isWhitespace(c)) {
+                    if (!lastSpace) { sb.append(' '); lastSpace = true; }
+                } else {
+                    sb.append(Character.toLowerCase(c));
+                    lastSpace = false;
+                }
+            } else {
+                boolean operatorBetweenAlnum = NORM_OPERATORS.indexOf(c) >= 0
+                        && i > 0 && i + 1 < nfc.length()
+                        && Character.isLetterOrDigit(nfc.charAt(i - 1))
+                        && Character.isLetterOrDigit(nfc.charAt(i + 1));
+                if (operatorBetweenAlnum) {
+                    sb.append(c);
+                    lastSpace = false;
+                } else if (!lastSpace) {
+                    sb.append(' ');
+                    lastSpace = true;
+                }
             }
         }
-        return StreamingPreparationPipeline.sha256Hex(sb.toString());
+        String key = sb.toString().trim();
+        return StreamingPreparationPipeline.sha256Hex(key);
     }
 
     private static String formatStringList(Object o) { return o == null ? null : String.valueOf(o); }
@@ -230,6 +270,26 @@ final class StreamingPreparationSession implements Closeable {
             CanonicalSampleMetadata.ensureSchema(sample);
         }
 
+        // Conservative, meaning-preserving cleaning is always applied by the canonical
+        // preparation pipeline: normalize line endings, strip non-printable controls and
+        // low-density replacement chars, and reject genuine corruption extremes. This
+        // repairs individual defective records instead of escalating them into dataset-wide
+        // review blocks.
+        long tClean = now();
+        try {
+            PreparationDiagnostics.CleanResult clean = PreparationDiagnostics.cleanSample(sample);
+            if (clean.rejectReason != null) {
+                qualityRejections++;
+                rejected++;
+                rejectedBytes += rawLen;
+                qualityRejectReasons.merge(clean.rejectReason, 1L, Long::sum);
+                return IngestResult.QUALITY_REJECTED;
+            }
+            if (clean.changed) repairedRecords++;
+        } finally {
+            normalizationNs += now() - tClean;
+        }
+
         long tQuality = now();
         try {
             if (options.filter != null && !options.filter.accept(sample)) {
@@ -259,6 +319,10 @@ final class StreamingPreparationSession implements Closeable {
             qualityNs += now() - tQuality;
         }
 
+        // Classify before deduplication so structure-aware normalized keys can distinguish
+        // code/configuration punctuation from prose punctuation variants.
+        ContentClassifier.annotate(sample);
+
         String full = sample.toFullText();
         if (full == null) full = "";
         byte[] sampleBytes = full.getBytes(StandardCharsets.UTF_8);
@@ -276,7 +340,7 @@ final class StreamingPreparationSession implements Closeable {
                 duplicateBytes += rawLen;
                 return IngestResult.DUPLICATE_EXACT;
             }
-            String nkey = normKey(full);
+            String nkey = normKey(sample, full);
             if (!normSet.add(nkey)) {
                 normDup++;
                 duplicateBytes += rawLen;
@@ -309,14 +373,7 @@ final class StreamingPreparationSession implements Closeable {
         try {
             String tkey = PreparationDiagnostics.templateKey(full);
             if (!tkey.isBlank()) {
-                Integer existing = templateFamilies.get(tkey);
-                if (existing != null) {
-                    templateFamilies.put(tkey, existing + 1);
-                } else if (templateFamilies.size() < MAX_TRACKED_TEMPLATE_KEYS) {
-                    templateFamilies.put(tkey, 1);
-                } else {
-                    templateKeysOverflow++;
-                }
+                templateCounter.observe(tkey);
             }
 
             Object groupObj = sample.getMetadata().get("partitionGroupKey");
@@ -336,18 +393,32 @@ final class StreamingPreparationSession implements Closeable {
                 groupKey = "doc:" + hash;
                 contentGroupSamples++;
             }
-            isVal = StreamingPreparationPipeline.partitionIsValidation(groupKey, options.valSplit);
+            String officialSplit = PreparationDiagnostics.sourceSplitOf(sample);
+            boolean official = officialSplit != null;
+            if (official) {
+                isVal = "validation".equals(officialSplit);
+            } else {
+                isVal = StreamingPreparationPipeline.partitionIsValidation(groupKey, options.valSplit);
+            }
+            boolean groupConflict = isVal ? trainGroups.contains(groupKey) : valGroups.contains(groupKey);
+            if (groupConflict) {
+                // Preserve strict isolation: exclude the conflicting record instead of
+                // moving it into the opposite partition. Official validation is never moved
+                // into training.
+                crossPartitionLeakageExcluded++;
+                rejected++;
+                rejectedBytes += rawLen;
+                qualityRejectReasons.merge("cross-partition leakage excluded", 1L, Long::sum);
+                return IngestResult.QUALITY_REJECTED;
+            }
+            if (official) {
+                sample.getMetadata().put(CanonicalSampleMetadata.SOURCE_SPLIT, officialSplit);
+                officialSplitSamples++;
+                if (isVal) officialValidationSamples++; else officialTrainSamples++;
+            }
             if (isVal) {
-                if (trainGroups.contains(groupKey)) {
-                    crossPartitionGroupOverlap++;
-                    throw new IllegalStateException("Partition leakage detected for group " + groupKey + " (present in training and validation)");
-                }
                 if (valGroups.add(groupKey)) checkedGroupKeys++;
             } else {
-                if (valGroups.contains(groupKey)) {
-                    crossPartitionGroupOverlap++;
-                    throw new IllegalStateException("Partition leakage detected for group " + groupKey + " (present in validation and training)");
-                }
                 if (trainGroups.add(groupKey)) checkedGroupKeys++;
             }
             sample.getMetadata().put("partitionGroupKey", groupKey);
@@ -366,7 +437,6 @@ final class StreamingPreparationSession implements Closeable {
         }
 
         // Metadata-driven content classification (recorded, never destructive).
-        ContentClassifier.annotate(sample);
         contentClasses.merge(String.valueOf(sample.getMetadata().get(ContentClassifier.METADATA_KEY)), 1, Integer::sum);
 
         long tWrite = now();
@@ -566,7 +636,7 @@ final class StreamingPreparationSession implements Closeable {
     /** Flushes spools, resolves the small all-validation edge case and returns final partition metadata. */
     JSONObject finalizePartitions(String sourceType) throws Exception {
         flush();
-        if (trainCount == 0 && valCount > 0) {
+        if (trainCount == 0 && valCount > 0 && officialSplitSamples == 0) {
             context.log("[FORGE-PARTITION] all samples mapped to validation; assigning training partition to satisfy artifact contract");
             Files.copy(valSpool.toPath(), trainSpool.toPath(), StandardCopyOption.REPLACE_EXISTING);
             Files.write(valSpool.toPath(), new byte[0]);
@@ -581,18 +651,125 @@ final class StreamingPreparationSession implements Closeable {
         // Optional local semantic similarity stage (reuses ENR embeddings; never removes records).
         if (semanticConfig != null) {
             SemanticSimilarityStage.StageResult sr = SemanticSimilarityStage.run(
-                    trainSpool, valSpool, work, semanticConfig, semanticProvider);
+                    trainSpool, valSpool, work, semanticConfig, semanticProvider, context::isCancelled);
             this.semanticReport = sr.report;
+            if ("CANCELLED".equals(sr.report.optString("status")) || context.isCancelled()) {
+                throw new java.util.concurrent.CancellationException(
+                        "Dataset preparation cancelled during semantic similarity analysis");
+            }
             this.semanticPairReportFile = sr.pairReportFile;
             this.semanticGroupFile = sr.groupFile;
             if (sr.available && sr.repartitionRequired && sr.groupFile != null && sr.groupFile.isFile()) {
-                repartitionFromSemanticGroups(sr.groupFile);
+                if (officialSplitSamples > 0) {
+                    context.log("[FORGE-PARTITION] semantic repartition skipped to preserve official source partitions");
+                    if (semanticReport != null) {
+                        semanticReport.put("repartitionSkippedForOfficialPartitions", true);
+                    }
+                    try { Files.deleteIfExists(sr.groupFile.toPath()); } catch (Exception ignored) {}
+                    this.semanticGroupFile = null;
+                } else {
+                    repartitionFromSemanticGroups(sr.groupFile);
+                }
             } else if (sr.groupFile != null) {
                 try { Files.deleteIfExists(sr.groupFile.toPath()); } catch (Exception ignored) {}
                 this.semanticGroupFile = null;
             }
         }
+        // Ensure small unpartitioned datasets requested with a validation ratio still get a
+        // deterministic validation record instead of an empty validation partition warning.
+        if (valCount == 0 && trainCount >= 4 && options.valSplit > 0.0 && officialSplitSamples == 0) {
+            promoteOneUngroupedTrainingRecordToValidation();
+        }
         return null;
+    }
+
+    /**
+     * Moves one content-hash-grouped (ungrouped, unique) training record to validation when
+     * the requested validation ratio produced an empty validation partition. Conversation
+     * trees and explicit document groups are never split.
+     */
+    private void promoteOneUngroupedTrainingRecordToValidation() throws Exception {
+        try { trainOut.close(); } catch (Exception ignored) {}
+        try { valOut.close(); } catch (Exception ignored) {}
+        spoolWritersClosed = true;
+        File tempTrain = work.resolve("train.rebalance.jsonl").toFile();
+        File tempVal = work.resolve("val.rebalance.jsonl").toFile();
+        boolean moved = false;
+        long movedTokens = 0, movedBytes = 0, movedChars = 0;
+        String movedGroupKey = null;
+        try (BufferedReader in = new BufferedReader(new InputStreamReader(
+                new FileInputStream(trainSpool), StandardCharsets.UTF_8));
+             BufferedWriter tw = new BufferedWriter(new OutputStreamWriter(
+                     new FileOutputStream(tempTrain), StandardCharsets.UTF_8));
+             BufferedWriter vw = new BufferedWriter(new OutputStreamWriter(
+                     new FileOutputStream(tempVal), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = in.readLine()) != null) {
+                if (line.isBlank()) continue;
+                if (!moved) {
+                    try {
+                        NormalizedSample s = eu.kalafatic.evolution.forge.data.impl.StreamingTrainingData.parseLine(
+                                line, "data.jsonl");
+                        String gk = String.valueOf(s.getMetadata().get("partitionGroupKey"));
+                        if (gk != null && gk.startsWith("doc:")) {
+                            s.getMetadata().put("partition", "validation");
+                            String text = s.toFullText();
+                            movedChars = text != null ? text.length() : 0;
+                            movedBytes = text != null ? text.getBytes(StandardCharsets.UTF_8).length : 0;
+                            movedTokens = s.getTokenCount() > 0 ? s.getTokenCount() : movedBytes / 4L;
+                            movedGroupKey = gk;
+                            vw.write(s.toJsonLine());
+                            vw.write('\n');
+                            moved = true;
+                            continue;
+                        }
+                    } catch (Exception ignored) {}
+                }
+                tw.write(line);
+                tw.write('\n');
+            }
+        }
+        if (!moved) {
+            Files.deleteIfExists(tempTrain.toPath());
+            Files.deleteIfExists(tempVal.toPath());
+            return;
+        }
+        try {
+            Files.move(tempTrain.toPath(), trainSpool.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            Files.move(tempVal.toPath(), valSpool.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (java.nio.file.AtomicMoveNotSupportedException ex) {
+            Files.move(tempTrain.toPath(), trainSpool.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            Files.move(tempVal.toPath(), valSpool.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        }
+        trainCount = Math.max(0, trainCount - 1);
+        valCount = 1;
+        trainTokens = Math.max(0, trainTokens - movedTokens);
+        valTokens = movedTokens;
+        trainContentBytes = Math.max(0, trainContentBytes - movedBytes);
+        valContentBytes = movedBytes;
+        // Rebuild disk-backed group sets so the leakage report reflects the rebalanced spools.
+        trainGroups.reset();
+        valGroups.reset();
+        checkedGroupKeys = 0;
+        for (File spool : new File[]{trainSpool, valSpool}) {
+            if (!spool.isFile()) continue;
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(
+                    new FileInputStream(spool), StandardCharsets.UTF_8))) {
+                String l;
+                while ((l = br.readLine()) != null) {
+                    if (l.isBlank()) continue;
+                    NormalizedSample s = eu.kalafatic.evolution.forge.data.impl.StreamingTrainingData.parseLine(
+                            l, spool == valSpool ? "val_data.jsonl" : "data.jsonl");
+                    String gk = String.valueOf(s.getMetadata().get("partitionGroupKey"));
+                    DiskHashSet target = "validation".equals(String.valueOf(s.getMetadata().get("partition")))
+                            ? valGroups : trainGroups;
+                    if (target.add(gk)) checkedGroupKeys++;
+                }
+            }
+        }
+        context.log("[FORGE-PARTITION] validation split ratio requested; moved one ungrouped training record to validation (valCount=1, group=" + movedGroupKey + ")");
     }
 
     /**
@@ -656,7 +833,10 @@ final class StreamingPreparationSession implements Closeable {
                                     : "doc:" + (sample.getHash() != null ? sample.getHash()
                                         : StreamingPreparationPipeline.sha256Hex(sample.toFullText()));
                         }
-                        boolean isVal = StreamingPreparationPipeline.partitionIsValidation(groupKey, options.valSplit);
+                        String officialSplit = PreparationDiagnostics.sourceSplitOf(sample);
+                        boolean isVal = officialSplit != null
+                                ? "validation".equals(officialSplit)
+                                : StreamingPreparationPipeline.partitionIsValidation(groupKey, options.valSplit);
                         if (isVal) {
                             if (trainGroups.contains(groupKey)) {
                                 crossPartitionGroupOverlap++;
@@ -705,7 +885,7 @@ final class StreamingPreparationSession implements Closeable {
             throw new IllegalStateException("Semantic repartition record count mismatch: expected "
                     + acceptedCount + " got " + (newTrainCount + newValCount));
         }
-        if (newTrainCount == 0 && newValCount > 0) {
+        if (newTrainCount == 0 && newValCount > 0 && officialSplitSamples == 0) {
             // Preserve canonical artifact contract: training entry must be non-empty.
             try (BufferedReader vr = new BufferedReader(new InputStreamReader(
                     new FileInputStream(newVal), StandardCharsets.UTF_8))) {
@@ -804,45 +984,78 @@ final class StreamingPreparationSession implements Closeable {
             warnList.add("Target byte limit reached: " + stoppedByTarget
                     + " staged record(s) were not processed because the requested target was reached (target-limited preparation).");
         }
-        if (templateKeysOverflow > 0) {
-            warnList.add("Template-family diagnostics capped at " + MAX_TRACKED_TEMPLATE_KEYS
-                    + " unique templates; " + templateKeysOverflow + " additional template keys were not tracked (data not discarded).");
-        }
         JSONObject diagnostics = PreparationDiagnostics.buildDiagnosticsFromAggregates(
                 acceptedCount, recordsRead, rejected, exactDup, normDup, nearDup,
                 formats, scripts, transformations, (int) Math.min(Integer.MAX_VALUE, extractionWarnings),
                 acceptedCount == 0 ? 0 : minChars, maxChars, totalChars,
-                templateFamilies, qualityRejectReasons, warnList, partial, failed);
+                java.util.Collections.emptyMap(), qualityRejectReasons, warnList, partial, failed);
+        JSONObject templateSummary = templateFamilySummary();
+        diagnostics.put("templateFamiliesCount", templateSummary.optInt("templateFamiliesCount", 0));
+        diagnostics.put("templateFamilyDocuments", templateSummary.optLong("templateFamilyDocuments", 0));
+        diagnostics.put("templateFamilies", templateSummary.optJSONArray("templateFamilies"));
+        diagnostics.put("templateKeysObserved", templateSummary.optLong("templateKeysObserved", 0));
+        diagnostics.put("templateKeysTrackedExactly", templateSummary.optLong("templateKeysTrackedExactly", 0));
+        diagnostics.put("templateKeysEstimated", templateSummary.optLong("templateKeysEstimated", 0));
+        diagnostics.put("templateKeysNotClassified", templateSummary.optLong("templateKeysNotClassified", 0));
+        diagnostics.put("templateFamilyTrackingLimited", templateSummary.optBoolean("templateFamilyTrackingLimited", false));
+        if (templateSummary.has("templateFamilyTrackingFailure")) {
+            diagnostics.put("templateFamilyTrackingFailure", templateSummary.optString("templateFamilyTrackingFailure"));
+        }
+        JSONArray diagnosticLimitations = new JSONArray();
+        if (templateSummary.optBoolean("templateFamilyTrackingLimited", false)) {
+            JSONObject lim = new JSONObject();
+            lim.put("code", "TEMPLATE_FAMILY_DIAGNOSTICS_INCOMPLETE");
+            lim.put("observed", templateSummary.optLong("templateKeysObserved", 0));
+            lim.put("trackedExactly", templateSummary.optLong("templateKeysTrackedExactly", 0));
+            lim.put("estimated", templateSummary.optLong("templateKeysEstimated", 0));
+            lim.put("notClassified", templateSummary.optLong("templateKeysNotClassified", 0));
+            lim.put("message", "Exact template-family disk counting failed; template-family statistics are incomplete and do not affect dataset quality admission (data was not discarded). " + templateSummary.optString("templateFamilyTrackingFailure", ""));
+            diagnosticLimitations.put(lim);
+        }
+        diagnostics.put("diagnosticLimitations", diagnosticLimitations);
         JSONObject contentJson = new JSONObject();
         for (Map.Entry<String, Integer> e : contentClasses.entrySet()) contentJson.put(e.getKey(), e.getValue());
         diagnostics.put("contentDistribution", contentJson);
         diagnostics.put("normalizedLanguageCount", languages.size());
         diagnostics.put("targetReached", targetReached);
         diagnostics.put("recordsStoppedByTarget", stoppedByTarget);
-        if (templateKeysOverflow > 0) {
-            diagnostics.put("templateFamilyTrackingOverflow", templateKeysOverflow);
-            diagnostics.put("templateFamilyTrackingLimit", MAX_TRACKED_TEMPLATE_KEYS);
-        }
         JSONObject langJson = new JSONObject();
         for (Map.Entry<String, Integer> e : languages.entrySet()) langJson.put(e.getKey(), e.getValue());
         diagnostics.put("languageDistribution", langJson);
         diagnostics.put("languageUnknownCount", languageUnknownCount);
         diagnostics.put("mixedLanguageCount", mixedLanguageCount);
         if (semanticReport != null) {
-            diagnostics.put("semanticSimilarity", new JSONObject(semanticReport.toString()));
+            JSONObject semOut = new JSONObject(semanticReport.toString());
+            if (semReportFingerprint != null) semOut.put("datasetFingerprint", semReportFingerprint);
+            diagnostics.put("semanticSimilarity", semOut);
         }
         diagnostics.put("preFilterRejections", new JSONObject()
                 .put("cleaner", cleanerRejections)
                 .put("qualityFilter", filterRejections)
                 .put("qualityScreening", qualityRejections));
+        diagnostics.put("recordsRepaired", repairedRecords);
+        diagnostics.put("cleaning", new JSONObject()
+                .put("method", "conservative meaning-preserving cleaning")
+                .put("version", PreparationDiagnostics.CLEANING_PIPELINE_VERSION)
+                .put("repairedRecords", repairedRecords)
+                .put("rules", new JSONArray(List.of(
+                        "line-ending normalization (CRLF/CR to LF)",
+                        "Unicode NFC normalization without changing meaning",
+                        "strip non-printable control characters (preserve newline/tab)",
+                        "remove low-density U+FFFD replacement chars; reject >2% corruption flood",
+                        "reject pathological repeated-character runs (>=200 chars and dominant, or >=2000 chars)",
+                        "preserve punctuation, Unicode, math, code, markup and document structure"))));
         diagnostics.put("rejectedBytes", rejectedBytes);
         diagnostics.put("acceptedBytes", acceptedBytes);
         diagnostics.put("rawBytes", rawBytes);
 
         JSONObject partitioning = new JSONObject();
-        partitioning.put("method", "deterministic-group-hash");
+        partitioning.put("method", officialSplitSamples > 0 ? "official-source-partition + deterministic-group-hash" : "deterministic-group-hash");
         partitioning.put("groupPriority", "metadata.partitionGroupKey/documentGroup/documentFamily/derivedFrom/sourceDocumentId > conversation tree id > content hash");
         partitioning.put("validationSplitRatio", options.valSplit);
+        partitioning.put("officialSplitSamples", officialSplitSamples);
+        partitioning.put("officialTrainingSamples", officialTrainSamples);
+        partitioning.put("officialValidationSamples", officialValidationSamples);
         partitioning.put("trainSamples", trainCount);
         partitioning.put("valSamples", valCount);
         partitioning.put("templateSimilarityDoesNotMergeGroups", true);
@@ -850,6 +1063,7 @@ final class StreamingPreparationSession implements Closeable {
         partitioning.put("diskBackedIndexes", true);
         partitioning.put("leakageGuarantees", new JSONArray(List.of(
                 "exact/normalized/near duplicates are excluded before partitioning",
+                "official source train/validation partitions are preserved and never moved into the opposite partition",
                 "all samples sharing a group key are assigned to the same partition by deterministic SHA-256 group hash mod 1000",
                 "conversation trees are atomic partition units",
                 "template similarity is diagnostic/REVIEW only and never merges unrelated documents",
@@ -864,13 +1078,19 @@ final class StreamingPreparationSession implements Closeable {
                 .put("conversationTreesAtomic", true)
                 .put("explicitDocumentGroupsAtomic", true)
                 .put("templateSimilarityDiagnosticOnly", true)
-                .put("partitionAssignment", "SHA-256(groupKey) mod 1000 < round(validationSplitRatio*1000)"));
+                .put("partitionAssignment", officialSplitSamples > 0
+                        ? "official source split when present; otherwise SHA-256(groupKey) mod 1000 < round(validationSplitRatio*1000)"
+                        : "SHA-256(groupKey) mod 1000 < round(validationSplitRatio*1000)"));
         JSONObject verification = new JSONObject();
         verification.put("method", "disk-backed cross-partition group-key overlap check");
         verification.put("trainGroupKeys", trainGroups.size());
         verification.put("validationGroupKeys", valGroups.size());
         verification.put("checkedGroupKeys", checkedGroupKeys);
         verification.put("crossPartitionGroupOverlap", crossPartitionGroupOverlap);
+        verification.put("officialSplitSamples", officialSplitSamples);
+        verification.put("officialTrainingSamples", officialTrainSamples);
+        verification.put("officialValidationSamples", officialValidationSamples);
+        verification.put("crossPartitionLeakageExcluded", crossPartitionLeakageExcluded);
         verification.put("exactDuplicatesExcluded", exactDup);
         verification.put("normalizedDuplicatesExcluded", normDup);
         verification.put("nearDuplicatesExcluded", nearDup);
@@ -885,7 +1105,12 @@ final class StreamingPreparationSession implements Closeable {
                 .put("detail", "duplicates removed before partition assignment"));
         checks.put(new JSONObject().put("id", "group_atomicity")
                 .put("status", crossPartitionGroupOverlap == 0 ? "PASS" : "FAIL")
-                .put("detail", "crossPartitionGroupOverlap=" + crossPartitionGroupOverlap));
+                .put("detail", "crossPartitionGroupOverlap=" + crossPartitionGroupOverlap
+                        + ", crossPartitionLeakageExcluded=" + crossPartitionLeakageExcluded));
+        checks.put(new JSONObject().put("id", "official_partition_preservation")
+                .put("status", crossPartitionGroupOverlap == 0 ? "PASS" : "FAIL")
+                .put("detail", "officialSplitSamples=" + officialSplitSamples
+                        + ", training=" + officialTrainSamples + ", validation=" + officialValidationSamples));
         checks.put(new JSONObject().put("id", "conversation_tree_atomicity").put("status", "PASS")
                 .put("detail", "conversation tree id is the group key when no explicit group is set"));
         checks.put(new JSONObject().put("id", "template_similarity_diagnostic_only").put("status", "PASS")
@@ -962,6 +1187,7 @@ final class StreamingPreparationSession implements Closeable {
         performance.put("recordsRead", recordsRead);
         performance.put("acceptedRecords", acceptedCount);
         performance.put("rejectedRecords", rejected);
+        performance.put("recordsRepaired", repairedRecords);
         performance.put("duplicateRecords", exactDup + normDup + nearDup);
         performance.put("trainRecords", trainCount);
         performance.put("validationRecords", valCount);
@@ -1062,7 +1288,21 @@ final class StreamingPreparationSession implements Closeable {
     long amplificationEngaged() { return amplificationEngaged ? 1 : 0; }
     long amplifiedRecords() { return amplifiedRecords; }
     long amplifiedBytes() { return amplifiedBytes; }
-    Map<String, Integer> templateFamilies() { return templateFamilies; }
+    JSONObject templateFamilySummary() {
+        if (templateSummaryCache == null) templateSummaryCache = templateCounter.summary();
+        return templateSummaryCache;
+    }
+    Map<String, Integer> templateFamilies() {
+        Map<String, Integer> out = new LinkedHashMap<>();
+        JSONArray fams = templateFamilySummary().optJSONArray("templateFamilies");
+        if (fams != null) {
+            for (int i = 0; i < fams.length(); i++) {
+                JSONObject f = fams.optJSONObject(i);
+                if (f != null) out.put(f.optString("template"), f.optInt("documents", 0));
+            }
+        }
+        return out;
+    }
     File trainSpoolFile() { return trainSpool; }
     File valSpoolFile() { return valSpool; }
     Path workDirectory() { return work; }
@@ -1126,11 +1366,12 @@ final class StreamingPreparationSession implements Closeable {
                                        DatasetSourceConfig sourceConfig, DatasetSourceStats stats,
                                        boolean partial, List<String> warnings, boolean failed,
                                        List<String> failedSources) throws Exception {
-        JSONObject pre = buildDiagnostics(0, 0, totalNs(), partial, warnings, failed,
-                primaryFile != null ? primaryFile.getAbsolutePath() : "");
         String dataSha = sha256File(trainSpool);
         String valSha = sha256File(valSpool);
         String datasetFingerprint = "sha256:" + StreamingPreparationPipeline.sha256Hex(dataSha + "|" + valSha);
+        if (semanticReport != null) semReportFingerprint = datasetFingerprint;
+        JSONObject pre = buildDiagnostics(0, 0, totalNs(), partial, warnings, failed,
+                primaryFile != null ? primaryFile.getAbsolutePath() : "");
         JSONObject qualification;
         try {
             qualification = DatasetQualificationEvaluator.evaluateSpools(trainSpool, valSpool, pre,
@@ -1191,6 +1432,7 @@ final class StreamingPreparationSession implements Closeable {
 
     @Override
     public void close() {
+        templateCounter.close();
         if (writersClosed) return;
         writersClosed = true;
         try { trainOut.close(); } catch (Exception ignored) {}

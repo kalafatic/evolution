@@ -85,6 +85,7 @@ public class CSVAdapter implements StreamingDatasetSourceAdapter {
             int promptCol = findIndex(colIndexMap, "instruction", "prompt", "input", "question");
             int responseCol = findIndex(colIndexMap, "response", "output", "answer", "completion");
             int textCol = findIndex(colIndexMap, "text", "content", "body", "article", "document");
+            int splitCol = findIndex(colIndexMap, "sourcesplit", "split", "partition", "source_split");
 
             List<String> row;
             int rowIndex = 0;
@@ -130,6 +131,9 @@ public class CSVAdapter implements StreamingDatasetSourceAdapter {
                     AdapterSupport.applyCommon(sample, file, format, null, 1.0, "row " + (rowIndex + 1));
                     sample.getMetadata().put("columns", new ArrayList<>(headers));
                     sample.getMetadata().put("rowIndex", rowIndex);
+                    if (splitCol >= 0 && splitCol < row.size()) {
+                        CanonicalSampleMetadata.applySourceSplit(sample, row.get(splitCol));
+                    }
                     CanonicalSampleMetadata.addTransformation(sample, "delimited-parse");
                     sampleCount++;
                     sink.accept(sample);

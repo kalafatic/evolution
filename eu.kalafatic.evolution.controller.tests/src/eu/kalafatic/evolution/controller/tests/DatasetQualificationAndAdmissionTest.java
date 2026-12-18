@@ -98,6 +98,13 @@ public class DatasetQualificationAndAdmissionTest {
         assertEquals("EVALUATED", updated.optJSONObject("tokenizerCompatibility").optString("status"));
         assertTrue(updated.optJSONObject("tokenizerCompatibility").optLong("sampledDocuments") > 0);
         assertTrue(updated.has("verdict"));
+        // warningDetails must be refreshed with the warnings array after tokenizer evaluation.
+        org.json.JSONArray updatedWarningDetails = updated.optJSONArray("warningDetails");
+        assertNotNull("structured warning details must be persisted", updatedWarningDetails);
+        for (int i = 0; i < updatedWarningDetails.length(); i++) {
+            assertFalse("evaluated tokenizer warning must not remain stale in warningDetails",
+                    "TOKENIZER_NOT_EVALUATED".equals(updatedWarningDetails.getJSONObject(i).optString("code")));
+        }
 
         EvoDatasetArtifact reloaded = EvoDatasetArtifact.loadMetadataOnly(artifactFile);
         assertEquals("SimpleBPETokenizer", reloaded.getTokenizerType());
@@ -114,7 +121,7 @@ public class DatasetQualificationAndAdmissionTest {
     }
 
     @Test
-    public void admissionGateAcceptsOnlyQualifiedByDefaultAndHonorsExplicitWarningPolicy() throws Exception {
+    public void admissionGateAdmitsUsableDatasetsAndBlocksFundamentalProblems() throws Exception {
         File artifactFile = prepareTinyArtifact("admission_gate");
         EvoDatasetArtifact meta = EvoDatasetArtifact.loadMetadataOnly(artifactFile);
         JSONObject baseReport = meta.getQualificationReport();
@@ -125,12 +132,14 @@ public class DatasetQualificationAndAdmissionTest {
         assertTrue(qualified.isAdmitted());
         assertEquals(DatasetQualification.Verdict.QUALIFIED, qualified.getVerdict());
 
+        // Advisory warnings no longer block a technically usable dataset.
         rewriteVerdict(artifactFile, baseReport, "QUALIFIED_WITH_WARNINGS", baseReport.optString("datasetFingerprint"));
-        DatasetAdmissionGate.Result warningsBlocked = DatasetAdmissionGate.evaluate(artifactFile, false);
-        assertFalse("warnings must not be auto-accepted", warningsBlocked.isAdmitted());
-        assertEquals(DatasetQualification.Verdict.QUALIFIED_WITH_WARNINGS, warningsBlocked.getVerdict());
+        DatasetAdmissionGate.Result warningsAdmitted = DatasetAdmissionGate.evaluate(artifactFile, false);
+        assertTrue("QUALIFIED_WITH_WARNINGS must be admitted without a global warning bypass",
+                warningsAdmitted.isAdmitted());
+        assertEquals(DatasetQualification.Verdict.QUALIFIED_WITH_WARNINGS, warningsAdmitted.getVerdict());
         DatasetAdmissionGate.Result warningsExplicit = DatasetAdmissionGate.evaluate(artifactFile, true);
-        assertTrue("explicit warning policy may admit QUALIFIED_WITH_WARNINGS", warningsExplicit.isAdmitted());
+        assertTrue("explicit warning policy also admits QUALIFIED_WITH_WARNINGS", warningsExplicit.isAdmitted());
 
         rewriteVerdict(artifactFile, baseReport, "REQUIRES_REVIEW", baseReport.optString("datasetFingerprint"));
         assertFalse(DatasetAdmissionGate.evaluate(artifactFile, true).isAdmitted());
@@ -151,6 +160,24 @@ public class DatasetQualificationAndAdmissionTest {
                 .put("verdict", "QUALIFIED"));
         assertFalse(DatasetAdmissionGate.evaluate(artifactFile, true).isAdmitted());
 
+        // Missing/NOT_EVALUATED tokenizer compatibility cannot be bypassed by warning policy.
+        JSONObject noTok = new JSONObject(baseReport.toString());
+        noTok.put("verdict", "QUALIFIED");
+        noTok.put("tokenizerCompatibility", new JSONObject().put("status", "NOT_EVALUATED"));
+        rewriteRawReport(artifactFile, noTok);
+        assertFalse("tokenizer NOT_EVALUATED must block even with warning policy",
+                DatasetAdmissionGate.evaluate(artifactFile, true).isAdmitted());
+
+        // Tokenizer report not bound to artifact identity is blocked.
+        JSONObject wrongTok = new JSONObject(baseReport.toString());
+        wrongTok.put("verdict", "QUALIFIED");
+        JSONObject tokObj = new JSONObject(wrongTok.getJSONObject("tokenizerCompatibility").toString());
+        tokObj.put("tokenizerType", "DifferentTokenizer");
+        wrongTok.put("tokenizerCompatibility", tokObj);
+        rewriteRawReport(artifactFile, wrongTok);
+        assertFalse("tokenizer identity mismatch must block",
+                DatasetAdmissionGate.evaluate(artifactFile, true).isAdmitted());
+
         // Missing qualification report (legacy artifact).
         rewriteRawReport(artifactFile, new JSONObject());
         EvoDatasetArtifact legacy = EvoDatasetArtifact.loadMetadataOnly(artifactFile);
@@ -162,32 +189,33 @@ public class DatasetQualificationAndAdmissionTest {
 
 
     @Test
-    public void forgeOrchestratorBlocksUnqualifiedWarningDatasetByDefault() throws Exception {
+    public void forgeOrchestratorBlocksUnusableDatasetBeforeTokenizer() throws Exception {
+        // A metadata-only source yields no usable training records: preparation fails, and
+        // Forge must block at basic admission BEFORE any tokenizer construction or training.
         File dataDir = tempFolder.newFolder("forge_block_data");
-        File sample = new File(dataDir, "tiny.txt");
-        Files.writeString(sample.toPath(),
-                "Tiny synthetic corpus with warnings and no validation records for admission gate test.",
-                StandardCharsets.UTF_8);
+        Files.writeString(new File(dataDir, "README.md").toPath(),
+                "# Metadata only\nNo training content here.", StandardCharsets.UTF_8);
         File projectDir = tempFolder.newFolder("forge_block_project");
         eu.kalafatic.evolution.forge.controller.api.ForgeJob job =
                 new eu.kalafatic.evolution.forge.controller.api.ForgeJob("admission-block-test");
-        job.setSourcePaths(List.of(sample.getAbsolutePath()));
+        job.setSourcePaths(List.of(dataDir.getAbsolutePath()));
         job.getModelConfig().setHiddenSize(64);
         job.getModelConfig().setLayers(1);
         job.getModelConfig().setHeads(2);
         job.getModelConfig().setDff(128);
         job.getModelConfig().setMaxSeqLen(64);
         job.getTrainingConfig().setEpochs(1);
-        // Default explicit warning policy is disabled: warnings must block before training.
+        // No warning bypass is configured; the dataset is simply unusable (no records).
         eu.kalafatic.evolution.forge.controller.api.ForgeJob result =
                 new eu.kalafatic.evolution.forge.controller.service.impl.ForgeOrchestratorImpl()
                         .executeJob(job, projectDir.toPath());
         assertEquals(eu.kalafatic.evolution.forge.controller.api.ForgeJob.JobState.FAILED, result.getState());
         assertNotNull(result.getFailureReason());
-        assertTrue("blocked failure must explain qualification admission: " + result.getFailureReason(),
+        assertTrue("blocked failure must explain basic admission: " + result.getFailureReason(),
                 result.getFailureReason().contains("qualification admission")
-                        || result.getFailureReason().contains("QUALIFIED_WITH_WARNINGS"));
-        assertTrue("training must not have run after admission block", result.getTrainingResult() == null);
+                        || result.getFailureReason().contains("artifact file is missing")
+                        || result.getFailureReason().contains("no valid training data"));
+        assertTrue("training must not have run after a failed basic admission", result.getTrainingResult() == null);
     }
 
     private void rewriteVerdict(File artifactFile, JSONObject baseReport, String verdict, String fingerprint)
@@ -220,6 +248,12 @@ public class DatasetQualificationAndAdmissionTest {
         DatasetPreparationResult result = new DatasetPreparationService().prepareDatasets(
                 List.of(new DatasetItem(true, dir.getAbsolutePath(), "FOLDER")), ctx, outDir);
         assertEquals(DatasetPreparationResult.Status.SUCCESS, result.getStatus());
-        return new File(result.getOutputPath());
+        File artifact = new File(result.getOutputPath());
+        SimpleBPETokenizer tokenizer = new SimpleBPETokenizer();
+        tokenizer.train(String.join(" ", texts), 256);
+        assertNotNull(DatasetQualificationEvaluator.evaluateTokenizerAndUpdateArtifact(
+                artifact, tokenizer, "SimpleBPETokenizer", "2.0",
+                List.of("<unk>", "<s>", "</s>", "<pad>"), 128));
+        return artifact;
     }
 }

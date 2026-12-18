@@ -94,6 +94,8 @@ public class SelfEvoForgingServiceImpl implements SelfEvoForgingService {
                 // persisted Forge settings explicitly opt in.
                 job.setAllowQualifiedWithWarnings(
                         uiState.optBoolean("datasetAllowQualifiedWithWarnings", false));
+                job.setAllowedQualifiedWarningCategories(
+                        uiState.optString("datasetAllowedWarningCategories", ""));
 
                 // Populate objective
                 String objStr = uiState.optString("objective", "AUTO").toUpperCase();

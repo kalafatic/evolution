@@ -25,6 +25,9 @@ public final class SemanticSimilarityConfig {
     private String authToken = "";
     private int timeoutMs = 15000;
     private int batchSize = 16;
+    /** Transient failure retry policy (connection failures/502/503/504/server restart). */
+    private int maxRetries = 2;
+    private int retryDelayMs = 500;
     /** Deterministic excerpt length supplied to the embedding provider per record. */
     private int embeddingExcerptChars = 4096;
     private double duplicateThreshold = 0.95;
@@ -58,6 +61,8 @@ public final class SemanticSimilarityConfig {
         c.authToken = System.getProperty("evo.enr.auth.token", "");
         c.timeoutMs = Integer.getInteger("evolution.dataset.semantic.timeoutMs", c.timeoutMs);
         c.batchSize = Math.max(1, Integer.getInteger("evolution.dataset.semantic.batchSize", c.batchSize));
+        c.maxRetries = Math.max(0, Integer.getInteger("evolution.dataset.semantic.maxRetries", c.maxRetries));
+        c.retryDelayMs = Math.max(0, Integer.getInteger("evolution.dataset.semantic.retryDelayMs", c.retryDelayMs));
         c.embeddingExcerptChars = Math.max(128, Integer.getInteger(
                 "evolution.dataset.semantic.excerptChars", c.embeddingExcerptChars));
         c.duplicateThreshold = Double.parseDouble(System.getProperty(
@@ -91,6 +96,8 @@ public final class SemanticSimilarityConfig {
         o.put("modelId", modelId);
         o.put("timeoutMs", timeoutMs);
         o.put("batchSize", batchSize);
+        o.put("maxRetries", maxRetries);
+        o.put("retryDelayMs", retryDelayMs);
         o.put("embeddingExcerptChars", embeddingExcerptChars);
         o.put("thresholds", new JSONObject()
                 .put("duplicate", duplicateThreshold)
@@ -115,6 +122,10 @@ public final class SemanticSimilarityConfig {
     public void setTimeoutMs(int timeoutMs) { if (timeoutMs > 0) this.timeoutMs = timeoutMs; }
     public int getBatchSize() { return Math.max(1, batchSize); }
     public void setBatchSize(int batchSize) { if (batchSize > 0) this.batchSize = batchSize; }
+    public int getMaxRetries() { return Math.max(0, maxRetries); }
+    public void setMaxRetries(int maxRetries) { this.maxRetries = Math.max(0, maxRetries); }
+    public int getRetryDelayMs() { return Math.max(0, retryDelayMs); }
+    public void setRetryDelayMs(int retryDelayMs) { this.retryDelayMs = Math.max(0, retryDelayMs); }
     public int getEmbeddingExcerptChars() { return embeddingExcerptChars; }
     public void setEmbeddingExcerptChars(int c) { if (c > 0) this.embeddingExcerptChars = c; }
     public double getDuplicateThreshold() { return duplicateThreshold; }

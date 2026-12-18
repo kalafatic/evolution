@@ -150,24 +150,77 @@ public class SimpleBPETokenizer implements Tokenizer {
             }
             lastSampledChars = sampled;
 
-            // 1. Initial symbols from the WHOLE corpus (metaspace-prefixed word starts and
-            //    plain characters inside words). Iterate by Unicode code point so
-            //    supplementary-plane characters (emoji, CJK extension, etc.) are never split
-            //    into unpaired UTF-16 surrogates. Character coverage is intentionally not
-            //    sampled: every code point that occurs anywhere must have a single-character
-            //    token (the biased part of the old implementation was the PAIR statistics,
-            //    not the character inventory).
+            // 1. Initial symbols: a FREQUENCY-GATED, BUDGET-CAPPED single-character
+            //    inventory instead of one token per distinct code point. ASCII printable
+            //    characters and common whitespace are always included (they are the backbone
+            //    of the text the model must reproduce); every other code point only gets a
+            //    token when it occurs frequently enough to justify it. Rare code points
+            //    (emoji, one-off CJK / math symbols, etc.) fall back to the per-byte <0xXX>
+            //    tokens, so they stop consuming slots the BPE merge pass needs to build
+            //    common English subwords. This is what keeps a small vocabulary actually
+            //    functional on small corpora. Iteration is by Unicode code point so
+            //    supplementary-plane characters are never split into unpaired UTF-16
+            //    surrogates.
+            final int corpusLength = escaped.length();
+            final int minSingleCharFreq = Math.max(3, corpusLength / 1_000_000);
+            final int nonByteSlots = Math.max(0, targetVocabSize - vocab.size());
+            final int singleCharBudget = Math.max(64, nonByteSlots / 4);
+
+            // Count per-code-point frequencies over the whole corpus.
+            Map<Integer, Integer> charFreqs = new LinkedHashMap<>();
+            for (int i = 0; i < corpusLength; ) {
+                int cp = escaped.codePointAt(i);
+                charFreqs.merge(cp, 1, Integer::sum);
+                i += Character.charCount(cp);
+            }
+            final int metaspaceCp = METASPACE.codePointAt(0);
+
             int[] idRef = new int[]{id};
-            for (String w : escaped.split(METASPACE)) {
-                if (w.isEmpty()) continue;
-                String prefixed = METASPACE + w;
-                for (int i = 0; i < prefixed.length(); ) {
-                    int cp = prefixed.codePointAt(i);
-                    String s = new String(Character.toChars(cp));
-                    if (!vocab.containsKey(s) && vocab.size() < targetVocabSize) {
-                        vocab.put(s, idRef[0]++);
-                    }
-                    i += Character.charCount(cp);
+            // Always-included ASCII printable + common whitespace: any such character that
+            // occurs in the corpus at all gets a token regardless of frequency (cheap, and
+            // it guarantees the model can spell any English text it saw). Gated by
+            // occurrence so a tiny corpus does not consume the whole vocabulary and still
+            // produces padding placeholders.
+            for (int c = 0x20; c <= 0x7E && vocab.size() < targetVocabSize; c++) {
+                if (!charFreqs.containsKey(c)) continue;
+                String s = new String(Character.toChars(c));
+                if (!vocab.containsKey(s)) {
+                    vocab.put(s, idRef[0]++);
+                }
+            }
+            for (int c : new int[]{'\n', '\t', '\r'}) {
+                if (vocab.size() >= targetVocabSize) break;
+                if (!charFreqs.containsKey(c)) continue;
+                String s = new String(Character.toChars(c));
+                if (!vocab.containsKey(s)) {
+                    vocab.put(s, idRef[0]++);
+                }
+            }
+
+            // Other code points: keep the most frequent ones (frequency-gated) up to the
+            // single-character budget; everything rarer falls back to byte tokens.
+            List<Integer> frequent = new ArrayList<>();
+            for (Map.Entry<Integer, Integer> e : charFreqs.entrySet()) {
+                int cp = e.getKey();
+                if (cp == metaspaceCp) continue;
+                boolean asciiAlways = (cp >= 0x20 && cp <= 0x7E) || cp == '\n' || cp == '\t' || cp == '\r';
+                if (asciiAlways) continue;
+                if (e.getValue() < minSingleCharFreq) continue;
+                frequent.add(cp);
+            }
+            frequent.sort((a, b) -> {
+                int cmp = Integer.compare(charFreqs.get(b), charFreqs.get(a));
+                if (cmp != 0) return cmp;
+                return Integer.compare(a, b);
+            });
+            int budgetUsed = 0;
+            for (int cp : frequent) {
+                if (vocab.size() >= targetVocabSize) break;
+                if (budgetUsed >= singleCharBudget) break;
+                String s = new String(Character.toChars(cp));
+                if (!vocab.containsKey(s)) {
+                    vocab.put(s, idRef[0]++);
+                    budgetUsed++;
                 }
             }
             id = idRef[0];

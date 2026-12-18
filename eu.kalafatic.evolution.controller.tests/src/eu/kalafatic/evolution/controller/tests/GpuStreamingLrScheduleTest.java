@@ -185,6 +185,14 @@ public class GpuStreamingLrScheduleTest {
                     + o.totalSteps, o.totalSteps == 0);
         }
 
+        // ---- The calibrated full horizon and actual step/token accounting are exposed ----
+        assertEquals("adapter must retain the calibrated absolute streaming horizon",
+                calibratedHorizon, adapter.getPlannedStreamingSteps());
+        assertEquals("executed optimizer steps must match observed telemetry",
+                observed.size(), adapter.getOptimizerStepsExecuted());
+        assertEquals("processed valid-loss tokens must equal steps × effective batch × seqLen",
+                (long) observed.size() * 2L * seqLen, adapter.getProcessedTokens());
+
         System.out.println("[D1-REGRESSION] GPU streaming LR schedule: epoch1 steps=" + stepsPerEpoch
                 + " all at initialLr=" + INITIAL_LR + "; calibrated horizon=" + calibratedHorizon
                 + "; final lr=" + finalLr + " (minLr=" + MIN_LR + "); total observed steps="

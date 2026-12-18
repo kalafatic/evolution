@@ -5,6 +5,7 @@ import eu.kalafatic.evolution.forge.data.api.downloader.DownloadRequest;
 import eu.kalafatic.evolution.forge.data.api.downloader.DownloadResult;
 
 import java.io.BufferedReader;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -144,6 +145,7 @@ public class HuggingFaceDownloader implements DataDownloader {
         IOException lastException = null;
         while (attempt < MAX_RETRIES) {
             attempt++;
+            boolean streamingStarted = false;
             try {
                 URL url = URI.create(request.getUrl()).toURL();
                 HttpURLConnection conn = (HttpURLConnection) url.openConnection();
@@ -183,14 +185,41 @@ public class HuggingFaceDownloader implements DataDownloader {
                 }
                 if (status >= 200 && status < 300) {
                     if (targetFile.getParentFile() != null) targetFile.getParentFile().mkdirs();
+                    long expectedLength = conn.getContentLengthLong();
+                    File tmpTarget = new File(targetFile.getParentFile(),
+                            targetFile.getName() + ".part." + java.util.UUID.randomUUID().toString());
                     long total = 0L;
                     byte[] buf = new byte[8192];
-                    try (InputStream in = stream; java.io.OutputStream out = new java.io.BufferedOutputStream(new java.io.FileOutputStream(targetFile))) {
-                        int read;
-                        while ((read = in.read(buf)) != -1) {
-                            out.write(buf, 0, read);
-                            total += read;
+                    try {
+                        streamingStarted = true;
+                        try (InputStream in = stream; java.io.OutputStream out = new java.io.BufferedOutputStream(new java.io.FileOutputStream(tmpTarget))) {
+                            int read;
+                            while ((read = in.read(buf)) != -1) {
+                                if (request.getCancellationSupplier().getAsBoolean()) {
+                                    throw new java.util.concurrent.CancellationException(
+                                            "Download cancelled while streaming " + request.getUrl());
+                                }
+                                out.write(buf, 0, read);
+                                total += read;
+                            }
                         }
+                        if (expectedLength >= 0 && total != expectedLength) {
+                            throw new IOException("Incomplete download for " + request.getUrl()
+                                    + ": expected " + expectedLength + " bytes, received " + total);
+                        }
+                        try {
+                            java.nio.file.Files.move(tmpTarget.toPath(), targetFile.toPath(),
+                                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                        } catch (java.nio.file.AtomicMoveNotSupportedException am) {
+                            java.nio.file.Files.move(tmpTarget.toPath(), targetFile.toPath(),
+                                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                        }
+                    } catch (Exception writeFailure) {
+                        try { java.nio.file.Files.deleteIfExists(tmpTarget.toPath()); } catch (Exception ignored) {}
+                        if (writeFailure instanceof IOException io) throw io;
+                        if (writeFailure instanceof RuntimeException re) throw re;
+                        throw new IOException("Download write failed: " + writeFailure.getMessage(), writeFailure);
                     }
                     return new DownloadResult(status, message, null, (byte[]) null, null, total, contentType);
                 }
@@ -219,6 +248,9 @@ public class HuggingFaceDownloader implements DataDownloader {
                 return new DownloadResult(status, message, body, errBytes, null, errBytes.length, contentType);
             } catch (IOException ioe) {
                 lastException = ioe;
+                if (streamingStarted) {
+                    throw new IOException("Incomplete download for " + request.getUrl() + ": " + ioe.getMessage(), ioe);
+                }
                 if (attempt < MAX_RETRIES && isTransientError(ioe)) {
                     long backoff = INITIAL_BACKOFF_MS * (1L << (attempt - 1));
                     try { Thread.sleep(backoff); } catch (InterruptedException ie) {

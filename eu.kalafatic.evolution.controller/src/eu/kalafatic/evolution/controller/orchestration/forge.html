@@ -1548,7 +1548,8 @@
                 </div>
                 <div class="control-group">
                     <label for="epochs">Epochs</label>
-                    <input type="number" id="epochs" value="10" onchange="persistProperty('epochs', this.value)">
+                    <input type="number" id="epochs" value="10" onchange="persistEpochs(this.value)">
+                    <div id="epochs-provenance" style="font-size:11px; color:var(--text-secondary)">Explicit epochs override AUTO-derived epochs when edited or explicitly configured.</div>
                 </div>
                 <button class="btn btn-sm btn-primary btn-block" style="margin-top: 10px;" onclick="confirmProperties()" id="confirm-props-btn">Confirm Properties</button>
             </div>
@@ -1585,6 +1586,8 @@
                 <div class="control-group">
                     <label>Dataset Qualification Admission</label>
                     <label class="check-row"><input type="checkbox" id="dataset-allow-warnings" onchange="persistUiState('datasetAllowQualifiedWithWarnings', this.checked)"> Admit QUALIFIED_WITH_WARNINGS (explicit warning policy; default blocks warnings)</label>
+                    <div style="font-size:11px; color:var(--text-secondary)">Optional allowed warning categories (comma-separated, e.g. CONTENT_QUALITY,CONTENT_REVIEW; blank means all advisory categories):</div>
+                    <input type="text" id="dataset-allowed-warning-categories" placeholder="all advisory categories" onchange="persistUiState('datasetAllowedWarningCategories', this.value)">
                     <div style="font-size:11px; color:var(--text-secondary)">QUALIFIED and REQUIRES_REVIEW/REJECTED/NOT_EVALUATED/missing/invalid admission decisions remain authoritative.</div>
                 </div>
             </div>
@@ -2398,6 +2401,12 @@
                 document.getElementById('batch').value = uiState.batch || 32;
                 document.getElementById('optimizer').value = uiState.optimizer || 'adam';
                 document.getElementById('epochs').value = uiState.epochs || 10;
+                if (document.getElementById('epochs-provenance')) {
+                    const explicit = uiState.epochsExplicitlySet === true || uiState.epochsExplicitlySet === 'true';
+                    document.getElementById('epochs-provenance').textContent = explicit
+                        ? 'Effective epochs come from the explicit user setting; AUTO epoch selection is overridden.'
+                        : 'AUTO derives epochs from the dataset; editing this value overrides it.';
+                }
 
                 if (document.getElementById('source-markdown')) {
                     document.getElementById('collector-project').checked = uiState.collector_project !== false;
@@ -2420,6 +2429,10 @@
                         document.getElementById('dataset-allow-warnings').checked =
                             uiState.datasetAllowQualifiedWithWarnings === true
                             || uiState.datasetAllowQualifiedWithWarnings === 'true';
+                    }
+                    if (document.getElementById('dataset-allowed-warning-categories')) {
+                        document.getElementById('dataset-allowed-warning-categories').value =
+                            uiState.datasetAllowedWarningCategories || '';
                     }
                 }
 
@@ -2451,6 +2464,12 @@
                 <input type="${type}" id="prop-${id}" value="${value}" onchange="persistProperty('${id}', this.value)">
             `;
             document.getElementById('dynamic-properties').appendChild(group);
+        }
+
+        async function persistEpochs(value) {
+            if (!activeSessionId) return;
+            await persistUiState('epochs', value);
+            await persistUiState('epochsExplicitlySet', true);
         }
 
         async function persistProperty(key, value) {

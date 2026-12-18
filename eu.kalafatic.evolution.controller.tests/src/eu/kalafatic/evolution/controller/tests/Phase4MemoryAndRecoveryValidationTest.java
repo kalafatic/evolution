@@ -6,7 +6,10 @@ import eu.kalafatic.evolution.forge.data.api.service.DatasetPreparationResult;
 import eu.kalafatic.evolution.forge.data.api.source.DatasetItem;
 import eu.kalafatic.evolution.forge.data.api.source.DatasetPreparationContext;
 import eu.kalafatic.evolution.forge.data.api.source.DatasetSourceConfig;
+import eu.kalafatic.evolution.forge.data.api.source.DatasetSourceAdapter;
+import eu.kalafatic.evolution.forge.data.api.source.StreamingDatasetSourceAdapter;
 import eu.kalafatic.evolution.forge.data.api.source.DatasetSourceStats;
+import eu.kalafatic.evolution.forge.data.api.source.SourceAdapterRegistry;
 import eu.kalafatic.evolution.forge.data.impl.service.DatasetDiskGuard;
 import eu.kalafatic.evolution.forge.data.impl.service.DatasetPreparationService;
 
@@ -25,6 +28,7 @@ import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.CancellationException;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
@@ -198,6 +202,104 @@ public class Phase4MemoryAndRecoveryValidationTest {
         assertTrue("large HTML must emit multiple streamed chunks", htmlResult.getRecordsAccepted() > 1);
         EvoDatasetArtifact htmlArtifact = EvoDatasetArtifact.loadMetadataOnly(new File(htmlResult.getOutputPath()));
         assertTrue(htmlArtifact.getPreparationDiagnostics().toString().contains("large-document-chunking"));
+    }
+
+    @Test
+    public void officeXmlRtfDocumentsChunkWithExactContentAndProvenance() throws Exception {
+        File dir = tempFolder.newFolder("chunk_formats");
+        // DOCX with many paragraphs.
+        File docx = new File(dir, "chunked.docx");
+        StringBuilder docXml = new StringBuilder();
+        docXml.append("<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>");
+        docXml.append("<w:p><w:r><w:t>OFFICE-START-MARKER content preservation check.</w:t></w:r></w:p>");
+        for (int i = 0; i < 60; i++) {
+            docXml.append("<w:p><w:r><w:t>Office paragraph ").append(i)
+                    .append(" contains deterministic natural language words for chunk boundary validation.</w:t></w:r></w:p>");
+        }
+        docXml.append("<w:p><w:r><w:t>OFFICE-END-MARKER final paragraph.</w:t></w:r></w:p>");
+        docXml.append("</w:body></w:document>");
+        try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(docx), StandardCharsets.UTF_8)) {
+            zos.putNextEntry(new ZipEntry("word/document.xml"));
+            zos.write(docXml.toString().getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+        // RTF with many paragraphs.
+        File rtf = new File(dir, "chunked.rtf");
+        StringBuilder rtfText = new StringBuilder("{\\rtf1\\ansi\\f0 RTF-START-MARKER content preservation check.\\par ");
+        for (int i = 0; i < 60; i++) {
+            rtfText.append("Rtf paragraph ").append(i)
+                    .append(" contains deterministic natural language words for chunk boundary validation.\\par ");
+        }
+        rtfText.append("RTF-END-MARKER final paragraph.}");
+        Files.writeString(rtf.toPath(), rtfText.toString(), StandardCharsets.ISO_8859_1);
+        // XML with many elements.
+        File xml = new File(dir, "chunked.xml");
+        StringBuilder xmlText = new StringBuilder("<root><item>XML-START-MARKER content preservation check.</item>");
+        for (int i = 0; i < 60; i++) {
+            xmlText.append("<item>Xml element ").append(i)
+                    .append(" contains deterministic natural language words for chunk boundary validation.</item>");
+        }
+        xmlText.append("<item>XML-END-MARKER final element.</item></root>");
+        Files.writeString(xml.toPath(), xmlText.toString(), StandardCharsets.UTF_8);
+
+        String previous = System.getProperty("evolution.dataset.largeDocumentChunkChars");
+        try {
+            SourceAdapterRegistry registry = SourceAdapterRegistry.createDefaultRegistry();
+            for (File doc : List.of(docx, rtf, xml)) {
+                String format = doc.getName().substring(doc.getName().lastIndexOf('.') + 1);
+                String markerPrefix = format.equals("docx") ? "OFFICE" : format.toUpperCase(Locale.ROOT);
+                String startMarker = markerPrefix + "-START-MARKER";
+                String endMarker = markerPrefix + "-END-MARKER";
+                DatasetItem item = new DatasetItem(true, doc.getAbsolutePath(), "FILE");
+                DatasetSourceAdapter adapter = registry.findAdapter(item);
+                assertNotNull("adapter missing for " + format, adapter);
+                System.setProperty("evolution.dataset.largeDocumentChunkChars", "10000000");
+                List<NormalizedSample> unsplit = adapter.convert(item, new DatasetPreparationContext(0, null));
+                assertEquals("single unsplit sample expected for " + format, 1, unsplit.size());
+                String original = unsplit.get(0).toFullText();
+                assertTrue(format + " original must contain start marker",
+                        original.contains(startMarker));
+                assertTrue(format + " original must contain end marker",
+                        original.contains(endMarker));
+
+                System.setProperty("evolution.dataset.largeDocumentChunkChars", "512");
+                List<NormalizedSample> chunks = new ArrayList<>();
+                assertTrue(format + " adapter must support streaming",
+                        adapter instanceof StreamingDatasetSourceAdapter);
+                ((StreamingDatasetSourceAdapter) adapter).stream(
+                        item, new DatasetPreparationContext(0, null), chunks::add);
+                assertTrue(format + " must emit multiple chunks (got " + chunks.size() + ")",
+                        chunks.size() > 1);
+                int chunkCount = Integer.parseInt(String.valueOf(chunks.get(0).getMetadata().get("chunkCount")));
+                assertEquals("chunkCount metadata must match emitted chunks for " + format, chunks.size(), chunkCount);
+                StringBuilder reconstructed = new StringBuilder();
+                long expectedStart = 0;
+                for (int i = 0; i < chunks.size(); i++) {
+                    NormalizedSample c = chunks.get(i);
+                    assertEquals(format + " chunk index sequential", i,
+                            Integer.parseInt(String.valueOf(c.getMetadata().get("chunkIndex"))));
+                    assertEquals(format + " chunk marked", Boolean.TRUE,
+                            c.getMetadata().get("largeDocumentChunking"));
+                    assertEquals(format + " chunk transformation provenance", true,
+                            String.valueOf(c.getMetadata().get("transformations")).contains("large-document-chunking"));
+                    long start = Long.parseLong(String.valueOf(c.getMetadata().get("chunkCharStart")));
+                    long end = Long.parseLong(String.valueOf(c.getMetadata().get("chunkCharEnd")));
+                    String text = c.toFullText();
+                    assertEquals(format + " offsets contiguous", expectedStart, start);
+                    assertEquals(format + " offset span matches chunk text", text.length(), end - start);
+                    expectedStart = end;
+                    reconstructed.append(text);
+                    assertTrue(format + " chunk must not exceed configured budget", text.length() <= 1000);
+                }
+                assertEquals(format + " concatenated chunks must reproduce complete unsplit content without loss",
+                        original.strip(), reconstructed.toString());
+                assertTrue(format + " reconstructed content must contain end marker",
+                        reconstructed.toString().contains(endMarker));
+            }
+        } finally {
+            if (previous == null) System.clearProperty("evolution.dataset.largeDocumentChunkChars");
+            else System.setProperty("evolution.dataset.largeDocumentChunkChars", previous);
+        }
     }
 
     @Test

@@ -170,7 +170,11 @@ public class OllamaExporter implements EvoModelExporter {
         modelfile.add("PARAMETER num_ctx " + arch.getMaxSeqLen());
         modelfile.add("PARAMETER stop \"</s>\"");
         modelfile.add("PARAMETER stop \"<s>\"");
-        modelfile.add("SYSTEM \"\"\"You are EVO, a specialized language model trained on Evolution project knowledge.\"\"\"");
+        // No SYSTEM directive: the Forge-trained model is trained on bare "### user:" /
+        // "### assistant:" conversation turns with no system preamble. Injecting a system
+        // prompt is out-of-distribution and biases a small model toward an immediate EOS
+        // (the "empty response" validation failure). Inference must match the training
+        // distribution exactly.
 
         Path modelfilePath = exportsOllamaDir.resolve("Modelfile");
         Files.write(modelfilePath, modelfile);
@@ -196,17 +200,11 @@ public class OllamaExporter implements EvoModelExporter {
         Files.copy(modelfilePath, outputPath.resolve("Modelfile"), StandardCopyOption.REPLACE_EXISTING);
         Files.copy(weightsPath, outputPath.resolve("weights.bin"), StandardCopyOption.REPLACE_EXISTING);
 
-        boolean registrationSuccess = false;
-        String nameToRegister = (modelName != null && !modelName.isEmpty()) ? modelName : "evo";
-        try {
-            ProcessBuilder pb = new ProcessBuilder("ollama", "create", nameToRegister, "-f", modelfilePath.toAbsolutePath().toString());
-            pb.redirectErrorStream(true);
-            Process p = pb.start();
-            int exitCode = p.waitFor();
-            if (exitCode == 0) {
-                registrationSuccess = true;
-            }
-        } catch (Exception ignored) {}
+        // Export writes files only. Ollama/alias registration is a separate, explicit
+        // publication decision owned by the caller (LLMDarwinEngine registers the unique
+        // dynamic model name for validation, and the production 'evo' alias only after the
+        // quality gate approves publication). The exporter must never silently register a
+        // candidate under a default alias ("evo_model") before quality has been verified.
     }
 
     private static String nameToRegisterSafe(String modelName) {

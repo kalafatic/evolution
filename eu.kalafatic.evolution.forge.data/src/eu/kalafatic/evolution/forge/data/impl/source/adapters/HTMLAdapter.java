@@ -262,8 +262,38 @@ public class HTMLAdapter implements StreamingDatasetSourceAdapter {
     }
 
     private static String decodeEntities(String s) {
-        return s.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<")
-                .replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'")
-                .replace("&apos;", "'");
+        if (s == null || s.indexOf('&') < 0) return s;
+        String out = s.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<")
+                .replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'")
+                .replace("&#39;", "'").replace("&mdash;", "\u2014").replace("&ndash;", "\u2013")
+                .replace("&hellip;", "\u2026").replace("&copy;", "\u00A9").replace("&reg;", "\u00AE")
+                .replace("&trade;", "\u2122").replace("&euro;", "\u20AC").replace("&pound;", "\u00A3")
+                .replace("&eacute;", "\u00E9").replace("&egrave;", "\u00E8").replace("&agrave;", "\u00E0")
+                .replace("&ccedil;", "\u00E7").replace("&uuml;", "\u00FC").replace("&ouml;", "\u00F6")
+                .replace("&auml;", "\u00E4").replace("&szlig;", "\u00DF").replace("&ntilde;", "\u00F1")
+                .replace("&laquo;", "\u00AB").replace("&raquo;", "\u00BB");
+        if (out.indexOf("&#") < 0) return out;
+        StringBuilder sb = new StringBuilder(out.length());
+        for (int i = 0; i < out.length(); i++) {
+            char c = out.charAt(i);
+            if (c == '&' && i + 2 < out.length() && out.charAt(i + 1) == '#') {
+                int semi = out.indexOf(';', i + 2);
+                if (semi > i + 2 && semi - i <= 10) {
+                    String code = out.substring(i + 2, semi);
+                    try {
+                        int cp = (code.startsWith("x") || code.startsWith("X"))
+                                ? Integer.parseInt(code.substring(1), 16)
+                                : Integer.parseInt(code, 10);
+                        if (Character.isValidCodePoint(cp)) {
+                            sb.appendCodePoint(cp);
+                            i = semi;
+                            continue;
+                        }
+                    } catch (NumberFormatException ignored) {}
+                }
+            }
+            sb.append(c);
+        }
+        return sb.toString();
     }
 }

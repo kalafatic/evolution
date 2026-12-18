@@ -47,11 +47,27 @@ public final class ForgeAutoConfigurator {
         public final int dff;
         public final int maxSeqLen;
         public final int epochs;
+        /** AUTO-selected epoch count before an explicit user override, or -1 if not tracked. */
+        public final int autoEpochs;
+        public final boolean epochOverrideApplied;
+        public final String epochOverrideSource;
         public final long paramCount;
+        public final float learningRate;
+        public final int batchSize;
+        public final int accumulationSteps;
         public final String rationale;
 
         Config(int vocabSize, int dModel, int numHeads, int numBlocks, int dff,
                int maxSeqLen, int epochs, long paramCount, String rationale) {
+            this(vocabSize, dModel, numHeads, numBlocks, dff, maxSeqLen, epochs,
+                    epochs, false, "none", paramCount,
+                    suggestLearningRate(paramCount), suggestBatchSize(maxSeqLen, Long.MAX_VALUE), 4, rationale);
+        }
+
+        Config(int vocabSize, int dModel, int numHeads, int numBlocks, int dff,
+               int maxSeqLen, int epochs, int autoEpochs, boolean epochOverrideApplied,
+               String epochOverrideSource, long paramCount, float learningRate,
+               int batchSize, int accumulationSteps, String rationale) {
             this.vocabSize = vocabSize;
             this.dModel = dModel;
             this.numHeads = numHeads;
@@ -59,7 +75,13 @@ public final class ForgeAutoConfigurator {
             this.dff = dff;
             this.maxSeqLen = maxSeqLen;
             this.epochs = epochs;
+            this.autoEpochs = autoEpochs;
+            this.epochOverrideApplied = epochOverrideApplied;
+            this.epochOverrideSource = epochOverrideSource == null ? "none" : epochOverrideSource;
             this.paramCount = paramCount;
+            this.learningRate = learningRate;
+            this.batchSize = batchSize;
+            this.accumulationSteps = accumulationSteps;
             this.rationale = rationale;
         }
 
@@ -81,18 +103,46 @@ public final class ForgeAutoConfigurator {
          * final refinement, which otherwise keep the AUTO-derived epoch count).
          */
         public Config withEpochs(int newEpochs) {
+            return withEpochOverride(newEpochs, "explicit-user-setting");
+        }
+
+        public Config withEpochOverride(int newEpochs, String source) {
             if (newEpochs == this.epochs) {
                 return this;
             }
+            int originalAuto = this.autoEpochs > 0 ? this.autoEpochs : this.epochs;
             return new Config(vocabSize, dModel, numHeads, numBlocks, dff, maxSeqLen, newEpochs,
-                    paramCount, rationale + " [userEpochOverride=" + newEpochs + "]");
+                    originalAuto, true, source, paramCount, learningRate, batchSize,
+                    accumulationSteps, rationale + " [autoEpochs=" + originalAuto
+                            + ", userEpochOverride=" + newEpochs + ", source=" + source + "]");
         }
 
         public static Config fromTrainingConfiguration(
                 eu.kalafatic.evolution.forge.controller.service.sizing.TrainingConfiguration tc) {
             return new Config(tc.vocabSize, tc.dModel, tc.numHeads, tc.numBlocks, tc.dff,
-                    tc.maxSeqLen, tc.epochs, tc.paramCount,
+                    tc.maxSeqLen, tc.epochs, tc.epochs, false, "none", tc.paramCount,
+                    tc.learningRate, tc.batchSize, tc.accumulationSteps,
                     tc.rationale + " [cfg=" + tc.configurationId() + "]");
+        }
+
+        public org.json.JSONObject toJson() {
+            org.json.JSONObject j = new org.json.JSONObject();
+            j.put("vocabSize", vocabSize);
+            j.put("dModel", dModel);
+            j.put("numHeads", numHeads);
+            j.put("numBlocks", numBlocks);
+            j.put("dff", dff);
+            j.put("maxSeqLen", maxSeqLen);
+            j.put("epochs", epochs);
+            j.put("autoEpochs", autoEpochs);
+            j.put("epochOverrideApplied", epochOverrideApplied);
+            j.put("epochOverrideSource", epochOverrideSource);
+            j.put("paramCount", paramCount);
+            j.put("learningRate", (double) learningRate);
+            j.put("batchSize", batchSize);
+            j.put("accumulationSteps", accumulationSteps);
+            j.put("rationale", rationale);
+            return j;
         }
     }
 
@@ -129,11 +179,15 @@ public final class ForgeAutoConfigurator {
         long params = countParameters(vocab, dModel, heads, blocks, dff);
         int epochs = suggestEpochs(tokens, params);
 
+        float lr = suggestLearningRate(params);
+        int batch = suggestBatchSize(seqLen, vramBytes);
+        int acc = Math.min(4, Math.max(1, batch));
         String rationale = String.format(
-                "tokens=%d vocab=%d targetParams=%d -> dModel=%d heads=%d blocks=%d dff=%d seqLen=%d epochs=%d (%.1f tokens/param)",
-                tokens, vocab, targetParams, dModel, heads, blocks, dff, seqLen, epochs,
+                "tokens=%d vocab=%d targetParams=%d -> dModel=%d heads=%d blocks=%d dff=%d seqLen=%d epochs=%d lr=%.6f batch=%d acc=%d (%.1f tokens/param)",
+                tokens, vocab, targetParams, dModel, heads, blocks, dff, seqLen, epochs, lr, batch, acc,
                 (double) tokens / params);
-        return new Config(vocab, dModel, heads, blocks, dff, seqLen, epochs, params, rationale);
+        return new Config(vocab, dModel, heads, blocks, dff, seqLen, epochs, epochs,
+                false, "none", params, lr, batch, acc, rationale);
     }
 
     /**

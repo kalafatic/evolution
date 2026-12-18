@@ -52,10 +52,25 @@ public class TrainingSampleQualityScorer implements DataFilter {
             }
         }
 
-        String strippedText = isCode ? text.replaceAll("[^a-zA-Z0-9_{}();=<>!&|@.\\[\\]\\-+\\*/]", "").trim() : text.replaceAll("[^a-zA-Z0-9]", "").trim();
-        if (strippedText.isEmpty()) {
+        boolean meaningful = false;
+        for (int i = 0; i < text.length(); ) {
+            int cp = text.codePointAt(i);
+            i += Character.charCount(cp);
+            if (Character.isLetterOrDigit(cp)) {
+                meaningful = true;
+                break;
+            }
+            if (isCode) {
+                char c = (char) cp;
+                if ("_{}();=<>!&|@.[]-+*/".indexOf(c) >= 0) {
+                    meaningful = true;
+                    break;
+                }
+            }
+        }
+        if (!meaningful) {
             sample.setQualityScore(0.0);
-            return 0.0; // Punctuation / noise only
+            return 0.0; // Punctuation / noise only (Unicode letters and digits are meaningful)
         }
 
         double score = 1.0;

@@ -45,6 +45,7 @@ public class HuggingFaceDatasetSource implements DatasetSource {
     private final DatasetSourceConfig config;
     private final DataDownloader downloader;
     private final DatasetSourceStats stats = new DatasetSourceStats();
+    private volatile java.util.function.BooleanSupplier cancellationSupplier = () -> false;
     private final List<NormalizedSample> currentChunk = new ArrayList<>();
     private int currentChunkIndex = 0;
     private long currentOffset = 0;
@@ -84,6 +85,14 @@ public class HuggingFaceDatasetSource implements DatasetSource {
     public HuggingFaceDatasetSource(DatasetSourceConfig config, DataDownloader downloader) {
         this.config = config != null ? config : new DatasetSourceConfig("HUGGING_FACE", "wikitext");
         this.downloader = downloader != null ? downloader : new HuggingFaceDownloader();
+    }
+
+    public void setCancellationSupplier(java.util.function.BooleanSupplier supplier) {
+        this.cancellationSupplier = supplier != null ? supplier : () -> false;
+    }
+
+    private DownloadRequest newDownloadRequest(String url) {
+        return new DownloadRequest(url).setCancellationSupplier(cancellationSupplier);
     }
 
     @Override
@@ -132,7 +141,7 @@ public class HuggingFaceDatasetSource implements DatasetSource {
                     runTag, repo, requestedCfg != null ? requestedCfg : "default", requestedSplit, "main", 0, 100);
 
             long httpStartMs = System.currentTimeMillis();
-            DownloadRequest req = new DownloadRequest(splitsUrl);
+            DownloadRequest req = newDownloadRequest(splitsUrl);
             DownloadResult result = downloader.download(req);
             long httpDurationMs = System.currentTimeMillis() - httpStartMs;
 
@@ -381,7 +390,7 @@ public class HuggingFaceDatasetSource implements DatasetSource {
                 runTag, repo, cfg, split, rev, currentOffset, requestedLength);
 
         long httpStartMs = System.currentTimeMillis();
-        DownloadRequest req = new DownloadRequest(targetUrl);
+        DownloadRequest req = newDownloadRequest(targetUrl);
         DownloadResult result = null;
         int pageAttempts = 0;
         int maxPageAttempts = 3;
@@ -438,11 +447,11 @@ public class HuggingFaceDatasetSource implements DatasetSource {
             try (BufferedReader reader = new BufferedReader(new StringReader(body))) {
                 String line;
                 long skipped = 0;
-                while (skipped < currentOffset && (reader.readLine()) != null) {
+                while (skipped < currentOffset && readBoundedLine(reader, "HF raw lines") != null) {
                     skipped++;
                 }
 
-                while ((line = reader.readLine()) != null && fetchedRows < requestedLength) {
+                while ((line = readBoundedLine(reader, "HF raw lines")) != null && fetchedRows < requestedLength) {
                     fetchedRows++;
                     totalRowsFetched++;
                     String trimmed = line.trim();
@@ -819,6 +828,40 @@ public class HuggingFaceDatasetSource implements DatasetSource {
         activeIteratorBuffered = null;
     }
 
+    private static int maxHfLineChars() {
+        int configured = Integer.getInteger("evolution.dataset.hf.maxLineChars", -1);
+        if (configured > 0) return configured;
+        long adaptive = Math.max(1_048_576L, Runtime.getRuntime().maxMemory() / 16L);
+        return (int) Math.min(Integer.MAX_VALUE - 8, adaptive);
+    }
+
+    private static String readBoundedLine(BufferedReader reader, String context) {
+        int max = maxHfLineChars();
+        StringBuilder sb = new StringBuilder();
+        int c;
+        boolean any = false;
+        try {
+        while ((c = reader.read()) >= 0) {
+            any = true;
+            if (c == '\n') break;
+            if (c == '\r') {
+                reader.mark(1);
+                int next = reader.read();
+                if (next >= 0 && next != '\n') reader.reset();
+                break;
+            }
+            sb.append((char) c);
+            if (sb.length() > max) {
+                throw new IllegalStateException("HuggingFaceDatasetSource: line exceeds explicit limit "
+                        + max + " chars in " + context + " (no silent truncation)");
+            }
+        }
+        return any ? sb.toString() : null;
+        } catch (java.io.IOException io) {
+            throw new RuntimeException("HuggingFaceDatasetSource line read failed in " + context + ": " + io.getMessage(), io);
+        }
+    }
+
     /** Bounded-memory iterator over a persisted fallback file using line parsing. */
     private final class FileLineSampleIterator implements Iterator<NormalizedSample>, Closeable {
         private final BufferedReader reader;
@@ -833,7 +876,7 @@ public class HuggingFaceDatasetSource implements DatasetSource {
             if (buffered != null || closed) return;
             try {
                 String line;
-                while ((line = reader.readLine()) != null) {
+                while ((line = readBoundedLine(reader, "HF fallback file")) != null) {
                     String trimmed = line.trim();
                     if (trimmed.isEmpty()) continue;
                     NormalizedSample sample = null;
@@ -977,7 +1020,7 @@ public class HuggingFaceDatasetSource implements DatasetSource {
                 runTag, repo, cfg, split, parquetApiUrl);
 
         try {
-            DownloadRequest req = new DownloadRequest(parquetApiUrl).setReadTimeoutMs(15000);
+            DownloadRequest req = newDownloadRequest(parquetApiUrl).setReadTimeoutMs(15000);
             DownloadResult res = downloader.download(req);
             if (res != null && res.isSuccess() && res.getContentText() != null) {
                 JSONObject root = new JSONObject(res.getContentText());
@@ -1031,7 +1074,7 @@ public class HuggingFaceDatasetSource implements DatasetSource {
                 runTag, repo, cfg, split, treeApiUrl);
 
         try {
-            DownloadRequest req = new DownloadRequest(treeApiUrl).setReadTimeoutMs(15000);
+            DownloadRequest req = newDownloadRequest(treeApiUrl).setReadTimeoutMs(15000);
             DownloadResult res = downloader.download(req);
             if (res != null && res.isSuccess() && res.getContentText() != null) {
                 JSONArray tree = new JSONArray(res.getContentText());
@@ -1095,7 +1138,7 @@ public class HuggingFaceDatasetSource implements DatasetSource {
             System.out.printf("[HF-HUB-STREAM][run=%s] Downloading hub file %d/%d: %s\n",
                     runTag, currentHubFileIndex, pendingHubFileUrls.size(), fileUrl);
             try {
-                DownloadRequest req = new DownloadRequest(fileUrl).setReadTimeoutMs(60000);
+                DownloadRequest req = newDownloadRequest(fileUrl).setReadTimeoutMs(60000);
                 File targetDir = getResolvedOutputDir();
                 String fileName = extractHubFileName(fileUrl, currentHubFileIndex - 1);
                 File persistedFile = new File(targetDir, fileName);
@@ -1175,7 +1218,7 @@ public class HuggingFaceDatasetSource implements DatasetSource {
             System.out.printf("[HF-PARQUET-STREAM][run=%s] Downloading parquet file %d/%d: %s\n",
                     runTag, currentParquetUrlIndex, pendingParquetUrls.size(), fileUrl);
             try {
-                DownloadRequest req = new DownloadRequest(fileUrl).setReadTimeoutMs(60000);
+                DownloadRequest req = newDownloadRequest(fileUrl).setReadTimeoutMs(60000);
                 File targetDir = getResolvedOutputDir();
                 String fileName = extractParquetFileName(fileUrl, currentParquetUrlIndex - 1);
                 File persistedParquetFile = new File(targetDir, fileName);

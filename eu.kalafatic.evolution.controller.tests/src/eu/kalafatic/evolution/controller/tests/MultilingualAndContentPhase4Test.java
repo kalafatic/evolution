@@ -162,6 +162,10 @@ public class MultilingualAndContentPhase4Test {
             confusion.computeIfAbsent(d.expected, k -> new LinkedHashMap<>())
                     .merge(r.language, 1, Integer::sum);
             boolean ok = r.language.equals(d.expected);
+            if (!ok) {
+                System.out.printf(Locale.ROOT, "[LANGUAGE-PHASE4][MISMATCH] expected=%s actual=%s text=%s%n",
+                        d.expected, r.language, d.text);
+            }
             if (ok) correct++;
             if (LanguageDetector.UNKNOWN.equals(r.language)) unknown++;
             int[] c = counts.computeIfAbsent(d.expected, k -> new int[3]);
@@ -212,9 +216,27 @@ public class MultilingualAndContentPhase4Test {
             LanguageDetector.Result r = LanguageDetector.detect(m);
             if (r.mixed && !r.alternatives.isEmpty()) mixedDetected++;
         }
-        System.out.printf(Locale.ROOT, "[LANGUAGE-PHASE4] mixed=%d detected=%d recall=%.3f%n",
-                mixed.size(), mixedDetected, (double) mixedDetected / mixed.size());
+        // Binary mixed-vs-single confusion using the clear corpus as non-mixed negatives.
+        int mixedTrueNegatives = 0;
+        int mixedFalsePositives = 0;
+        for (Doc d : docs) {
+            LanguageDetector.Result r = LanguageDetector.detect(d.text);
+            if (r.mixed) mixedFalsePositives++;
+            else mixedTrueNegatives++;
+        }
+        int mixedFalseNegatives = mixed.size() - mixedDetected;
+        double mixedPrecision = (mixedDetected + mixedFalsePositives) == 0 ? 1.0
+                : (double) mixedDetected / (mixedDetected + mixedFalsePositives);
+        double mixedRecall = (double) mixedDetected / mixed.size();
+        double mixedF1 = mixedPrecision + mixedRecall == 0 ? 0.0
+                : 2 * mixedPrecision * mixedRecall / (mixedPrecision + mixedRecall);
+        System.out.printf(Locale.ROOT,
+                "[LANGUAGE-PHASE4] mixedMetrics={\"TP\":%d,\"FP\":%d,\"FN\":%d,\"TN\":%d,"
+                        + "\"precision\":%.3f,\"recall\":%.3f,\"f1\":%.3f}%n",
+                mixedDetected, mixedFalsePositives, mixedFalseNegatives, mixedTrueNegatives,
+                mixedPrecision, mixedRecall, mixedF1);
         assertTrue("mixed recall too low", mixedDetected >= 3);
+        assertTrue("mixed precision too low: " + mixedPrecision, mixedPrecision >= 0.70);
 
         // Short / low-signal remain UNKNOWN.
         List<String> lowSignal = List.of("Hi there", "xqzv plumb flurb", "HTTP JSON API endpoint",

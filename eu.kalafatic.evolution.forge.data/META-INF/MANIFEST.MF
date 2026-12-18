@@ -7,6 +7,11 @@ Bundle-RequiredExecutionEnvironment: JavaSE-25
 Require-Bundle: eu.kalafatic.evolution.forge.tokenizer,
  eu.kalafatic.evolution.forge.model
 Import-Package: org.json
+Bundle-ClassPath: .,
+ lib/pdfbox-3.0.8.jar,
+ lib/fontbox-3.0.8.jar,
+ lib/pdfbox-io-3.0.8.jar,
+ lib/commons-logging-1.4.0.jar
 Export-Package: eu.kalafatic.evolution.forge.data.api,
  eu.kalafatic.evolution.forge.data.api.artifact,
  eu.kalafatic.evolution.forge.data.api.collector,

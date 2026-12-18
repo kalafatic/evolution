@@ -80,6 +80,18 @@ public class EvoDatasetArtifact {
     private boolean lazySamplesFromStorage = false;
     private boolean samplesReleased = false;
 
+    private static File uniqueTempFile(File target) {
+        // Remove legacy fixed-name stale temp from older interrupted writes; our concurrent
+        // writes use unique temp names and never share the legacy path.
+        try {
+            File legacy = new File(target.getAbsolutePath() + ".tmp");
+            if (legacy.isFile()) java.nio.file.Files.deleteIfExists(legacy.toPath());
+        } catch (Exception ignored) {}
+        File parent = target.getParentFile();
+        String base = target.getName() + ".tmp." + java.util.UUID.randomUUID().toString();
+        return parent != null ? new File(parent, base) : new File(base);
+    }
+
     public EvoDatasetArtifact(File artifactFile) {
         this.artifactFile = artifactFile;
         if (artifactFile != null) {
@@ -281,7 +293,7 @@ public class EvoDatasetArtifact {
         }
 
         // Write to temporary archive first (transactional semantics)
-        File tempFile = new File(artifactFile.getAbsolutePath() + ".tmp");
+        File tempFile = uniqueTempFile(artifactFile);
         long fixedTimestamp = 1704067200000L; // Deterministic zip entry timestamp
 
         // Incremental serialization (A4): the data.jsonl / val_data.jsonl entries are
@@ -340,22 +352,33 @@ public class EvoDatasetArtifact {
             zos.putNextEntry(zeReport);
             zos.write(reportEntryBytes);
             zos.closeEntry();
+        } catch (Exception ex) {
+            try { java.nio.file.Files.deleteIfExists(tempFile.toPath()); } catch (Exception ignored) {}
+            throw ex;
         }
 
-        // Atomic publication: a failure during replacement must never leave the previous
-        // valid .evodata deleted or partially overwritten.
+        // Validate the temporary archive BEFORE atomic publication so a failed write never
+        // replaces the previous valid artifact. Unique temp names keep concurrent writers
+        // from corrupting each other's in-progress archive.
         try {
-            java.nio.file.Files.move(tempFile.toPath(), artifactFile.toPath(),
-                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
-                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-        } catch (java.nio.file.AtomicMoveNotSupportedException ex) {
-            java.nio.file.Files.move(tempFile.toPath(), artifactFile.toPath(),
-                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            validateArtifact(tempFile);
+        } catch (Exception ex) {
+            try { java.nio.file.Files.deleteIfExists(tempFile.toPath()); } catch (Exception ignored) {}
+            throw ex;
         }
-
-        // Post-serialization structural and semantic validation (single read pass;
-        // load() verifies entry checksums and reports corruption via status).
-        validateArtifact(artifactFile);
+        try {
+            try {
+                java.nio.file.Files.move(tempFile.toPath(), artifactFile.toPath(),
+                        java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            } catch (java.nio.file.AtomicMoveNotSupportedException ex) {
+                java.nio.file.Files.move(tempFile.toPath(), artifactFile.toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (Exception moveError) {
+            try { java.nio.file.Files.deleteIfExists(tempFile.toPath()); } catch (Exception ignored) {}
+            throw moveError;
+        }
     }
 
     /**
@@ -470,6 +493,16 @@ public class EvoDatasetArtifact {
                     String computedSha = digestHex(md);
                     if (storedSha != null && !storedSha.isEmpty() && !storedSha.equals(computedSha)) {
                         integrityFailures.add(normalizedName + " checksum mismatch");
+                    }
+                } else if ("semantic_report.jsonl".equals(normalizedName)) {
+                    java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+                    java.io.InputStream digestStream = new java.security.DigestInputStream(zis, md);
+                    byte[] sink = new byte[8192];
+                    while (digestStream.read(sink) >= 0) { /* stream */ }
+                    String storedSha = entrySha256.get(normalizedName);
+                    String computedSha = digestHex(md);
+                    if (storedSha != null && !storedSha.isEmpty() && !storedSha.equals(computedSha)) {
+                        integrityFailures.add("semantic_report.jsonl checksum mismatch");
                     }
                 }
                 zis.closeEntry();
@@ -655,6 +688,7 @@ public class EvoDatasetArtifact {
         // The resulting trainSamples/valSamples lists are still materialized — that is
         // load()'s contract — but the transient archive-wide copies are eliminated.
         List<String> integrityFailures = new ArrayList<>();
+        boolean semanticReportSeen = false;
         long trainLines = 0, valLines = 0;
         try (ZipInputStream zis = new ZipInputStream(new FileInputStream(file), StandardCharsets.UTF_8)) {
             ZipEntry entry;
@@ -760,11 +794,26 @@ public class EvoDatasetArtifact {
                     if (storedSha != null && !storedSha.isEmpty() && !storedSha.equals(computedSha)) {
                         integrityFailures.add(normalizedName + " checksum mismatch (stored " + storedSha + ", computed " + computedSha + ")");
                     }
+                } else if ("semantic_report.jsonl".equals(normalizedName)) {
+                    semanticReportSeen = true;
+                    java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+                    java.io.InputStream digestStream = new java.security.DigestInputStream(zis, md);
+                    byte[] sink = new byte[8192];
+                    while (digestStream.read(sink) >= 0) { /* stream only */ }
+                    String storedSha = entrySha256.get(normalizedName);
+                    String computedSha = digestHex(md);
+                    if (storedSha != null && !storedSha.isEmpty() && !storedSha.equals(computedSha)) {
+                        integrityFailures.add("semantic_report.jsonl checksum mismatch (stored " + storedSha + ", computed " + computedSha + ")");
+                    }
                 }
                 zis.closeEntry();
             }
         }
 
+        String expectedSemanticSha = entrySha256.get("semantic_report.jsonl");
+        if (expectedSemanticSha != null && !expectedSemanticSha.isEmpty() && !semanticReportSeen) {
+            integrityFailures.add("semantic_report.jsonl listed in metadata but entry is missing");
+        }
         if (!integrityFailures.isEmpty()) {
             artifact.status = Status.CORRUPTED;
             artifact.loadDiagnostics = "Integrity verification failed: " + String.join("; ", integrityFailures);
@@ -835,7 +884,7 @@ public class EvoDatasetArtifact {
                 this.status = Status.READY;
             }
         }
-        File tempFile = new File(artifactFile.getAbsolutePath() + ".tmp");
+        File tempFile = uniqueTempFile(artifactFile);
         long fixedTimestamp = 1704067200000L;
         long actualTrainingBytes, actualValidationBytes;
         String trainSha256, valSha256;
@@ -899,6 +948,9 @@ public class EvoDatasetArtifact {
                 }
                 zos.closeEntry();
             }
+        } catch (Exception ex) {
+            try { java.nio.file.Files.deleteIfExists(tempFile.toPath()); } catch (Exception ignored) {}
+            throw ex;
         }
         // Cooperative cancellation during artifact writing: never replace the previous
         // valid artifact and never leave the temporary archive behind.
@@ -908,14 +960,24 @@ public class EvoDatasetArtifact {
             throw new java.util.concurrent.CancellationException("Canonical artifact write cancelled: " + artifactFile);
         }
         try {
-            java.nio.file.Files.move(tempFile.toPath(), artifactFile.toPath(),
-                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
-                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-        } catch (java.nio.file.AtomicMoveNotSupportedException ex) {
-            java.nio.file.Files.move(tempFile.toPath(), artifactFile.toPath(),
-                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            validateArtifact(tempFile);
+        } catch (Exception ex) {
+            try { java.nio.file.Files.deleteIfExists(tempFile.toPath()); } catch (Exception ignored) {}
+            throw ex;
         }
-        validateArtifact(artifactFile);
+        try {
+            try {
+                java.nio.file.Files.move(tempFile.toPath(), artifactFile.toPath(),
+                        java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            } catch (java.nio.file.AtomicMoveNotSupportedException ex) {
+                java.nio.file.Files.move(tempFile.toPath(), artifactFile.toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (Exception moveError) {
+            try { java.nio.file.Files.deleteIfExists(tempFile.toPath()); } catch (Exception ignored) {}
+            throw moveError;
+        }
         this.lazySamplesFromStorage = true;
         this.trainSamples.clear();
         this.valSamples.clear();
@@ -1238,7 +1300,7 @@ public class EvoDatasetArtifact {
         // their checksums (and therefore the dataset fingerprint) are preserved without
         // ever materializing the complete archive in heap. Only the small metadata.json
         // and report.txt documents are held in memory.
-        File tempFile = new File(artifactFile.getAbsolutePath() + ".tmp");
+        File tempFile = uniqueTempFile(artifactFile);
         long fixedTimestamp = 1704067200000L;
 
         String trainSha256 = null;
@@ -1248,6 +1310,7 @@ public class EvoDatasetArtifact {
         long valBytes = 0;
         byte[] reportBytes = null;
 
+        try {
         try (ZipInputStream zis = new ZipInputStream(new FileInputStream(artifactFile), StandardCharsets.UTF_8);
              ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(tempFile), StandardCharsets.UTF_8)) {
             ZipEntry entry;
@@ -1325,6 +1388,10 @@ public class EvoDatasetArtifact {
             ).getBytes(StandardCharsets.UTF_8);
             writeEntry(zos, "metadata.json", metaBytes, fixedTimestamp);
         }
+        } catch (Exception ex) {
+            try { java.nio.file.Files.deleteIfExists(tempFile.toPath()); } catch (Exception ignored) {}
+            throw ex;
+        }
 
         // Validate the rewritten archive before atomically replacing the original. A failed
         // rewrite must never destroy the last valid archive (the original is untouched until
@@ -1336,12 +1403,17 @@ public class EvoDatasetArtifact {
             throw ex;
         }
         try {
-            java.nio.file.Files.move(tempFile.toPath(), artifactFile.toPath(),
-                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
-                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-        } catch (java.nio.file.AtomicMoveNotSupportedException ex) {
-            java.nio.file.Files.move(tempFile.toPath(), artifactFile.toPath(),
-                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            try {
+                java.nio.file.Files.move(tempFile.toPath(), artifactFile.toPath(),
+                        java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            } catch (java.nio.file.AtomicMoveNotSupportedException ex) {
+                java.nio.file.Files.move(tempFile.toPath(), artifactFile.toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (Exception moveError) {
+            try { java.nio.file.Files.deleteIfExists(tempFile.toPath()); } catch (Exception ignored) {}
+            throw moveError;
         }
     }
 
@@ -1392,6 +1464,36 @@ public class EvoDatasetArtifact {
      * @return {@code "sha256:<hex>"} when the training-entry checksum is available,
      *         otherwise {@code null}
      */
+    /**
+     * Reads only the metadata.json entry and recomputes the canonical dataset fingerprint
+     * (SHA-256 over data/val entry checksums). Used for fast admission/publish race checks
+     * without re-reading the complete dataset payload.
+     */
+    public static String readDatasetFingerprintMetadataOnly(File file) {
+        if (file == null || !file.isFile()) return null;
+        try (ZipInputStream zis = new ZipInputStream(new FileInputStream(file), StandardCharsets.UTF_8)) {
+            ZipEntry e;
+            while ((e = zis.getNextEntry()) != null) {
+                String name = e.getName();
+                if (name != null && !name.contains("..") && "metadata.json".equals(new File(name).getName())) {
+                    byte[] bytes = zis.readAllBytes();
+                    JSONObject meta = new JSONObject(new String(bytes, StandardCharsets.UTF_8));
+                    JSONObject files = meta.optJSONObject("files");
+                    if (files == null) return null;
+                    JSONObject data = files.optJSONObject("data.jsonl");
+                    if (data == null) return null;
+                    String dSha = data.optString("sha256", "");
+                    if (dSha.isEmpty()) return null;
+                    JSONObject val = files.optJSONObject("val_data.jsonl");
+                    String vSha = val != null ? val.optString("sha256", "") : "";
+                    return "sha256:" + sha256Hex((dSha + "|" + vSha).getBytes(StandardCharsets.UTF_8));
+                }
+                zis.closeEntry();
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
     public String getDatasetFingerprint() {
         if (dataSha256 == null || dataSha256.isEmpty()) {
             return null;

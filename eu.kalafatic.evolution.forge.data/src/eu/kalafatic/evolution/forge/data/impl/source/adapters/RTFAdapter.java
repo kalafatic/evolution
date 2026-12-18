@@ -6,6 +6,7 @@ import eu.kalafatic.evolution.forge.data.api.source.DatasetInspection;
 import eu.kalafatic.evolution.forge.data.api.source.DatasetItem;
 import eu.kalafatic.evolution.forge.data.api.source.DatasetPreparationContext;
 import eu.kalafatic.evolution.forge.data.api.source.DatasetSourceAdapter;
+import eu.kalafatic.evolution.forge.data.api.source.StreamingDatasetSourceAdapter;
 
 import java.io.File;
 import java.nio.charset.StandardCharsets;
@@ -23,7 +24,7 @@ import java.util.Set;
  * skipped. Layout fidelity (columns, tables, exact fonts) is limited and reported in
  * metadata as an explicit limitation.
  */
-public class RTFAdapter implements DatasetSourceAdapter {
+public class RTFAdapter implements StreamingDatasetSourceAdapter {
 
     @Override
     public boolean supports(DatasetItem item) {
@@ -168,5 +169,13 @@ public class RTFAdapter implements DatasetSourceAdapter {
             i++;
         }
         return out.toString();
+    }
+
+    @Override
+    public void stream(DatasetItem item, DatasetPreparationContext context,
+                       java.util.function.Consumer<NormalizedSample> sink) throws Exception {
+        for (NormalizedSample s : convert(item, context)) {
+            if (s != null) LargeDocumentChunker.splitAndEmit(s, sink);
+        }
     }
 }

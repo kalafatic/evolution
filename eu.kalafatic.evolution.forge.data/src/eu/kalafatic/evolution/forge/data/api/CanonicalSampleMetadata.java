@@ -42,6 +42,102 @@ public final class CanonicalSampleMetadata {
     public static final String MEDIA_REFERENCES = "mediaReferences";
     /** Extraction capability status for non-text media (e.g. METADATA_ONLY/UNSUPPORTED). */
     public static final String MEDIA_PROCESSING_STATUS = "mediaProcessingStatus";
+    /** Official source partition label preserved from the source (normalized to training/validation). */
+    public static final String SOURCE_SPLIT = "sourceSplit";
+    /** Internal marker: do not infer a split from this sample's source filename. */
+    public static final String SPLIT_INFERENCE_SUPPRESSED = "sourceSplitInferenceSuppressed";
+
+    /**
+     * Normalizes a source split label to the canonical partition vocabulary.
+     * Returns {@code null} when the label is not a recognized split.
+     */
+    public static String normalizeSplitLabel(String raw) {
+        if (raw == null) return null;
+        String s = raw.trim().toLowerCase(java.util.Locale.ROOT);
+        if (s.isEmpty()) return null;
+        if (s.equals("train") || s.equals("training")) return "training";
+        if (s.equals("validation") || s.equals("valid") || s.equals("val")
+                || s.equals("dev") || s.equals("development")
+                || s.equals("eval") || s.equals("evaluation")
+                || s.equals("test") || s.equals("testing")
+                || s.equals("heldout") || s.equals("held-out") || s.equals("holdout")) {
+            return "validation";
+        }
+        return null;
+    }
+
+    /** Applies a normalized official split label to the sample metadata when recognized. */
+    public static void applySourceSplit(NormalizedSample sample, String raw) {
+        if (sample == null) return;
+        String normalized = normalizeSplitLabel(raw);
+        if (normalized != null) {
+            sample.getMetadata().putIfAbsent(SOURCE_SPLIT, normalized);
+        }
+    }
+
+    /**
+     * Infers an official split from a relative path / filename. Detection is deliberately
+     * conservative to avoid misclassifying ordinary fixture names (for example
+     * "tokens_test.txt"): a filename is recognized only when it is exactly a split name,
+     * starts with a split name followed by a delimiter (e.g. train-00000-of-00001.parquet),
+     * or ends with a delimiter plus a split name. Directory components must equal a split
+     * directory name. Ambiguous names such as "test" are not inferred from paths; explicit
+     * split metadata still maps test/eval to validation.
+     */
+    public static String inferSplitFromPath(String pathOrName) {
+        if (pathOrName == null || pathOrName.isBlank()) return null;
+        String normalized = pathOrName.replace('\\', '/');
+        String[] parts = normalized.split("/");
+        int last = parts.length - 1;
+        while (last >= 0 && parts[last].trim().isEmpty()) last--;
+        if (last < 0) return null;
+        String fileName = parts[last].trim();
+        int dot = fileName.lastIndexOf('.');
+        if (dot > 0) fileName = fileName.substring(0, dot);
+        String fromFile = splitFromFileName(fileName);
+        if (fromFile != null) return fromFile;
+        for (int i = last - 1; i >= 0; i--) {
+            String dir = parts[i].trim().toLowerCase(java.util.Locale.ROOT);
+            if (dir.isEmpty()) continue;
+            if (dir.equals("train") || dir.equals("training")) return "training";
+            if (dir.equals("validation") || dir.equals("val") || dir.equals("dev")
+                    || dir.equals("development")) return "validation";
+        }
+        return null;
+    }
+
+    private static String splitFromFileName(String name) {
+        if (name == null || name.isEmpty()) return null;
+        String s = name.trim().toLowerCase(java.util.Locale.ROOT);
+        String exact = normalizePathSplitName(s);
+        if (exact != null) return exact;
+        // Prefix form: train-00000-of-00001, validation_000, val-1, dev.0
+        for (String candidate : new String[]{"training", "train", "validation", "val", "development", "dev"}) {
+            if (s.startsWith(candidate) && s.length() > candidate.length()) {
+                char next = s.charAt(candidate.length());
+                if (next == '-' || next == '_' || next == '.' || next == ' ') {
+                    return normalizePathSplitName(candidate);
+                }
+            }
+        }
+        // Suffix form: data_train, corpus-validation, records_val
+        for (String candidate : new String[]{"training", "train", "validation", "val", "development", "dev"}) {
+            if (s.endsWith(candidate) && s.length() > candidate.length()) {
+                char prev = s.charAt(s.length() - candidate.length() - 1);
+                if (prev == '-' || prev == '_' || prev == '.' || prev == ' ') {
+                    return normalizePathSplitName(candidate);
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String normalizePathSplitName(String token) {
+        if (token.equals("train") || token.equals("training")) return "training";
+        if (token.equals("validation") || token.equals("val")
+                || token.equals("dev") || token.equals("development")) return "validation";
+        return null;
+    }
 
     /** Ensures the canonical schema marker is present. */
     public static void ensureSchema(NormalizedSample sample) {
