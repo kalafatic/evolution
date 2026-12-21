@@ -247,7 +247,16 @@ public class ForgeTrainingEstimationAgent {
      */
     public synchronized double getMeasuredTokensPerSecond(String modelSize) {
         loadMeasurements();
-        Deque<ThroughputMeasurement> deque = measurements.get(normalizeSizeKey(modelSize));
+        String key = normalizeSizeKey(modelSize);
+        Deque<ThroughputMeasurement> deque = measurements.get(key);
+        if ((deque == null || deque.isEmpty())
+                && ("AUTO".equals(key) || "UNKNOWN".equals(key))) {
+            // Model-Auto (and legacy empty/SMALL default) has no architecture of its own;
+            // completed runs of the default family are recorded under SMALL. Without this
+            // fallback the live dialog used the pessimistic analytical baseline (~47 tok/s)
+            // even though measured throughput (~2600 tok/s) was available.
+            deque = measurements.get("SMALL");
+        }
         if (deque == null || deque.isEmpty()) return -1.0;
         List<Double> values = new ArrayList<>();
         for (ThroughputMeasurement m : deque) {
@@ -270,7 +279,12 @@ public class ForgeTrainingEstimationAgent {
      */
     public synchronized double getThroughputConfidence(String modelSize) {
         loadMeasurements();
-        Deque<ThroughputMeasurement> deque = measurements.get(normalizeSizeKey(modelSize));
+        String key = normalizeSizeKey(modelSize);
+        Deque<ThroughputMeasurement> deque = measurements.get(key);
+        if ((deque == null || deque.isEmpty())
+                && ("AUTO".equals(key) || "UNKNOWN".equals(key))) {
+            deque = measurements.get("SMALL");
+        }
         int n = deque == null ? 0 : deque.size();
         if (n <= 0) return 0.0;
         if (n == 1) return 0.4;

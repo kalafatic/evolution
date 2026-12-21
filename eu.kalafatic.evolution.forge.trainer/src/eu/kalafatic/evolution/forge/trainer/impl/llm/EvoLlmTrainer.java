@@ -136,6 +136,13 @@ public class EvoLlmTrainer {
     private final List<Double> lossHistory = new ArrayList<>();
     private static final int MAX_LOSS_HISTORY = 4096;
     private volatile long lastProcessedTokens = 0;
+    // Streaming-path measured speed state (mirrors the batch path's EMA so the live
+    // monitor reports a real tokens/sec instead of 0 / analytical preliminary).
+    private long streamSpeedAnchorTimeMs;
+    private long streamSpeedAnchorTokens;
+    private int streamSpeedAnchorStep;
+    private double streamMovingAvgTokPerSec;
+    private double streamMovingAvgStepsPerSec;
     private volatile boolean stopRequested = false;
     private volatile boolean pauseRequested = false;
     private volatile boolean abortRequested = false;
@@ -510,6 +517,7 @@ public class EvoLlmTrainer {
         double lastLoss = resumeCheckpoint != null ? resumeCheckpoint.getLastTrainLoss() : 0.0;
         double lastValLoss = resumeCheckpoint != null ? resumeCheckpoint.getLastValLoss() : -1.0;
         long processedTokens = resumeCheckpoint != null ? resumeCheckpoint.getProcessedTokens() : 0L;
+        lastProcessedTokens = processedTokens;
         boolean trained = false;
         // Streaming sources cannot report an up-front horizon. Calibrate the schedule after
         // the first epoch (steps/epoch * epochs) instead of using the degenerate
@@ -518,6 +526,11 @@ public class EvoLlmTrainer {
         int streamingTotalSteps = 0;
         long streamingTotalTokens = 0L;
         long epochStartTokens = lastProcessedTokens;
+        streamSpeedAnchorTimeMs = System.currentTimeMillis();
+        streamSpeedAnchorTokens = lastProcessedTokens;
+        streamSpeedAnchorStep = optStep;
+        streamMovingAvgTokPerSec = 0.0;
+        streamMovingAvgStepsPerSec = 0.0;
 
         try {
             for (int epoch = startEpoch; epoch < epochs; epoch++) {
@@ -556,7 +569,9 @@ public class EvoLlmTrainer {
                             optStep = processStreamWindow(window, optStep, controller, paramGroups,
                                     optimizer, epochAcc, streamingTotalSteps);
                             window.clear();
-                            notifyStreamMetrics(epoch, epochs, optStep, epochAcc, streamingTotalSteps, streamingTotalTokens);
+                            double streamRemainingSec = updateStreamingSpeed(optStep, streamingTotalSteps, streamingTotalTokens);
+                            notifyStreamMetrics(epoch, epochs, optStep, epochAcc, streamingTotalSteps, streamingTotalTokens,
+                                    streamMovingAvgTokPerSec, streamMovingAvgStepsPerSec, streamRemainingSec);
                         }
                     }
                 }
@@ -571,7 +586,9 @@ public class EvoLlmTrainer {
                     optStep = processStreamWindow(window, optStep, controller, paramGroups,
                             optimizer, epochAcc, streamingTotalSteps);
                     window.clear();
-                    notifyStreamMetrics(epoch, epochs, optStep, epochAcc, streamingTotalSteps, streamingTotalTokens);
+                    double streamRemainingSec = updateStreamingSpeed(optStep, streamingTotalSteps, streamingTotalTokens);
+                    notifyStreamMetrics(epoch, epochs, optStep, epochAcc, streamingTotalSteps, streamingTotalTokens,
+                            streamMovingAvgTokPerSec, streamMovingAvgStepsPerSec, streamRemainingSec);
                 }
 
                 // Calibrate the step and token horizons from the first epoch so later
@@ -696,9 +713,43 @@ public class EvoLlmTrainer {
         return optStep;
     }
 
+    /**
+     * Updates the streaming-path measured throughput EMA from real token/step deltas over
+     * wall-clock time and returns the remaining seconds for the current calibrated horizon.
+     * Mirrors the batch path so the live monitor never reports a fabricated/zero speed.
+     */
+    private double updateStreamingSpeed(int optStep, int plannedTotalSteps, long plannedTotalTokens) {
+        long now = System.currentTimeMillis();
+        long elapsedMs = now - streamSpeedAnchorTimeMs;
+        if (elapsedMs >= 500 || (streamMovingAvgTokPerSec <= 0.0 && elapsedMs > 0)) {
+            long tokens = Math.max(0, lastProcessedTokens - streamSpeedAnchorTokens);
+            int steps = Math.max(0, optStep - streamSpeedAnchorStep);
+            double curTokPerSec = tokens * 1000.0 / elapsedMs;
+            double curStepsPerSec = steps * 1000.0 / elapsedMs;
+            if (streamMovingAvgTokPerSec <= 0.0) {
+                streamMovingAvgTokPerSec = curTokPerSec;
+                streamMovingAvgStepsPerSec = curStepsPerSec;
+            } else {
+                streamMovingAvgTokPerSec = 0.7 * streamMovingAvgTokPerSec + 0.3 * curTokPerSec;
+                streamMovingAvgStepsPerSec = 0.7 * streamMovingAvgStepsPerSec + 0.3 * curStepsPerSec;
+            }
+            streamSpeedAnchorTimeMs = now;
+            streamSpeedAnchorTokens = lastProcessedTokens;
+            streamSpeedAnchorStep = optStep;
+        }
+        if (plannedTotalTokens > 0 && streamMovingAvgTokPerSec > 0.0) {
+            return Math.max(0, plannedTotalTokens - lastProcessedTokens) / streamMovingAvgTokPerSec;
+        }
+        if (plannedTotalSteps > 0 && streamMovingAvgStepsPerSec > 0.0) {
+            return Math.max(0, plannedTotalSteps - optStep) / streamMovingAvgStepsPerSec;
+        }
+        return 0.0;
+    }
+
     /** Fires per-optimizer-step progress metrics for the streaming overload (bounded). */
     private void notifyStreamMetrics(int epoch, int epochs, int optStep, double[] epochAcc,
-                                     int plannedTotalSteps, long plannedTotalTokens) {
+                                     int plannedTotalSteps, long plannedTotalTokens,
+                                     double tokensPerSec, double stepsPerSec, double remainingSec) {
         if (progressListeners.isEmpty()) {
             return;
         }
@@ -710,7 +761,8 @@ public class EvoLlmTrainer {
             // optimizer step actually used (0.0f was previously reported, which made the
             // learning-rate trajectory unobservable and hid the D1 schedule collapse).
             listener.onProgressMetrics(epoch, epochs, optStep, plannedTotalSteps,
-                    lastProcessedTokens, plannedTotalTokens, 0.0, 0.0, 0.0, loss, lastStreamLr);
+                    lastProcessedTokens, plannedTotalTokens, tokensPerSec, stepsPerSec, remainingSec,
+                    loss, lastStreamLr);
         }
     }
 

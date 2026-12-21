@@ -146,6 +146,16 @@ public class ForgeSessionManager {
         public volatile String gpuStatus = "N/A (CPU Mode)";
         public volatile String lastEventMessage = "Ready";
         public volatile double learningRate = -1.0;
+        // Architecture actually being trained in this session (set by the engine when the
+        // final refinement starts). -1 = unknown; used by the UI instead of a preset default
+        // so an AUTO run never displays a fabricated model size / parameter count.
+        public volatile long modelParamCount = -1L;
+        public volatile int modelVocabSize = -1;
+        public volatile int modelDModel = -1;
+        public volatile int modelLayers = -1;
+        public volatile int modelHeads = -1;
+        public volatile int modelMaxSeqLen = -1;
+        public volatile int modelEffectiveBatch = -1;
 
         public final List<MetricSample> history = Collections.synchronizedList(new ArrayList<>());
         public final List<DiagnosticEvent> logStream = Collections.synchronizedList(new ArrayList<>());
@@ -997,6 +1007,26 @@ public class ForgeSessionManager {
         updateUiState(sessionId, "forge.workflow.status", status);
     }
 
+    /**
+     * Publishes the actual architecture of the run that is being trained so the live
+     * monitor shows real parameters/dimensions/effective batch (especially for Model-Auto,
+     * whose architecture is not known from the configured preset name).
+     */
+    public void updateModelInfo(String sessionId, long paramCount, int vocabSize, int dModel,
+                                int layers, int heads, int maxSeqLen, int effectiveBatch) {
+        if (sessionId == null || sessionId.trim().isEmpty()) return;
+        TrainingTelemetry telemetry = getTelemetry(sessionId);
+        if (telemetry == null) return;
+        telemetry.modelParamCount = paramCount;
+        telemetry.modelVocabSize = vocabSize;
+        telemetry.modelDModel = dModel;
+        telemetry.modelLayers = layers;
+        telemetry.modelHeads = heads;
+        telemetry.modelMaxSeqLen = maxSeqLen;
+        telemetry.modelEffectiveBatch = effectiveBatch;
+        publishTelemetryUpdated(sessionId);
+    }
+
     public void updateUiState(String sessionId, String key, Object value) {
         ForgeSession session = resolveSessionForState(sessionId);
         if (session == null) {
@@ -1254,6 +1284,19 @@ public class ForgeSessionManager {
             telemetry.tokensPerSec = 0.0;
             telemetry.stepsPerSec = 0.0;
             telemetry.estimatedRemainingSeconds = 0.0;
+            telemetry.currentEpoch = 0;
+            telemetry.totalEpochs = 0;
+            telemetry.currentStep = 0;
+            telemetry.totalSteps = 0;
+            telemetry.currentSample = 0;
+            telemetry.totalSamples = 0;
+            telemetry.modelParamCount = -1L;
+            telemetry.modelVocabSize = -1;
+            telemetry.modelDModel = -1;
+            telemetry.modelLayers = -1;
+            telemetry.modelHeads = -1;
+            telemetry.modelMaxSeqLen = -1;
+            telemetry.modelEffectiveBatch = -1;
         }
         telemetry.setStatus("RUNNING", "Training session attached to EvoLlmTrainer.");
         telemetry.startTimeMs = System.currentTimeMillis();
@@ -1434,6 +1477,19 @@ public class ForgeSessionManager {
             telemetry.tokensPerSec = 0.0;
             telemetry.stepsPerSec = 0.0;
             telemetry.estimatedRemainingSeconds = 0.0;
+            telemetry.currentEpoch = 0;
+            telemetry.totalEpochs = 0;
+            telemetry.currentStep = 0;
+            telemetry.totalSteps = 0;
+            telemetry.currentSample = 0;
+            telemetry.totalSamples = 0;
+            telemetry.modelParamCount = -1L;
+            telemetry.modelVocabSize = -1;
+            telemetry.modelDModel = -1;
+            telemetry.modelLayers = -1;
+            telemetry.modelHeads = -1;
+            telemetry.modelMaxSeqLen = -1;
+            telemetry.modelEffectiveBatch = -1;
         }
         telemetry.setStatus("RUNNING", "GPU training session attached to GpuTrainingAdapter.");
         telemetry.startTimeMs = System.currentTimeMillis();

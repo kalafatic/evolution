@@ -24,19 +24,78 @@ import java.util.List;
  */
 public final class GpuTrainingEngine {
 
+    /** Tile size for tiled GEMM kernel (must match #define TILE in CUDA source). */
+    public static final int TILE = 16;
+
     private static final String CUDA_SOURCE = """
+            #define TILE 16
             extern "C" __global__ void gemm(const float* A, const float* B, float* C,
                                             int M, int N, int K, int ta, int tb) {
-                int idx = blockIdx.x * blockDim.x + threadIdx.x;
-                if (idx >= M * N) return;
-                int row = idx / N, col = idx % N;
+                // Tiled GEMM with shared memory for A and B tiles.
+                // Each thread block computes a TILE x TILE block of C.
+                extern __shared__ float smem[];
+                float* As = smem;
+                float* Bs = smem + TILE * TILE;
+
+                int bx = blockIdx.x, by = blockIdx.y;
+                int tx = threadIdx.x, ty = threadIdx.y;
+
+                int row = by * TILE + ty;
+                int col = bx * TILE + tx;
+
                 float acc = 0.0f;
-                for (int k = 0; k < K; k++) {
-                    float a = ta ? A[k * M + row] : A[row * K + k];
-                    float b = tb ? B[col * K + k] : B[k * N + col];
-                    acc += a * b;
+
+                for (int t = 0; t < (K + TILE - 1) / TILE; t++) {
+                    // Load tile of A into shared memory.
+                    int aRow = row;
+                    int aCol = t * TILE + tx;
+                    if (ta) {
+                        // A is transposed: A[row, k] = A_orig[k, row]
+                        int aIdx = aCol * M + aRow;
+                        if (aCol < K && aRow < M) {
+                            As[ty * TILE + tx] = A[aIdx];
+                        } else {
+                            As[ty * TILE + tx] = 0.0f;
+                        }
+                    } else {
+                        if (aRow < M && aCol < K) {
+                            As[ty * TILE + tx] = A[aRow * K + aCol];
+                        } else {
+                            As[ty * TILE + tx] = 0.0f;
+                        }
+                    }
+
+                    // Load tile of B into shared memory.
+                    int bRow = t * TILE + ty;
+                    int bCol = col;
+                    if (tb) {
+                        // B is transposed: B[k, col] = B_orig[col, k]
+                        int bIdx = bCol * K + bRow;
+                        if (bRow < K && bCol < N) {
+                            Bs[ty * TILE + tx] = B[bIdx];
+                        } else {
+                            Bs[ty * TILE + tx] = 0.0f;
+                        }
+                    } else {
+                        if (bRow < K && bCol < N) {
+                            Bs[ty * TILE + tx] = B[bRow * N + bCol];
+                        } else {
+                            Bs[ty * TILE + tx] = 0.0f;
+                        }
+                    }
+
+                    __syncthreads();
+
+                    for (int k = 0; k < TILE; k++) {
+                        acc += As[ty * TILE + k] * Bs[k * TILE + tx];
+                    }
+
+                    __syncthreads();
                 }
-                C[idx] = acc;
+
+                if (row < M && col < N) {
+                    C[row * N + col] = acc;
+                }
             }
 
             extern "C" __global__ void addv(const float* a, const float* b, float* c, int n) {
@@ -141,49 +200,53 @@ public final class GpuTrainingEngine {
             }
 
             extern "C" __global__ void attn_fwd(const float* Q, const float* K, const float* V, float* out,
-                                                float* probs, int seqLen, int dModel, int numHeads, float scale) {
+                                                float* probs, const int* blockIds,
+                                                int seqLen, int dModel, int numHeads, float scale) {
                 int idx = blockIdx.x * blockDim.x + threadIdx.x;
                 if (idx >= seqLen * numHeads) return;
                 int r = idx / numHeads, h = idx % numHeads;
                 int headDim = dModel / numHeads, ho = h * headDim;
+                int rBlock = blockIds[r];
                 // Compute each Q.K dot product exactly once into a per-row score buffer,
-                // then reuse it for the max, softmax and output passes. This removes the
-                // previous 3x redundant Q.K recomputation (and the duplicate exp()).
+                // then reuse it for the max, softmax and output passes. Block-diagonal
+                // masking: only attend within the same packed sequence block.
                 float scores[__MAXT__];
                 float maxv = -1e30f;
+                int validCount = 0;
                 for (int c = 0; c <= r; c++) {
+                    if (blockIds[c] != rBlock) continue;
                     float dot = 0.0f;
                     for (int d = 0; d < headDim; d++) dot += Q[r * dModel + ho + d] * K[c * dModel + ho + d];
                     float s = dot * scale;
                     scores[c] = s;
                     if (s > maxv) maxv = s;
+                    validCount++;
                 }
                 float sum = 0.0f;
                 for (int c = 0; c <= r; c++) {
+                    if (blockIds[c] != rBlock) continue;
                     float p = expf(scores[c] - maxv);
                     scores[c] = p;
                     sum += p;
                 }
                 // Persist NORMALIZED softmax probabilities (p / sum) so the backward
-                // kernels can reuse them directly. The previous code stored the
-                // unnormalized exp() here, which made attn_bwd_dv / attn_bwd_dqdk omit
-                // the 1/sum softmax denominator and therefore compute attention
-                // gradients that were wrong by a factor of the per-row softmax sum
-                // (growing with sequence length). That corrupted gradient dominated the
-                // global norm, was clipped away, and effectively suppressed all correct
-                // learning signal — the root cause of the "loss stuck at ~ln(vocab)"
-                // non-learning failure.
+                // kernels can reuse them directly.
                 for (int c = 0; c <= r; c++) {
+                    if (blockIds[c] != rBlock) continue;
                     probs[(h * seqLen + r) * seqLen + c] = scores[c] / sum;
                 }
                 for (int d = 0; d < headDim; d++) {
                     float acc = 0.0f;
-                    for (int c = 0; c <= r; c++) acc += scores[c] * V[c * dModel + ho + d];
+                    for (int c = 0; c <= r; c++) {
+                        if (blockIds[c] != rBlock) continue;
+                        acc += scores[c] * V[c * dModel + ho + d];
+                    }
                     out[r * dModel + ho + d] = acc / sum;
                 }
             }
 
             extern "C" __global__ void attn_bwd_dv(const float* probs, const float* dConcat,
+                                                   const int* blockIds,
                                                    float* dV, int seqLen, int dModel, int numHeads) {
                 int idx = blockIdx.x * blockDim.x + threadIdx.x;
                 int headDim = dModel / numHeads;
@@ -193,9 +256,12 @@ public final class GpuTrainingEngine {
                 int tmp = idx / headDim;
                 int c = tmp % seqLen, h = tmp / seqLen;
                 int ho = h * headDim;
+                int cBlock = blockIds[c];
                 // dV_h[c,:] = sum_r probs[r,c] * dConcat[r,:]  (no softmax recomputation).
+                // Block-diagonal: only accumulate from positions r in the same block.
                 float acc = 0.0f;
                 for (int r = c; r < seqLen; r++) {
+                    if (blockIds[r] != cBlock) continue;
                     float p = probs[(h * seqLen + r) * seqLen + c];
                     acc += p * dConcat[r * dModel + ho + hd];
                 }
@@ -204,24 +270,29 @@ public final class GpuTrainingEngine {
 
             extern "C" __global__ void attn_bwd_dqdk(const float* Q, const float* K, const float* V,
                                                      const float* dConcat, const float* probs,
+                                                     const int* blockIds,
                                                      float* dQ, float* dK,
                                                      int seqLen, int dModel, int numHeads, float scale) {
                 int idx = blockIdx.x * blockDim.x + threadIdx.x;
                 if (idx >= seqLen * numHeads) return;
                 int r = idx / numHeads, h = idx % numHeads;
                 int headDim = dModel / numHeads, ho = h * headDim;
+                int rBlock = blockIds[r];
                 // Reuse the softmax probabilities persisted by the forward pass, and compute
                 // each per-column dConcat.V dot exactly once. Removes the previous redundant
-                // Q.K recomputation from the backward path.
+                // Q.K recomputation from the backward path. Block-diagonal masking: only
+                // attend within the same packed sequence block.
                 float dsArr[__MAXT__];
                 float dotSum = 0.0f;
                 for (int c = 0; c <= r; c++) {
+                    if (blockIds[c] != rBlock) continue;
                     float ds = 0.0f;
                     for (int d = 0; d < headDim; d++) ds += dConcat[r * dModel + ho + d] * V[c * dModel + ho + d];
                     dsArr[c] = ds;
                     dotSum += ds * probs[(h * seqLen + r) * seqLen + c];
                 }
                 for (int c = 0; c <= r; c++) {
+                    if (blockIds[c] != rBlock) continue;
                     float p = probs[(h * seqLen + r) * seqLen + c];
                     float dScore = p * (dsArr[c] - dotSum) * scale;
                     for (int d = 0; d < headDim; d++) {
@@ -755,7 +826,11 @@ public final class GpuTrainingEngine {
     }
     private void zero(CudaDevice dev, Module mod, long buf, int n) { mod.function("zero").launch(n, List.of(buf, n)); }
     private void gemm(CudaDevice dev, Module mod, long A, long B, long C, int M, int N, int K, int ta, int tb) {
-        mod.function("gemm").launch(M * N, List.of(A, B, C, M, N, K, ta, tb));
+        int gridX = (N + TILE - 1) / TILE;
+        int gridY = (M + TILE - 1) / TILE;
+        int blockX = TILE, blockY = TILE;
+        int sharedMemBytes = 2 * TILE * TILE * 4; // two float tiles
+        mod.function("gemm").launchGrid2D(gridX, gridY, blockX, blockY, sharedMemBytes, List.of(A, B, C, M, N, K, ta, tb));
     }
     private void rmsFwd(CudaDevice dev, Module mod, long x, long w, long y, int rows, int dim) {
         mod.function("rmsnorm_fwd").launch(rows, List.of(x, w, y, rows, dim, 1e-5f));
@@ -826,6 +901,18 @@ public final class GpuTrainingEngine {
         private final long dW, dGrad, dM, dV;
         private final long dCos, dSin, dPosEnc, dDecayMask;
         private final boolean useRoPE;
+        private final int maxSeqLen;
+        // Reusable scratch buffers allocated once in the constructor and reused across
+        // accumulate() calls. This avoids ~40 cuMemAlloc/cuMemFree pairs per forward+
+        // backward pass, which was a significant host-side overhead.
+        private long dTokens, dLabels, dMask, dBlockIds;
+        private long[] fX, fN1, fQ, fK, fV, fAttnOut, fAttnProj, fAfterAttn, fN2;
+        private long[] fGate, fUp, fH, fFfnOut, fProbs;
+        private long dFinal, dLogits, dDLogits, dLoss;
+        // Backward pass scratch buffers (pre-allocated, reused across accumulate() calls).
+        // Indexed 0..15 for the backward pass temporaries.
+        private long[] bScratch = new long[16];
+        private int scratchMaxSeqLen = -1;
         private int stepCount = 0;
         private boolean closed = false;
         private float currentLr;
@@ -839,6 +926,7 @@ public final class GpuTrainingEngine {
             this.cfg = cfg;
             this.useRoPE = cfg.useRoPE;
             this.currentLr = cfg.learningRate;
+            this.maxSeqLen = cfg.maxSeqLen;
             this.dev = CudaDevice.tryCreate();
             if (dev == null) throw new IllegalStateException("No CUDA device available");
             this.mod = dev.compile("evo_transformer", cudaSource(cfg.maxSeqLen));
@@ -876,6 +964,78 @@ public final class GpuTrainingEngine {
                 this.dPosEnc = dev.alloc(pe.length * 4L);
                 dev.memcpyHtoD(dPosEnc, pe);
             }
+
+            // Pre-allocate scratch buffers for the maximum sequence length. These are
+            // reused across accumulate() calls to avoid per-call cuMemAlloc/cuMemFree.
+            allocateScratch(cfg.maxSeqLen);
+        }
+
+        /** Allocate (or reallocate) scratch buffers for the given sequence length. */
+        private void allocateScratch(int maxT) {
+            if (maxT <= scratchMaxSeqLen) return;
+            // Free old buffers if reallocating.
+            if (scratchMaxSeqLen > 0) {
+                freeScratchBuffers();
+            }
+            scratchMaxSeqLen = maxT;
+            long perBlockF = (long) maxT * F * 4L;   // size of a t*F buffer
+            long perBlockD = (long) maxT * D * 4L;   // size of a t*D buffer
+
+            dTokens = dev.alloc((long) maxT * 4L);
+            dLabels = dev.alloc((long) maxT * 4L);
+            dMask = dev.alloc((long) maxT * 4L);
+            dBlockIds = dev.alloc((long) maxT * 4L);
+
+            fX = new long[L + 1];
+            fN1 = new long[L]; fQ = new long[L]; fK = new long[L]; fV = new long[L];
+            fAttnOut = new long[L]; fAttnProj = new long[L]; fAfterAttn = new long[L];
+            fN2 = new long[L];
+            fGate = new long[L]; fUp = new long[L]; fH = new long[L]; fFfnOut = new long[L];
+            fProbs = new long[L];
+            for (int b = 0; b < L; b++) {
+                fN1[b] = dev.alloc(perBlockD);
+                fQ[b] = dev.alloc(perBlockD);
+                fK[b] = dev.alloc(perBlockD);
+                fV[b] = dev.alloc(perBlockD);
+                fAttnOut[b] = dev.alloc(perBlockD);
+                fAttnProj[b] = dev.alloc(perBlockD);
+                fAfterAttn[b] = dev.alloc(perBlockD);
+                fN2[b] = dev.alloc(perBlockD);
+                fGate[b] = dev.alloc(perBlockF);
+                fUp[b] = dev.alloc(perBlockF);
+                fH[b] = dev.alloc(perBlockF);
+                fFfnOut[b] = dev.alloc(perBlockD);
+                fX[b + 1] = dev.alloc(perBlockD);
+                fProbs[b] = dev.alloc((long) H * maxT * maxT * 4L);
+            }
+            fX[0] = dev.alloc((long) maxT * D * 4L);
+            dFinal = dev.alloc((long) maxT * D * 4L);
+            dLogits = dev.alloc((long) maxT * V * 4L);
+            dDLogits = dev.alloc((long) maxT * V * 4L);
+            dLoss = dev.alloc(4L);
+
+            // Backward pass scratch buffers (3 of t*F + 13 of t*D per block).
+            bScratch = new long[16];
+            for (int b = 0; b < 16; b++) {
+                // Buffers 0-2: t*F (dDh, dDGate, dDUp); buffers 3-15: t*D
+                long bufSize = (b < 3) ? perBlockF : perBlockD;
+                bScratch[b] = dev.alloc(bufSize);
+            }
+        }
+
+        private void freeScratchBuffers() {
+            dev.free(dTokens); dev.free(dLabels); dev.free(dMask); dev.free(dBlockIds);
+            for (int b = 0; b < L; b++) {
+                dev.free(fN1[b]); dev.free(fQ[b]); dev.free(fK[b]); dev.free(fV[b]);
+                dev.free(fAttnOut[b]); dev.free(fAttnProj[b]); dev.free(fAfterAttn[b]);
+                dev.free(fN2[b]);
+                dev.free(fGate[b]); dev.free(fUp[b]); dev.free(fH[b]); dev.free(fFfnOut[b]);
+                dev.free(fX[b + 1]); dev.free(fProbs[b]);
+            }
+            dev.free(fX[0]); dev.free(dFinal); dev.free(dLogits); dev.free(dDLogits); dev.free(dLoss);
+            for (int b = 0; b < 16; b++) {
+                if (bScratch[b] != 0) dev.free(bScratch[b]);
+            }
         }
 
         public String deviceName() { return dev.getDeviceName(); }
@@ -883,6 +1043,8 @@ public final class GpuTrainingEngine {
         public long freeMemBytes() { return dev.memGetInfo()[0]; }
         public int getStepCount() { return stepCount; }
         public boolean usesRoPE() { return useRoPE; }
+        /** Maximum sequence length this session was configured with. */
+        public int getMaxSeqLen() { return maxSeqLen; }
 
         /** Override the learning rate used by subsequent {@link #optimizerStep()} calls. */
         public void setLearningRate(float lr) { this.currentLr = lr; }
@@ -937,42 +1099,41 @@ public final class GpuTrainingEngine {
 
         /** Forward + loss + backward for one sequence; accumulates grads into dGrad. Returns raw loss sum. */
         public float accumulate(int[] tokens, int[] labels, float[] mask, int t, float normFactor) {
-            return accumulate(tokens, labels, mask, t, normFactor, null);
+            return accumulate(tokens, labels, mask, null, t, normFactor, null);
+        }
+
+        /** Forward + loss + backward for one sequence with timing info. */
+        public float accumulate(int[] tokens, int[] labels, float[] mask, int t, float normFactor, Timings timings) {
+            return accumulate(tokens, labels, mask, null, t, normFactor, timings);
         }
 
         /**
-         * Forward + loss + backward for one sequence, with optional GPU-event phase timing.
-         * When {@code timings} is non-null, forward and backward kernel times are measured
-         * independently using CUDA events (excluding transfer and synchronization).
+         * Forward + loss + backward for one packed sequence window, with optional GPU-event
+         * phase timing. When {@code blockIds} is non-null, attention is block-diagonal:
+         * positions in the same block attend to each other, positions in different blocks
+         * do not. This enables sequence packing: multiple short conversations are
+         * concatenated into one window with block IDs separating them.
+         *
+         * @param tokens     concatenated input token IDs for all sequences in the window
+         * @param labels     concatenated next-token label IDs
+         * @param mask       loss mask (1.0 for valid next-token positions, 0.0 for padding/EOS)
+         * @param blockIds   block ID per position (null = single sequence, causal masking)
+         * @param t          total number of positions in the window
+         * @param normFactor gradient normalization factor (typically valid token count)
+         * @param timings    optional timing collector
          */
-        public float accumulate(int[] tokens, int[] labels, float[] mask, int t, float normFactor, Timings timings) {
-            List<Long> sc = new ArrayList<>();
-            java.util.function.IntFunction<Long> s = n -> { long p = dev.alloc(n * 4L); sc.add(p); return p; };
+        public float accumulate(int[] tokens, int[] labels, float[] mask, int[] blockIds,
+                                int t, float normFactor, Timings timings) {
+            // Ensure scratch buffers are large enough for this sequence length.
+            if (t > scratchMaxSeqLen) allocateScratch(t);
 
             long evStart = 0, evFwdEnd = 0, evBwdEnd = 0;
             try {
             final float scale = 1.0f / (float) Math.sqrt(headDim);
-            long dTokens = s.apply(t), dLabels = s.apply(t), dMask = s.apply(t);
-            dev.memcpyHtoD(dTokens, tokens);
-            dev.memcpyHtoD(dLabels, labels);
+            dev.memcpyHtoD(dTokens, tokens, t);
+            dev.memcpyHtoD(dLabels, labels, t);
             dev.memcpyHtoD(dMask, mask, t);
-
-            long[] fX = new long[L + 1];
-            long[] fN1 = new long[L], fQ = new long[L], fK = new long[L], fV = new long[L], fAttnOut = new long[L];
-            long[] fAttnProj = new long[L], fAfterAttn = new long[L], fN2 = new long[L];
-            long[] fGate = new long[L], fUp = new long[L], fH = new long[L], fFfnOut = new long[L];
-            long[] fProbs = new long[L];          // softmax probabilities [H, t, t] reused by backward
-            for (int b = 0; b < L; b++) {
-                fN1[b] = s.apply(t * D); fQ[b] = s.apply(t * D); fK[b] = s.apply(t * D); fV[b] = s.apply(t * D);
-                fAttnOut[b] = s.apply(t * D); fAttnProj[b] = s.apply(t * D); fAfterAttn[b] = s.apply(t * D);
-                fN2[b] = s.apply(t * D);
-                fGate[b] = s.apply(t * F); fUp[b] = s.apply(t * F); fH[b] = s.apply(t * F); fFfnOut[b] = s.apply(t * D);
-                fX[b + 1] = s.apply(t * D);
-                fProbs[b] = s.apply(H * t * t);
-            }
-            fX[0] = s.apply(t * D);
-            long dFinal = s.apply(t * D), dLogits = s.apply(t * V), dDLogits = s.apply(t * V);
-            long dLoss = s.apply(1);
+            if (blockIds != null) dev.memcpyHtoD(dBlockIds, blockIds, t);
 
             // ---- Forward ----
             if (timings != null) {
@@ -992,7 +1153,13 @@ public final class GpuTrainingEngine {
                     mod.function("rope_fwd").launch(t * H, List.of(fQ[b], dCos, dSin, D, H, t, 0));
                     mod.function("rope_fwd").launch(t * H, List.of(fK[b], dCos, dSin, D, H, t, 0));
                 }
-                mod.function("attn_fwd").launch(t * H, List.of(fQ[b], fK[b], fV[b], fAttnOut[b], fProbs[b], t, D, H, scale));
+                if (blockIds != null) {
+                    mod.function("attn_fwd").launch(t * H,
+                        List.of(fQ[b], fK[b], fV[b], fAttnOut[b], fProbs[b], dBlockIds, t, D, H, scale));
+                } else {
+                    mod.function("attn_fwd").launch(t * H,
+                        List.of(fQ[b], fK[b], fV[b], fAttnOut[b], fProbs[b], t, D, H, scale));
+                }
                 gemm(dev, mod, fAttnOut[b], dW + offWO(b) * 4L, fAttnProj[b], t, D, D, 0, 0);
                 mod.function("addv").launch(t * D, List.of(fX[b], fAttnProj[b], fAfterAttn[b], t * D));
                 rmsFwd(dev, mod, fAfterAttn[b], dW + offFfnNorm(b) * 4L, fN2[b], t, D);
@@ -1012,60 +1179,69 @@ public final class GpuTrainingEngine {
             if (timings != null) dev.recordEvent(evFwdEnd);
 
             // ---- Backward ----
+            // Use backward scratch buffers (pre-allocated) instead of per-call alloc/free.
+            long dFinal_ = dFinal;           // dFinal buffer reused for dDX after dDLogits
+            long b_dDh   = bScratch[0];      // backward scratch buffer 0
+            long b_dDGate = bScratch[1];     // backward scratch buffer 1
+            long b_dDUp   = bScratch[2];     // backward scratch buffer 2
+            long b_dN2b   = bScratch[3];     // backward scratch buffer 3
+            long b_dN2grad = bScratch[4];    // backward scratch buffer 4
+            long b_dN2grad2 = bScratch[5];   // backward scratch buffer 5
+            long b_dAfterAttnB = bScratch[6];// backward scratch buffer 6
+            long b_dConcat = bScratch[7];    // backward scratch buffer 7
+            long b_dDQ = bScratch[8];        // backward scratch buffer 8
+            long b_dDK = bScratch[9];        // backward scratch buffer 9
+            long b_dDV = bScratch[10];       // backward scratch buffer 10
+            long b_dN1b = bScratch[11];      // backward scratch buffer 11
+            long b_dN1grad = bScratch[12];   // backward scratch buffer 12
+            long b_tmp = bScratch[13];       // backward scratch buffer 13
+            long b_dXAttn = bScratch[14];    // backward scratch buffer 14
+            long b_dBlockIn = bScratch[15];  // backward scratch buffer 15
+
             gemm(dev, mod, dFinal, dDLogits, dGrad + offLmHead() * 4L, D, V, t, 1, 0);   // dLmHead
-            long dDFinal = s.apply(t * D);
-            gemm(dev, mod, dDLogits, dW + offLmHead() * 4L, dDFinal, t, D, V, 0, 1);      // dFinal
-            long dDX = s.apply(t * D);
-            rmsBwd(dev, mod, dFinal, dW + offOutNorm() * 4L, dGrad + offOutNorm() * 4L, dDFinal, dDX, t, D);
+            gemm(dev, mod, dDLogits, dW + offLmHead() * 4L, dFinal, t, D, V, 0, 1);      // dFinal
+            rmsBwd(dev, mod, dFinal, dW + offOutNorm() * 4L, dGrad + offOutNorm() * 4L, dFinal, dFinal_, t, D);
 
-            long dOut = dDX;
+            long dOut = dFinal_;
             for (int b = L - 1; b >= 0; b--) {
-                long dDh = s.apply(t * F);
-                gemm(dev, mod, dOut, dW + offW2(b) * 4L, dDh, t, F, D, 0, 1);             // dh = dOut @ W2^T
+                gemm(dev, mod, dOut, dW + offW2(b) * 4L, b_dDh, t, F, D, 0, 1);             // dh = dOut @ W2^T
                 gemm(dev, mod, fH[b], dOut, dGrad + offW2(b) * 4L, F, D, t, 1, 0);        // dW2
-                long dDGate = s.apply(t * F), dDUp = s.apply(t * F);
-                mod.function("swiglu_bwd").launch(t * F, List.of(fGate[b], fUp[b], dDh, dDGate, dDUp, t * F));
-                long dN2b = s.apply(t * D);
-                rmsFwd(dev, mod, fAfterAttn[b], dW + offFfnNorm(b) * 4L, dN2b, t, D);
-                gemm(dev, mod, dN2b, dDGate, dGrad + offW1(b) * 4L, D, F, t, 1, 0);        // dW1
-                gemm(dev, mod, dN2b, dDUp, dGrad + offW3(b) * 4L, D, F, t, 1, 0);         // dW3
-                long dN2grad = s.apply(t * D);
-                gemm(dev, mod, dDGate, dW + offW1(b) * 4L, dN2grad, t, D, F, 0, 1);
-                long dN2grad2 = s.apply(t * D);
-                gemm(dev, mod, dDUp, dW + offW3(b) * 4L, dN2grad2, t, D, F, 0, 1);
-                mod.function("addv").launch(t * D, List.of(dN2grad, dN2grad2, dN2grad, t * D));
-                long dAfterAttnB = s.apply(t * D);
-                rmsBwd(dev, mod, fAfterAttn[b], dW + offFfnNorm(b) * 4L, dGrad + offFfnNorm(b) * 4L, dN2grad, dAfterAttnB, t, D);
-                mod.function("add_into").launch(t * D, List.of(dAfterAttnB, dOut, t * D));
+                mod.function("swiglu_bwd").launch(t * F, List.of(fGate[b], fUp[b], b_dDh, b_dDGate, b_dDUp, t * F));
+                rmsFwd(dev, mod, fAfterAttn[b], dW + offFfnNorm(b) * 4L, b_dN2b, t, D);
+                gemm(dev, mod, b_dN2b, b_dDGate, dGrad + offW1(b) * 4L, D, F, t, 1, 0);        // dW1
+                gemm(dev, mod, b_dN2b, b_dDUp, dGrad + offW3(b) * 4L, D, F, t, 1, 0);         // dW3
+                gemm(dev, mod, b_dDGate, dW + offW1(b) * 4L, b_dN2grad, t, D, F, 0, 1);
+                gemm(dev, mod, b_dDUp, dW + offW3(b) * 4L, b_dN2grad2, t, D, F, 0, 1);
+                mod.function("addv").launch(t * D, List.of(b_dN2grad, b_dN2grad2, b_dN2grad, t * D));
+                rmsBwd(dev, mod, fAfterAttn[b], dW + offFfnNorm(b) * 4L, dGrad + offFfnNorm(b) * 4L, b_dN2grad, b_dAfterAttnB, t, D);
+                mod.function("add_into").launch(t * D, List.of(b_dAfterAttnB, dOut, t * D));
 
-                gemm(dev, mod, fAttnOut[b], dAfterAttnB, dGrad + offWO(b) * 4L, D, D, t, 1, 0);  // dWO
-                long dConcat = s.apply(t * D);
-                gemm(dev, mod, dAfterAttnB, dW + offWO(b) * 4L, dConcat, t, D, D, 0, 1);          // dConcat
-                long dDQ = s.apply(t * D), dDK = s.apply(t * D), dDV = s.apply(t * D);
-                zero(dev, mod, dDQ, t * D); zero(dev, mod, dDK, t * D); zero(dev, mod, dDV, t * D);
-                mod.function("attn_bwd_dv").launch(H * t * headDim, List.of(fProbs[b], dConcat, dDV, t, D, H));
-                mod.function("attn_bwd_dqdk").launch(t * H, List.of(fQ[b], fK[b], fV[b], dConcat, fProbs[b], dDQ, dDK, t, D, H, scale));
-                if (useRoPE) {
-                    mod.function("rope_bwd").launch(t * H, List.of(dDQ, dCos, dSin, D, H, t, 0));
-                    mod.function("rope_bwd").launch(t * H, List.of(dDK, dCos, dSin, D, H, t, 0));
+                gemm(dev, mod, fAttnOut[b], b_dAfterAttnB, dGrad + offWO(b) * 4L, D, D, t, 1, 0);  // dWO
+                gemm(dev, mod, b_dAfterAttnB, dW + offWO(b) * 4L, b_dConcat, t, D, D, 0, 1);          // dConcat
+                zero(dev, mod, b_dDQ, t * D); zero(dev, mod, b_dDK, t * D); zero(dev, mod, b_dDV, t * D);
+                if (blockIds != null) {
+                    mod.function("attn_bwd_dv").launch(H * t * headDim, List.of(fProbs[b], b_dConcat, b_dDV, dBlockIds, t, D, H));
+                    mod.function("attn_bwd_dqdk").launch(t * H, List.of(fQ[b], fK[b], fV[b], b_dConcat, fProbs[b], b_dDQ, b_dDK, dBlockIds, t, D, H, scale));
+                } else {
+                    mod.function("attn_bwd_dv").launch(H * t * headDim, List.of(fProbs[b], b_dConcat, b_dDV, t, D, H));
+                    mod.function("attn_bwd_dqdk").launch(t * H, List.of(fQ[b], fK[b], fV[b], b_dConcat, fProbs[b], b_dDQ, b_dDK, t, D, H, scale));
                 }
-                long dN1b = s.apply(t * D);
-                rmsFwd(dev, mod, fX[b], dW + offAttnNorm(b) * 4L, dN1b, t, D);
-                gemm(dev, mod, dN1b, dDQ, dGrad + offWQ(b) * 4L, D, D, t, 1, 0);   // dWQ
-                gemm(dev, mod, dN1b, dDK, dGrad + offWK(b) * 4L, D, D, t, 1, 0);   // dWK
-                gemm(dev, mod, dN1b, dDV, dGrad + offWV(b) * 4L, D, D, t, 1, 0);   // dWV
-                long dN1grad = s.apply(t * D);
-                gemm(dev, mod, dDQ, dW + offWQ(b) * 4L, dN1grad, t, D, D, 0, 1);
-                long tmp = s.apply(t * D);
-                gemm(dev, mod, dDK, dW + offWK(b) * 4L, tmp, t, D, D, 0, 1);
-                mod.function("add_into").launch(t * D, List.of(dN1grad, tmp, t * D));
-                gemm(dev, mod, dDV, dW + offWV(b) * 4L, tmp, t, D, D, 0, 1);
-                mod.function("add_into").launch(t * D, List.of(dN1grad, tmp, t * D));
-                long dXAttn = s.apply(t * D);
-                rmsBwd(dev, mod, fX[b], dW + offAttnNorm(b) * 4L, dGrad + offAttnNorm(b) * 4L, dN1grad, dXAttn, t, D);
-                long dBlockIn = s.apply(t * D);
-                mod.function("addv").launch(t * D, List.of(dAfterAttnB, dXAttn, dBlockIn, t * D));
-                dOut = dBlockIn;
+                if (useRoPE) {
+                    mod.function("rope_bwd").launch(t * H, List.of(b_dDQ, dCos, dSin, D, H, t, 0));
+                    mod.function("rope_bwd").launch(t * H, List.of(b_dDK, dCos, dSin, D, H, t, 0));
+                }
+                rmsFwd(dev, mod, fX[b], dW + offAttnNorm(b) * 4L, b_dN1b, t, D);
+                gemm(dev, mod, b_dN1b, b_dDQ, dGrad + offWQ(b) * 4L, D, D, t, 1, 0);   // dWQ
+                gemm(dev, mod, b_dN1b, b_dDK, dGrad + offWK(b) * 4L, D, D, t, 1, 0);   // dWK
+                gemm(dev, mod, b_dN1b, b_dDV, dGrad + offWV(b) * 4L, D, D, t, 1, 0);   // dWV
+                gemm(dev, mod, b_dDQ, dW + offWQ(b) * 4L, b_dN1grad, t, D, D, 0, 1);
+                gemm(dev, mod, b_dDK, dW + offWK(b) * 4L, b_tmp, t, D, D, 0, 1);
+                mod.function("add_into").launch(t * D, List.of(b_dN1grad, b_tmp, t * D));
+                gemm(dev, mod, b_dDV, dW + offWV(b) * 4L, b_tmp, t, D, D, 0, 1);
+                mod.function("add_into").launch(t * D, List.of(b_dN1grad, b_tmp, t * D));
+                rmsBwd(dev, mod, fX[b], dW + offAttnNorm(b) * 4L, dGrad + offAttnNorm(b) * 4L, b_dN1b, b_dXAttn, t, D);
+                mod.function("addv").launch(t * D, List.of(b_dAfterAttnB, b_dXAttn, b_dBlockIn, t * D));
+                dOut = b_dBlockIn;
             }
             mod.function("embed_bwd").launch(t * D, List.of(dTokens, dOut, dGrad, t, D));
             if (timings != null) dev.recordEvent(evBwdEnd);
@@ -1079,15 +1255,13 @@ public final class GpuTrainingEngine {
             dev.memcpyDtoH(lossBuf, dLoss);
             return lossBuf[0];
             } finally {
-                // Exception-safe cleanup: every scratch buffer allocated for this step must
-                // be released even when forward/backward fails part-way (e.g. cuMemAlloc
-                // OOM) so a failed step never leaks device memory.
+                // Note: scratch buffers are pre-allocated and reused, not freed per call.
+                // CUDA events are still destroyed to avoid resource leaks.
                 if (timings != null) {
                     dev.destroyEvent(evStart);
                     dev.destroyEvent(evFwdEnd);
                     dev.destroyEvent(evBwdEnd);
                 }
-                for (long p : sc) dev.free(p);
             }
         }
 

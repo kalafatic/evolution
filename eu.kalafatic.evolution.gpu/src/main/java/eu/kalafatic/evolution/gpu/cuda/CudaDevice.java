@@ -395,6 +395,18 @@ public final class CudaDevice implements AutoCloseable {
         memcpyCount.incrementAndGet();
     }
 
+    public void memcpyHtoD(long devPtr, int[] host, int length) {
+        ensureContext();
+        int n = Math.min(length, host.length);
+        if (n <= 0) return;
+        try (Arena confined = Arena.ofConfined()) {
+            MemorySegment h = confined.allocate((long) n * 4);
+            h.copyFrom(MemorySegment.ofArray(host).asSlice(0, (long) n * 4));
+            check((int) invoke(cuMemcpyHtoD, devPtr, h, (long) n * 4), "cuMemcpyHtoD");
+        }
+        memcpyCount.incrementAndGet();
+    }
+
     public void memcpyDtoH(float[] host, long devPtr) {
         ensureContext();
         try (Arena confined = Arena.ofConfined()) {
@@ -544,6 +556,39 @@ public final class CudaDevice implements AutoCloseable {
         kernelLaunchCount.incrementAndGet();
     }
 
+    /** Launches a kernel with shared memory bytes. */
+    void launchWithSharedMem(MemorySegment function, int gridX, int gridY, int gridZ,
+                             int blockX, int blockY, int blockZ,
+                             int sharedMemBytes, List<Object> args) {
+        ensureContext();
+        try (Arena confined = Arena.ofConfined()) {
+            MemorySegment kparams = confined.allocate(Math.max(1, args.size()) * 8);
+            int idx = 0;
+            for (Object arg : args) {
+                if (arg instanceof Long) {
+                    MemorySegment slot = confined.allocate(8);
+                    slot.set(I64, 0, (Long) arg);
+                    kparams.set(ADDR, idx * 8, slot);
+                } else if (arg instanceof Integer) {
+                    MemorySegment slot = confined.allocate(4);
+                    slot.set(I32, 0, (Integer) arg);
+                    kparams.set(ADDR, idx * 8, slot);
+                } else if (arg instanceof Float) {
+                    MemorySegment slot = confined.allocate(4);
+                    slot.set(ValueLayout.JAVA_FLOAT, 0, (Float) arg);
+                    kparams.set(ADDR, idx * 8, slot);
+                } else {
+                    throw new IllegalArgumentException("Unsupported kernel arg type: " + arg.getClass());
+                }
+                idx++;
+            }
+            int rc = (int) invoke(cuLaunchKernel, function, gridX, gridY, gridZ, blockX, blockY, blockZ,
+                    sharedMemBytes, MemorySegment.NULL, kparams, MemorySegment.NULL);
+            check(rc, "cuLaunchKernel");
+        }
+        kernelLaunchCount.incrementAndGet();
+    }
+
     @Override
     public void close() {
         if (!closed) {
@@ -603,6 +648,13 @@ public final class CudaDevice implements AutoCloseable {
 
         public void launchGrid(int gridX, int blockX, List<Object> args) {
             device.launch(function, gridX, 1, 1, blockX, 1, 1, args);
+        }
+
+        /** Launches this kernel with a 2D grid and 2D block, with shared memory bytes. */
+        public void launchGrid2D(int gridX, int gridY, int blockX, int blockY,
+                                 int sharedMemBytes, List<Object> args) {
+            device.launchWithSharedMem(function, gridX, gridY, 1, blockX, blockY, 1,
+                    sharedMemBytes, args);
         }
     }
 

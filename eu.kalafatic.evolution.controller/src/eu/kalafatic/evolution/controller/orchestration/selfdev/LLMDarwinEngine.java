@@ -574,6 +574,29 @@ public class LLMDarwinEngine extends ADarwinEngine {
 	}
 
 	/**
+	 * Resolves the loss used for numerical quality acceptance. Prefer held-out validation
+	 * loss (the exported model is restored to its best-validation weights); fall back to
+	 * the final training loss, then to the screening loss. Training loss alone must never
+	 * be used when validation evidence exists, because training loss can keep falling while
+	 * validation loss diverges (overfitting), which would let an overfit model pass the
+	 * numerical gate.
+	 *
+	 * @param valLoss        best held-out validation loss achieved during refinement,
+	 *                       or NaN when no validation was measured
+	 * @param trainLoss      final training loss, or NaN when unavailable
+	 * @param screeningLoss  candidate-screening loss, or NaN when unavailable
+	 * @return the loss to compare against the unigram/uniform baseline, or NaN when no
+	 *         finite loss evidence exists
+	 */
+	public static double resolveNumericalLoss(double valLoss, double trainLoss,
+	                                          double screeningLoss) {
+		if (Double.isFinite(valLoss)) return valLoss;
+		if (Double.isFinite(trainLoss)) return trainLoss;
+		if (Double.isFinite(screeningLoss)) return screeningLoss;
+		return Double.NaN;
+	}
+
+	/**
 	 * Centralized candidate comparison method. Lower fitness is better. Successful
 	 * candidates always rank above failed ones.
 	 */
@@ -1130,6 +1153,14 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				pVocabSize, pEmbedSize, pLayers, pHeads, pDff, pMaxSeqLen, pEpochs, userEpochOverride,
 				autoConfig != null ? ", AUTO-selected epochs=" + autoConfig.autoEpochs
 						+ ", overrideSource=" + autoConfig.epochOverrideSource : ""));
+
+		// Publish the resolved (initial) architecture so the live monitor never shows a
+		// preset default for a Model-Auto run. Updated again with the exact winner model.
+		try {
+			eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager.getInstance().updateModelInfo(
+					context.getSessionId(), parameterCountFor(pVocabSize, pEmbedSize, pLayers, pDff),
+					pVocabSize, pEmbedSize, pLayers, pHeads, pMaxSeqLen, -1);
+		} catch (Exception ignored) {}
 
 		// ------------------------------------------------------------------
 		// Dataset qualification + tokenizer compatibility admission gate.
@@ -1917,6 +1948,12 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		long refineParamCount = winningModel.parameters().stream().mapToLong(Tensor::getSize).sum();
 		context.log(String.format("[FORGE-VOCAB] Effective vocab=%d | Actual params=%d (refinement model)",
 				actualVocabSize, refineParamCount));
+		try {
+			eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager.getInstance().updateModelInfo(
+					context.getSessionId(), refineParamCount, actualVocabSize,
+					overallWinner.config.embeddingSize, overallWinner.config.layers,
+					overallWinner.config.heads, finalSeqLen, effectiveBatch);
+		} catch (Exception ignored) {}
 
 		// Restore winning candidate weights if available and compatible
 		if (overallWinner.trainedWeights != null && !overallWinner.trainedWeights.isEmpty()) {
@@ -2016,6 +2053,12 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		int refineExecutedSteps = -1;
 		int refinePlannedSteps = -1;
 		long refineProcessedTokens = -1L;
+		// Best held-out validation loss achieved during refinement. The exported model is
+		// restored to its best-validation checkpoint (GPU path restores best weights at
+		// end of train(); CPU path restores below), so the numerical gate must judge the
+		// model by its validation performance, never by the final training loss which can
+		// keep falling while validation diverges (overfitting).
+		double finalRefinementValLoss = Double.NaN;
 		final List<double[]> refineLrTrajectory =
 				java.util.Collections.synchronizedList(new ArrayList<double[]>());
 		final double[] refineLrLast = new double[]{Double.NaN};
@@ -2078,7 +2121,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				// same live metrics as a CPU run (the previous GPU path published nothing).
 				eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager fsm =
 						eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager.getInstance();
-				fsm.registerActiveGpuTrainer(context.getSessionId(), gpu, false);
+				fsm.registerActiveGpuTrainer(context.getSessionId(), gpu, refineResumeChk == null);
 				try {
 					logCalibrationEta(gpu, refineDevice, finalSeqLen, effectiveBatch, accumulationSteps,
 							finalEstimatedTokens, refineParamCount, "final-refinement");
@@ -2146,6 +2189,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 					refineExecutedSteps = (int) gpu.getOptimizerStepsExecuted();
 					refinePlannedSteps = gpu.getPlannedStreamingSteps();
 					refineProcessedTokens = gpu.getProcessedTokens();
+					finalRefinementValLoss = gpu.getBestValLoss();
 					logMemory("refinement-end");
 					if (gpu.getEarlyStopReason() != null) {
 						context.log("[FORGE][EARLY-STOP] Dynamic training stopped: " + gpu.getEarlyStopReason()
@@ -2184,7 +2228,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				trainer.setResumeCheckpoint(refineResumeChk);
 			}
 			trainer.addProgressListener(refineLrRecorder);
-			eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager.getInstance().registerActiveTrainer(context.getSessionId(), trainer);
+			eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager.getInstance().registerActiveTrainer(context.getSessionId(), trainer, refineResumeChk == null);
 			try {
 				logCalibrationEta(null, refineDevice, finalSeqLen, effectiveBatch, accumulationSteps,
 						finalEstimatedTokens, refineParamCount, "final-refinement");
@@ -2259,6 +2303,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				Object processedMeta = refineResult.getMetadata().get("processedTokens");
 				refineProcessedTokens = processedMeta instanceof Number
 						? ((Number) processedMeta).longValue() : -1L;
+				finalRefinementValLoss = trainer.getBestValLoss();
 				context.log(String.format(
 						"[FORGE-TRAINING] Refinement completed in %s | executed steps=%d planned steps=%d processed tokens=%d",
 						eu.kalafatic.utils.time.DateUtils.formatDuration(refineDurationMs),
@@ -2269,6 +2314,17 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			context.log(String.format("[FORGE-TRAINING] selectedDevice=%s actualDevice=%s backend=%s",
 					refineDevice.label(), trainer.getActualDevice(), trainer.getBackendName()));
 			lossHist = trainer.getLossHistory();
+
+			// Restore best-validation weights before export so the exported model reflects
+			// the epoch with the best held-out validation loss, not necessarily the final
+			// epoch (which may have overfit). The GPU path restores best weights internally
+			// at end of train(); the CPU path restores them here.
+			if (trainer.hasBestCheckpoint()) {
+				trainer.restoreBestCheckpoint();
+				context.log("[FORGE][BEST-CKPT] Restored best-validation checkpoint before export "
+						+ "(epoch " + trainer.getBestEpoch() + ", valLoss="
+						+ String.format("%.4f", trainer.getBestValLoss()) + ").");
+			}
 		}
 
 		// Release the refinement heap reservation now that training has completed (whether
@@ -2289,6 +2345,25 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			throw new IllegalStateException(
 					"[FORGE-OOM-CONTAINMENT] Refinement aborted due to CRITICAL heap pressure (last checkpoint preserved).");
 		}
+
+		// Record the REAL measured throughput of the completed refinement so subsequent
+		// preliminary estimates use measured history instead of the pessimistic analytical
+		// baseline (the Darwin engine path previously never recorded measurements).
+		try {
+			if (refineDurationMs > 0 && refineProcessedTokens > 0) {
+				double measuredTokPerSec = refineProcessedTokens * 1000.0 / refineDurationMs;
+				double measuredStepsPerSec = refineExecutedSteps > 0
+						? refineExecutedSteps * 1000.0 / refineDurationMs : 0.0;
+				if (measuredTokPerSec > 0.0 && Double.isFinite(measuredTokPerSec)) {
+					String measuredKey = uiState.optString("modelSize", "").trim().toUpperCase();
+					if (measuredKey.isEmpty() || "AUTO".equals(measuredKey) || measuredKey.startsWith("SMALL")) {
+						measuredKey = "AUTO";
+					}
+					eu.kalafatic.evolution.forge.controller.service.impl.agents.ForgeTrainingEstimationAgent.getInstance()
+							.recordTrainingMeasurement(measuredKey, measuredTokPerSec, measuredStepsPerSec, refineDurationMs);
+				}
+			}
+		} catch (Exception ignored) {}
 
 		// Capture the true final (refinement) loss: the last finite train loss of the
 		// refinement phase. This is what "finalLoss" must report — not the screening
@@ -2474,7 +2549,14 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		// not beat the unigram predictor has learned nothing beyond token statistics.
 		int validationVocabSize = winningModel != null ? winningModel.getVocabSize() : overallWinner.config.vocabSize;
 		double uniformBaseline = Math.log(Math.max(2, validationVocabSize));
-		double reportedLoss = Double.isFinite(finalRefinementLoss) ? finalRefinementLoss : overallWinner.loss;
+		// Numerical validation judges the model by its held-out validation loss, never by
+		// the final training loss. Training loss can keep falling while validation loss
+		// rises (overfitting); such a model must not pass the numerical gate. Prefer the
+		// best validation loss achieved during refinement (the model is exported with its
+		// best-validation weights restored), fall back to the final training loss, then to
+		// the screening loss only when nothing else is available.
+		double reportedLoss = Double.isFinite(finalRefinementValLoss) ? finalRefinementValLoss
+				: (Double.isFinite(finalRefinementLoss) ? finalRefinementLoss : overallWinner.loss);
 
 		double unigramBaseline = Double.NaN;
 		try {
@@ -2528,8 +2610,9 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			}
 		}
 		context.log(String.format(
-				"[FORGE][VALIDATION] Numerical gate: loss=%.4f uniform=ln(%d)=%.4f unigram=%s -> %s",
-				reportedLoss, validationVocabSize, uniformBaseline,
+				"[FORGE][VALIDATION] Numerical gate: valLoss=%.4f trainLoss=%.4f uniform=ln(%d)=%.4f unigram=%s -> %s",
+				reportedLoss, Double.isFinite(finalRefinementLoss) ? finalRefinementLoss : Double.NaN,
+				validationVocabSize, uniformBaseline,
 				Double.isFinite(unigramBaseline) ? String.format("%.4f", unigramBaseline) : "N/A",
 				numericalPass ? "PASS" : "FAIL"));
 
@@ -2823,7 +2906,10 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			}
 			reportJson.put("generationsTrained", generations);
 			reportJson.put("cleanCorpusChars", cleanCorpusChars);
-			reportJson.put("finalLoss", Double.isFinite(finalRefinementLoss) ? finalRefinementLoss : overallWinner.loss);
+			reportJson.put("finalLoss", Double.isFinite(finalRefinementValLoss) ? finalRefinementValLoss
+					: (Double.isFinite(finalRefinementLoss) ? finalRefinementLoss : overallWinner.loss));
+			reportJson.put("finalTrainLoss", Double.isFinite(finalRefinementLoss) ? finalRefinementLoss : JSONObject.NULL);
+			reportJson.put("finalValLoss", Double.isFinite(finalRefinementValLoss) ? finalRefinementValLoss : JSONObject.NULL);
 			reportJson.put("screeningLoss", overallWinner.loss);
 			reportJson.put("validation", validationVerdict);
 			reportJson.put("uniformBaseline", uniformBaseline);

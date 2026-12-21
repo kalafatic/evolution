@@ -89,6 +89,15 @@ public final class ForgeTelemetrySnapshot {
     public final long processedTokens;
     public final long totalTokens;
 
+    // --- Actual model architecture being trained (published by the engine; -1 = unknown) ---
+    public final long modelParamCount;
+    public final int modelVocabSize;
+    public final int modelDModel;
+    public final int modelLayers;
+    public final int modelHeads;
+    public final int modelMaxSeqLen;
+    public final int modelEffectiveBatch;
+
     // --- Losses ---
     public final double currentLoss;
     public final double valLoss;
@@ -161,6 +170,13 @@ public final class ForgeTelemetrySnapshot {
         this.totalSamples = b.totalSamples;
         this.processedTokens = b.processedTokens;
         this.totalTokens = b.totalTokens;
+        this.modelParamCount = b.modelParamCount;
+        this.modelVocabSize = b.modelVocabSize;
+        this.modelDModel = b.modelDModel;
+        this.modelLayers = b.modelLayers;
+        this.modelHeads = b.modelHeads;
+        this.modelMaxSeqLen = b.modelMaxSeqLen;
+        this.modelEffectiveBatch = b.modelEffectiveBatch;
         this.currentLoss = b.currentLoss;
         this.valLoss = b.valLoss;
         this.bestValLoss = b.bestValLoss;
@@ -209,12 +225,22 @@ public final class ForgeTelemetrySnapshot {
 
         this.isTrainingActive = "RUNNING".equals(b.status) || "TRAINING".equals(b.status);
 
-        // --- Throughput resolution ---
+        // --- ETA resolution: measured from timestamped history ---
+        EtaEstimate measuredEta = computeMeasuredEta(b);
+
+        // --- Throughput resolution: live > measured history samples > recorded history > analytical ---
         double effTps;
         ThroughputBasis basis;
-        if (isTrainingActive && b.tokensPerSec > 0.0) {
+        double historyTps = lastHistoryTokensPerSec(b.history);
+        if (isTrainingActive && b.tokensPerSec > 0.0 && Double.isFinite(b.tokensPerSec)) {
             effTps = b.tokensPerSec;
             basis = ThroughputBasis.MEASURED_LIVE;
+        } else if (isTrainingActive && measuredEta != null && measuredEta.effectiveTokensPerSec > 0.0) {
+            effTps = measuredEta.effectiveTokensPerSec;
+            basis = ThroughputBasis.MEASURED_LIVE;
+        } else if (historyTps > 0.0) {
+            effTps = historyTps;
+            basis = isTrainingActive ? ThroughputBasis.MEASURED_LIVE : ThroughputBasis.MEASURED_HISTORY;
         } else {
             double measured = ForgeTrainingEstimationAgent.getInstance().getMeasuredTokensPerSecond(b.configuredModelSize);
             if (measured > 0.0) {
@@ -228,8 +254,6 @@ public final class ForgeTelemetrySnapshot {
         this.effectiveTokensPerSec = effTps;
         this.throughputBasis = basis;
 
-        // --- ETA resolution: measured > history > analytical ---
-        EtaEstimate measuredEta = computeMeasuredEta(b);
         double resolvedEta;
         double confidence;
         String etaBasis;
@@ -239,12 +263,15 @@ public final class ForgeTelemetrySnapshot {
             etaBasis = measuredEta.basis;
         } else if (basis == ThroughputBasis.MEASURED_HISTORY || basis == ThroughputBasis.MEASURED_LIVE) {
             long remainingTokens = Math.max(0, b.totalTokens - b.processedTokens);
-            if (remainingTokens > 0 && effTps > 0.0) {
+            if (b.totalTokens > 0 && remainingTokens > 0 && effTps > 0.0) {
                 resolvedEta = remainingTokens / effTps;
                 etaBasis = "measured-throughput";
+            } else if (b.totalTokens > 0 && remainingTokens == 0) {
+                resolvedEta = 0.0;
+                etaBasis = "no-remaining-work";
             } else {
                 resolvedEta = -1.0;
-                etaBasis = "no-remaining-work";
+                etaBasis = "no-progress-yet";
             }
             confidence = ForgeTrainingEstimationAgent.getInstance().getThroughputConfidence(b.configuredModelSize);
         } else {
@@ -257,7 +284,7 @@ public final class ForgeTelemetrySnapshot {
         this.etaBasis = etaBasis;
 
         // --- Initial (preliminary) total estimate ---
-        this.initialEstimateSeconds = computeInitialEstimateSeconds(b);
+        this.initialEstimateSeconds = computeInitialEstimateSeconds(b, effTps);
 
         // --- Terminal-aware total duration: a completed/cancelled/failed run has no
         // remaining time and its total is its actual elapsed duration, never a stale
@@ -330,28 +357,51 @@ public final class ForgeTelemetrySnapshot {
         return TrainingEtaEstimator.compute(samples, b.processedTokens, b.currentStep, b.totalTokens, b.totalSteps, b.capturedAtMs);
     }
 
+    private static double lastHistoryTokensPerSec(List<HistoryPoint> history) {
+        if (history == null) return -1.0;
+        for (int i = history.size() - 1; i >= 0; i--) {
+            HistoryPoint p = history.get(i);
+            if (p != null && p.tokensPerSec > 0.0 && Double.isFinite(p.tokensPerSec)) {
+                return p.tokensPerSec;
+            }
+        }
+        return -1.0;
+    }
+
     private static double analyticalTokensPerSec(String modelSize) {
         return ForgeTrainingEstimationAgent.getInstance().getBaselineTokensPerSecond(resolveParamCount(modelSize));
     }
 
-    /** Authoritative parameter count: ModelSizePreset (architecture-derived). */
+    /** Authoritative parameter count: ModelSizePreset (architecture-derived, exact). */
     public static double resolveParamCount(String modelSize) {
         if (modelSize != null && !modelSize.trim().isEmpty()) {
             for (ModelSizePreset.Size size : ModelSizePreset.Size.values()) {
+                if (size == ModelSizePreset.Size.CUSTOM) continue;
                 if (size.name().equalsIgnoreCase(modelSize) || size.getDisplayName().equalsIgnoreCase(modelSize)) {
-                    return size.getParameterCount() * 1_000_000.0;
+                    // Use the exact architecture parameter count (the preset's getParameterCount()
+                    // returns whole millions for display, truncating e.g. 48.923M -> 48M).
+                    return size.toArchitecture().getParameterCount();
                 }
             }
         }
         return ForgeTrainingEstimationAgent.getInstance().getModelParameterCount(modelSize);
     }
 
-    private static double computeInitialEstimateSeconds(Builder b) {
-        if (b.totalDatasetBytes <= 0 || b.configuredEpochs <= 0) return -1.0;
-        // Prefer measured history so the summary/budget shown to the user agrees with the
-        // "measured history" throughput; fall back to the analytical estimate otherwise.
-        return ForgeTrainingEstimationAgent.getInstance()
-                .calculateEstimatedForgingSecondsPreferMeasured(b.configuredModelSize, b.configuredEpochs, b.totalDatasetBytes);
+    private static double computeInitialEstimateSeconds(Builder b, double effectiveTokensPerSec) {
+        if (b.configuredEpochs <= 0 || !(effectiveTokensPerSec > 0.0) || !Double.isFinite(effectiveTokensPerSec)) {
+            return -1.0;
+        }
+        long plannedTokens;
+        if (b.totalTokens > 0) {
+            plannedTokens = b.totalTokens;
+        } else if (b.totalDatasetBytes > 0) {
+            long datasetTokens = Math.max(1L, b.totalDatasetBytes / 4L);
+            plannedTokens = datasetTokens * (long) Math.max(1, b.configuredEpochs);
+        } else {
+            return -1.0;
+        }
+        double seconds = plannedTokens / effectiveTokensPerSec;
+        return (Double.isFinite(seconds) && seconds > 0.0) ? seconds : -1.0;
     }
 
     /** Total checked dataset bytes used for the preliminary estimate. */
@@ -371,6 +421,13 @@ public final class ForgeTelemetrySnapshot {
         public int totalSamples = 0;
         public long processedTokens = 0;
         public long totalTokens = 0;
+        public long modelParamCount = -1L;
+        public int modelVocabSize = -1;
+        public int modelDModel = -1;
+        public int modelLayers = -1;
+        public int modelHeads = -1;
+        public int modelMaxSeqLen = -1;
+        public int modelEffectiveBatch = -1;
         public double currentLoss = 0.0;
         public double valLoss = 0.0;
         public double bestValLoss = Double.MAX_VALUE;
@@ -419,6 +476,13 @@ public final class ForgeTelemetrySnapshot {
             this.totalSamples = s.totalSamples;
             this.processedTokens = s.processedTokens;
             this.totalTokens = s.totalTokens;
+            this.modelParamCount = s.modelParamCount;
+            this.modelVocabSize = s.modelVocabSize;
+            this.modelDModel = s.modelDModel;
+            this.modelLayers = s.modelLayers;
+            this.modelHeads = s.modelHeads;
+            this.modelMaxSeqLen = s.modelMaxSeqLen;
+            this.modelEffectiveBatch = s.modelEffectiveBatch;
             this.currentLoss = s.currentLoss;
             this.valLoss = s.valLoss;
             this.bestValLoss = s.bestValLoss;
@@ -499,6 +563,13 @@ public final class ForgeTelemetrySnapshot {
                     b.learningRate = t.learningRate;
                     b.tokensPerSec = t.tokensPerSec;
                     b.stepsPerSec = t.stepsPerSec;
+                    b.modelParamCount = t.modelParamCount;
+                    b.modelVocabSize = t.modelVocabSize;
+                    b.modelDModel = t.modelDModel;
+                    b.modelLayers = t.modelLayers;
+                    b.modelHeads = t.modelHeads;
+                    b.modelMaxSeqLen = t.modelMaxSeqLen;
+                    b.modelEffectiveBatch = t.modelEffectiveBatch;
                     b.trainerEstimatedRemainingSeconds = t.estimatedRemainingSeconds;
                     b.ramUsedMb = t.ramUsedMb;
                     b.ramTotalMb = t.ramTotalMb;
@@ -596,6 +667,8 @@ public final class ForgeTelemetrySnapshot {
                 + "|" + String.format("%.4f", valLoss) + "|" + String.format("%.2f", learningRate)
                 + "|" + histSize + "|" + lastTs + "|" + String.format("%.1f", cpuPercent)
                 + "|" + String.format("%.0f", ramUsedMb) + "|" + configuredModelSize + "|" + configuredEpochs
-                + "|" + String.format("%.3f", configuredDesiredLoss) + "|" + String.format("%.1f", configuredTimeBudgetHours);
+                + "|" + String.format("%.3f", configuredDesiredLoss) + "|" + String.format("%.1f", configuredTimeBudgetHours)
+                + "|" + modelParamCount + "|" + modelEffectiveBatch + "|" + modelDModel + "|" + modelLayers
+                + "|" + String.format("%.1f", effectiveTokensPerSec);
     }
 }

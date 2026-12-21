@@ -199,6 +199,12 @@ public class GpuTrainingAdapter {
         return bestEpochLoss;
     }
 
+    /** Best held-out validation loss observed during the last {@link #train} run, or
+     * {@link Double#POSITIVE_INFINITY} when no validation split was measured. */
+    public double getBestValLoss() {
+        return bestValLoss;
+    }
+
     /** Human-readable reason for early stopping, or {@code null} when not triggered. */
     public String getEarlyStopReason() {
         return earlyStopReason;
@@ -349,6 +355,13 @@ public class GpuTrainingAdapter {
     private long lastProcessedTokens = 0;
     /** Calibrated absolute optimizer-step horizon of the last streaming run (0 = unknown). */
     private int streamingPlannedSteps = 0;
+    // Streaming-path measured speed state (mirrors EvoLlmTrainer so live telemetry reports
+    // a real tokens/sec and ETA instead of 0 / analytical preliminary).
+    private long gpuStreamSpeedAnchorTimeMs;
+    private long gpuStreamSpeedAnchorTokens;
+    private int gpuStreamSpeedAnchorStep;
+    private double gpuStreamMovingAvgTokPerSec;
+    private double gpuStreamMovingAvgStepsPerSec;
     // Gradient telemetry from the most recent optimizer step (device-measured).
     private float lastGradNorm;
     private float lastClipThreshold;
@@ -587,6 +600,7 @@ public class GpuTrainingAdapter {
         // for every optimizer step after warmup, so the whole run was pinned to minLr
         // and the configured initial LR / cosine decay never executed (defect D1).
         int streamingTotalSteps = 0;
+        long streamingTotalTokens = 0L;
 
         try (GpuTrainingEngine.Session session = new GpuTrainingEngine(gpuCfg).openSession(gpuCfg)) {
             activeSession = session;
@@ -617,7 +631,8 @@ public class GpuTrainingAdapter {
                 session.setStepCount((int) resumeCheckpoint.getTotalOptimizerSteps());
                 startEpoch = resumeCheckpoint.getCompletedEpochs();
                 lossHistory.add((double) resumeCheckpoint.getLastTrainLoss());
-                lastProcessedTokens = resumeCheckpoint.getProcessedTokens();
+                processedTokensTotal = resumeCheckpoint.getProcessedTokens();
+                lastProcessedTokens = processedTokensTotal;
             } else {
                 session.loadWeights(flat);
             }
@@ -625,6 +640,12 @@ public class GpuTrainingAdapter {
 
             GpuTrainingEngine.Session.Timings timings = new GpuTrainingEngine.Session.Timings();
             int optStep = resumeCheckpoint != null ? (int) resumeCheckpoint.getTotalOptimizerSteps() : 0;
+            long epochStartTokens = processedTokensTotal;
+            gpuStreamSpeedAnchorTimeMs = System.currentTimeMillis();
+            gpuStreamSpeedAnchorTokens = processedTokensTotal;
+            gpuStreamSpeedAnchorStep = optStep;
+            gpuStreamMovingAvgTokPerSec = 0.0;
+            gpuStreamMovingAvgStepsPerSec = 0.0;
             TrainingController controller = new TrainingController(
                     earlyStoppingMinDelta, divergenceFactor, overfitRatio,
                     earlyStoppingPatience, overfitPatience, 0.0625f,
@@ -650,14 +671,14 @@ public class GpuTrainingAdapter {
                     chunk.add(s);
                     if (chunk.size() == effectiveBatch) {
                         optStep = processGpuChunk(chunk, session, timings, optStep, streamingTotalSteps,
-                                controller, epoch, epochs, epochAcc);
+                                streamingTotalTokens, controller, epoch, epochs, epochAcc);
                         chunk.clear();
                     }
                 }
                 // Final partial batch (must never be dropped).
                 if (!chunk.isEmpty()) {
                     optStep = processGpuChunk(chunk, session, timings, optStep, streamingTotalSteps,
-                            controller, epoch, epochs, epochAcc);
+                            streamingTotalTokens, controller, epoch, epochs, epochAcc);
                     chunk.clear();
                 }
 
@@ -672,6 +693,12 @@ public class GpuTrainingAdapter {
                             .streamingAbsoluteHorizon(optStep, optStep - epochStartStep,
                                     Math.max(0, epochs - epoch - 1));
                     streamingPlannedSteps = streamingTotalSteps;
+                    long tokensThisEpoch = processedTokensTotal - epochStartTokens;
+                    if (tokensThisEpoch > 0) {
+                        streamingTotalTokens = processedTokensTotal
+                                + tokensThisEpoch * Math.max(0, epochs - epoch - 1);
+                    }
+                    epochStartTokens = processedTokensTotal;
                 }
 
                 double avgTrainLoss = epochAcc[0] > 0 ? epochAcc[1] / epochAcc[0] : 0.0;
@@ -759,10 +786,141 @@ public class GpuTrainingAdapter {
         }
     }
 
-    /** Processes one effective-batch chunk (streaming): forward/backward + optimizer step. */
+    /** Processes one effective-batch chunk (streaming): forward/backward + optimizer step.
+     * Sequences in the chunk are packed into a single window with block-diagonal attention:
+     * each sequence attends only to itself. This eliminates padding waste for short sequences.
+     */
     private int processGpuChunk(List<TrainingSample> chunk, GpuTrainingEngine.Session session,
                                 GpuTrainingEngine.Session.Timings timings, int optStep, int streamingTotalSteps,
+                                long streamingTotalTokens,
                                 TrainingController controller, int epoch, int epochs, double[] epochAcc) {
+        // Pack all samples in the chunk into one window with block-diagonal attention.
+        // Each sequence is separated by the EOS token; positions in different blocks
+        // cannot attend to each other. Loss is computed only for valid positions.
+        int totalTokens = 0;
+        for (TrainingSample s : chunk) {
+            totalTokens += s.inputIds.length + 1; // +1 for EOS separator
+        }
+        // Cap at maxSeqLen - if the packed window exceeds maxSeqLen, fall back to per-sample
+        // processing for safety (shouldn't happen with typical small sequences).
+        int maxSeq = session.getMaxSeqLen();
+        if (totalTokens > maxSeq) {
+            return processGpuChunkUnpacked(chunk, session, timings, optStep, streamingTotalSteps,
+                    streamingTotalTokens, controller, epoch, epochs, epochAcc);
+        }
+
+        int[] packedTokens = new int[totalTokens];
+        int[] packedLabels = new int[totalTokens];
+        float[] packedMask = new float[totalTokens];
+        int[] packedBlockIds = new int[totalTokens];
+
+        int pos = 0;
+        int blockId = 0;
+        int validTokenCount = 0;
+        for (TrainingSample s : chunk) {
+            int[] ids = s.inputIds;
+            int[] labels = s.labels;
+            boolean[] mask = s.lossMask;
+            int t = ids.length;
+
+            // Copy tokens with EOS separator
+            for (int i = 0; i < t; i++) {
+                packedTokens[pos] = ids[i];
+                packedLabels[pos] = (i + 1 < t) ? ids[i + 1] : ids[t - 1]; // next token, EOS for last
+                packedMask[pos] = mask[i] ? 1.0f : 0.0f;
+                packedBlockIds[pos] = blockId;
+                pos++;
+                validTokenCount += mask[i] ? 1 : 0;
+            }
+            // EOS separator (not a valid prediction target)
+            packedTokens[pos] = s.inputIds[s.inputIds.length - 1]; // repeat last token as EOS proxy
+            packedLabels[pos] = packedTokens[pos - 1]; // self-reference, masked out
+            packedMask[pos] = 0.0f; // not a valid prediction target
+            packedBlockIds[pos] = blockId;
+            pos++;
+            blockId++;
+        }
+
+        // Single packed forward+backward pass
+        int windowTokens = validTokenCount;
+        if (windowTokens == 0) {
+            skippedWindows++;
+            return optStep;
+        }
+        optStep++;
+        float baseLr = streamingTotalSteps > 0
+                ? computeScheduledLr(optStep, streamingTotalSteps, 0)
+                : initialLr;
+        float lr = baseLr * lrMultiplier;
+        session.setLearningRate(lr);
+        currentLr = lr;
+
+        float raw = session.accumulate(packedTokens, packedLabels, packedMask, packedBlockIds,
+                pos, (float) windowTokens, timings);
+        forwardNanos += timings.forwardNanos;
+        backwardNanos += timings.backwardNanos;
+        double windowLoss = raw;
+
+        long o0 = System.nanoTime();
+        session.optimizerStep();
+        optimizerNanos += (System.nanoTime() - o0);
+        optimizerStepsExecuted++;
+        captureGradientTelemetry(session);
+
+        processedTokensTotal += windowTokens;
+        lastProcessedTokens = processedTokensTotal;
+        epochAcc[0] += windowTokens;
+        epochAcc[1] += windowLoss;
+
+        // Measured streaming throughput EMA from real token/step deltas over wall-clock
+        // time (the previous notification hard-coded 0.0, which made the UI fall back to
+        // the analytical preliminary estimate during a perfectly healthy run).
+        long nowMs = System.currentTimeMillis();
+        long elapsedMs = nowMs - gpuStreamSpeedAnchorTimeMs;
+        if (elapsedMs >= 500 || (gpuStreamMovingAvgTokPerSec <= 0.0 && elapsedMs > 0)) {
+            long tokens = Math.max(0, processedTokensTotal - gpuStreamSpeedAnchorTokens);
+            int steps = Math.max(0, optStep - gpuStreamSpeedAnchorStep);
+            double curTokPerSec = tokens * 1000.0 / elapsedMs;
+            double curStepsPerSec = steps * 1000.0 / elapsedMs;
+            if (gpuStreamMovingAvgTokPerSec <= 0.0) {
+                gpuStreamMovingAvgTokPerSec = curTokPerSec;
+                gpuStreamMovingAvgStepsPerSec = curStepsPerSec;
+            } else {
+                gpuStreamMovingAvgTokPerSec = 0.7 * gpuStreamMovingAvgTokPerSec + 0.3 * curTokPerSec;
+                gpuStreamMovingAvgStepsPerSec = 0.7 * gpuStreamMovingAvgStepsPerSec + 0.3 * curStepsPerSec;
+            }
+            gpuStreamSpeedAnchorTimeMs = nowMs;
+            gpuStreamSpeedAnchorTokens = processedTokensTotal;
+            gpuStreamSpeedAnchorStep = optStep;
+        }
+        double remainingSec = 0.0;
+        if (streamingTotalTokens > 0 && gpuStreamMovingAvgTokPerSec > 0.0) {
+            remainingSec = Math.max(0, streamingTotalTokens - processedTokensTotal) / gpuStreamMovingAvgTokPerSec;
+        } else if (streamingTotalSteps > 0 && gpuStreamMovingAvgStepsPerSec > 0.0) {
+            remainingSec = Math.max(0, streamingTotalSteps - optStep) / gpuStreamMovingAvgStepsPerSec;
+        }
+
+        // Per-step progress notification. The streaming path previously fired only
+        // onEpochCompleted, which left the runtime heap-pressure gate (and per-step
+        // telemetry / mid-epoch checkpointing) blind to mid-epoch heap growth — the
+        // December-8 OOM root cause. totalSteps is the calibrated streaming horizon
+        // (0 until the first epoch completes, which listeners tolerate).
+        double avgWindowLoss = windowTokens > 0 ? windowLoss / windowTokens : 0.0;
+        for (EvoLlmTrainer.ProgressListener listener : progressListeners) {
+            listener.onProgressMetrics(epoch, epochs, optStep, streamingTotalSteps,
+                    processedTokensTotal, streamingTotalTokens,
+                    gpuStreamMovingAvgTokPerSec, gpuStreamMovingAvgStepsPerSec, remainingSec,
+                    avgWindowLoss, lr);
+        }
+        return optStep;
+    }
+
+    /** Fallback: process each sample individually when the packed window exceeds maxSeqLen. */
+    private int processGpuChunkUnpacked(List<TrainingSample> chunk, GpuTrainingEngine.Session session,
+                                        GpuTrainingEngine.Session.Timings timings, int optStep,
+                                        int streamingTotalSteps, long streamingTotalTokens,
+                                        TrainingController controller, int epoch, int epochs,
+                                        double[] epochAcc) {
         long windowTokens = 0;
         for (TrainingSample s : chunk) {
             for (boolean m : s.lossMask) {
@@ -774,10 +932,6 @@ public class GpuTrainingAdapter {
             return optStep;
         }
         optStep++;
-        // Before the horizon is calibrated (first executed epoch) use the configured
-        // initial LR; afterwards decay over the calibrated horizon. The previous form
-        // computeScheduledLr(step, step, 1) always produced progress=1.0 and pinned
-        // every optimizer step to minLr (defect D1).
         float baseLr = streamingTotalSteps > 0
                 ? computeScheduledLr(optStep, streamingTotalSteps, 0)
                 : initialLr;
@@ -807,21 +961,48 @@ public class GpuTrainingAdapter {
         epochAcc[0] += windowTokens;
         epochAcc[1] += windowLoss;
 
-        // Per-step progress notification. The streaming path previously fired only
-        // onEpochCompleted, which left the runtime heap-pressure gate (and per-step
-        // telemetry / mid-epoch checkpointing) blind to mid-epoch heap growth — the
-        // December-8 OOM root cause. totalSteps is the calibrated streaming horizon
-        // (0 until the first epoch completes, which listeners tolerate).
+        long nowMs = System.currentTimeMillis();
+        long elapsedMs = nowMs - gpuStreamSpeedAnchorTimeMs;
+        if (elapsedMs >= 500 || (gpuStreamMovingAvgTokPerSec <= 0.0 && elapsedMs > 0)) {
+            long tokens = Math.max(0, processedTokensTotal - gpuStreamSpeedAnchorTokens);
+            int steps = Math.max(0, optStep - gpuStreamSpeedAnchorStep);
+            double curTokPerSec = tokens * 1000.0 / elapsedMs;
+            double curStepsPerSec = steps * 1000.0 / elapsedMs;
+            if (gpuStreamMovingAvgTokPerSec <= 0.0) {
+                gpuStreamMovingAvgTokPerSec = curTokPerSec;
+                gpuStreamMovingAvgStepsPerSec = curStepsPerSec;
+            } else {
+                gpuStreamMovingAvgTokPerSec = 0.7 * gpuStreamMovingAvgTokPerSec + 0.3 * curTokPerSec;
+                gpuStreamMovingAvgStepsPerSec = 0.7 * gpuStreamMovingAvgStepsPerSec + 0.3 * curStepsPerSec;
+            }
+            gpuStreamSpeedAnchorTimeMs = nowMs;
+            gpuStreamSpeedAnchorTokens = processedTokensTotal;
+            gpuStreamSpeedAnchorStep = optStep;
+        }
+        double remainingSec = 0.0;
+        if (streamingTotalTokens > 0 && gpuStreamMovingAvgTokPerSec > 0.0) {
+            remainingSec = Math.max(0, streamingTotalTokens - processedTokensTotal) / gpuStreamMovingAvgTokPerSec;
+        } else if (streamingTotalSteps > 0 && gpuStreamMovingAvgStepsPerSec > 0.0) {
+            remainingSec = Math.max(0, streamingTotalSteps - optStep) / gpuStreamMovingAvgStepsPerSec;
+        }
+
         double avgWindowLoss = windowTokens > 0 ? windowLoss / windowTokens : 0.0;
         for (EvoLlmTrainer.ProgressListener listener : progressListeners) {
             listener.onProgressMetrics(epoch, epochs, optStep, streamingTotalSteps,
-                    processedTokensTotal, 0L, 0.0, 0.0, 0.0, avgWindowLoss, lr);
+                    processedTokensTotal, streamingTotalTokens,
+                    gpuStreamMovingAvgTokPerSec, gpuStreamMovingAvgStepsPerSec, remainingSec,
+                    avgWindowLoss, lr);
         }
         return optStep;
     }
 
     private void resetRunState() {
         streamingPlannedSteps = 0;
+        gpuStreamSpeedAnchorTimeMs = 0;
+        gpuStreamSpeedAnchorTokens = 0;
+        gpuStreamSpeedAnchorStep = 0;
+        gpuStreamMovingAvgTokPerSec = 0.0;
+        gpuStreamMovingAvgStepsPerSec = 0.0;
         lastGradNorm = 0.0f;
         lastClipThreshold = 0.0f;
         clippedStepCount = 0L;
@@ -869,6 +1050,17 @@ public class GpuTrainingAdapter {
         int stepsPerEpoch = Math.max(1, (trainSamples.size() + effectiveBatch - 1) / effectiveBatch);
         int totalSteps = epochs * stepsPerEpoch;
         int warmupSteps = Math.max(1, (int) (totalSteps * 0.03f));
+        long epochTokenCount = 0;
+        for (TrainingSample s : trainSamples) {
+            if (s.lossMask == null || s.lossMask.length == 0) {
+                epochTokenCount += s.inputIds.length;
+            } else {
+                for (boolean eligible : s.lossMask) {
+                    if (eligible) epochTokenCount++;
+                }
+            }
+        }
+        long totalTokensToTrain = epochTokenCount * (long) epochs;
 
         try (GpuTrainingEngine.Session session = new GpuTrainingEngine(gpuCfg).openSession(gpuCfg)) {
             activeSession = session;
@@ -910,6 +1102,16 @@ public class GpuTrainingAdapter {
             GpuTrainingEngine.Session.Timings timings = new GpuTrainingEngine.Session.Timings();
 
             int optStep = resumeCheckpoint != null ? (int) resumeCheckpoint.getTotalOptimizerSteps() : 0;
+            // Resume-aware processed-token baseline + measured-speed anchors.
+            processedTokensTotal = (resumeCheckpoint != null && resumeCheckpoint.getProcessedTokens() > 0)
+                    ? resumeCheckpoint.getProcessedTokens()
+                    : (long) startEpoch * epochTokenCount;
+            lastProcessedTokens = processedTokensTotal;
+            gpuStreamSpeedAnchorTimeMs = System.currentTimeMillis();
+            gpuStreamSpeedAnchorTokens = processedTokensTotal;
+            gpuStreamSpeedAnchorStep = optStep;
+            gpuStreamMovingAvgTokPerSec = 0.0;
+            gpuStreamMovingAvgStepsPerSec = 0.0;
             // Shared training controller (same decision logic as the CPU EvoLlmTrainer).
             TrainingController controller = new TrainingController(
                     earlyStoppingMinDelta, divergenceFactor, overfitRatio,
@@ -982,11 +1184,39 @@ public class GpuTrainingAdapter {
                     epochTotalLoss += windowLoss;
                     epochValidTokens += windowTokens;
                     processedTokensTotal += windowTokens;
+                    lastProcessedTokens = processedTokensTotal;
+
+                    long nowMs = System.currentTimeMillis();
+                    long elapsedMs = nowMs - gpuStreamSpeedAnchorTimeMs;
+                    if (elapsedMs >= 500 || (gpuStreamMovingAvgTokPerSec <= 0.0 && elapsedMs > 0)) {
+                        long tokens = Math.max(0, processedTokensTotal - gpuStreamSpeedAnchorTokens);
+                        int steps = Math.max(0, optStep - gpuStreamSpeedAnchorStep);
+                        double curTokPerSec = tokens * 1000.0 / elapsedMs;
+                        double curStepsPerSec = steps * 1000.0 / elapsedMs;
+                        if (gpuStreamMovingAvgTokPerSec <= 0.0) {
+                            gpuStreamMovingAvgTokPerSec = curTokPerSec;
+                            gpuStreamMovingAvgStepsPerSec = curStepsPerSec;
+                        } else {
+                            gpuStreamMovingAvgTokPerSec = 0.7 * gpuStreamMovingAvgTokPerSec + 0.3 * curTokPerSec;
+                            gpuStreamMovingAvgStepsPerSec = 0.7 * gpuStreamMovingAvgStepsPerSec + 0.3 * curStepsPerSec;
+                        }
+                        gpuStreamSpeedAnchorTimeMs = nowMs;
+                        gpuStreamSpeedAnchorTokens = processedTokensTotal;
+                        gpuStreamSpeedAnchorStep = optStep;
+                    }
+                    double remainingSec = 0.0;
+                    if (totalTokensToTrain > 0 && gpuStreamMovingAvgTokPerSec > 0.0) {
+                        remainingSec = Math.max(0, totalTokensToTrain - processedTokensTotal) / gpuStreamMovingAvgTokPerSec;
+                    } else if (totalSteps > 0 && gpuStreamMovingAvgStepsPerSec > 0.0) {
+                        remainingSec = Math.max(0, totalSteps - optStep) / gpuStreamMovingAvgStepsPerSec;
+                    }
 
                     double avgWindowLoss = windowValidLoss(windowLoss, windowTokens);
                     for (EvoLlmTrainer.ProgressListener listener : progressListeners) {
                         listener.onProgressMetrics(epoch, epochs, optStep, totalSteps,
-                                epochValidTokens, (long) trainSamples.size() * 1, 0.0, 0.0, 0.0, avgWindowLoss, lr);
+                                processedTokensTotal, totalTokensToTrain,
+                                gpuStreamMovingAvgTokPerSec, gpuStreamMovingAvgStepsPerSec, remainingSec,
+                                avgWindowLoss, lr);
                     }
                 }
 

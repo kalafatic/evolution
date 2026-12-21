@@ -1808,6 +1808,19 @@ public class ForgeSettingsDialog extends Dialog {
     }
 
     private static String describeEtaBasis(ForgeTelemetrySnapshot snap) {
+        String etaBasis = snap.etaBasis != null ? snap.etaBasis : "";
+        switch (etaBasis) {
+            case "measured-token-throughput": return "measured token throughput";
+            case "measured-token-throughput-history": return "measured token throughput (history)";
+            case "measured-step-throughput": return "measured step throughput";
+            case "measured-step-throughput-history": return "measured step throughput (history)";
+            case "calibration-throughput": return "calibration throughput";
+            case "measured-throughput": return "measured throughput";
+            case "no-progress-yet": return "no progress measurement yet";
+            case "no-remaining-work": return "no remaining work";
+            case "no-measurements": return "no measurements";
+            default: break;
+        }
         switch (snap.throughputBasis) {
             case MEASURED_LIVE: return "measured live throughput";
             case MEASURED_HISTORY: return "measured history";
@@ -2091,18 +2104,41 @@ public class ForgeSettingsDialog extends Dialog {
             hwProfileLabel.setText("Hardware Profile: " + getHardwareProfile());
         }
         if (estTimeLabel != null && !estTimeLabel.isDisposed()) {
+            ForgeTelemetrySnapshot snap = lastSnapshot;
             double estSec = getEstimatedForgingSeconds();
             long bytes = calculateTotalDatasetBytes();
             long tokens = estimateTotalTrainingTokens();
-            double params = getModelParameterCount(selectedModelSize);
+            String sizeKey = selectedModelSize == null ? "" : selectedModelSize.trim();
+            String upper = sizeKey.toUpperCase();
+            boolean autoSize = sizeKey.isEmpty() || upper.contains("AUTO") || upper.startsWith("SMALL");
+            long actualParams = snap != null && snap.modelParamCount > 0 ? snap.modelParamCount : -1L;
+            double params = actualParams > 0 ? (double) actualParams
+                    : (autoSize ? -1.0 : getModelParameterCount(sizeKey));
+            String modelText;
+            if (params > 0.0) {
+                if (autoSize && snap != null && snap.modelDModel > 0 && snap.modelLayers > 0) {
+                    modelText = String.format("%s (%.1fM params, d%d/l%d)", sizeKey, params / 1_000_000.0,
+                            snap.modelDModel, snap.modelLayers);
+                } else {
+                    modelText = String.format("%s (%.1fM params)", sizeKey, params / 1_000_000.0);
+                }
+            } else {
+                modelText = sizeKey + " (architecture resolved during training)";
+            }
             double measured = ForgeTrainingEstimationAgent.getInstance().getMeasuredTokensPerSecond(selectedModelSize);
             boolean measuredBasis = measured > 0;
             String basis = measuredBasis
                     ? String.format("Measured history: %.1f tok/s", measured)
                     : "ANALYTICAL PRELIMINARY (no measured runs yet)";
             String estPrefix = measuredBasis ? "Est. Time (measured history)" : "Preliminary Est. Time";
-            estTimeLabel.setText(String.format("Data: %.2f MB | Tokens: %.2f M | Model: %s (%.1fM params) | %s: %s | %s",
-                bytes / (1024.0 * 1024.0), tokens / 1_000_000.0, selectedModelSize, params / 1_000_000.0, estPrefix, formatDuration(estSec), basis));
+            if (snap != null && snap.isTrainingActive && snap.estimatedRemainingSeconds >= 0
+                    && snap.estimatedTotalSeconds > 0) {
+                estSec = snap.estimatedTotalSeconds;
+                estPrefix = "Est. Total (measured live)";
+                basis = String.format("Measured live: %.1f tok/s", snap.effectiveTokensPerSec);
+            }
+            estTimeLabel.setText(String.format("Data: %.2f MB | Tokens: %.2f M | Model: %s | %s: %s | %s",
+                bytes / (1024.0 * 1024.0), tokens / 1_000_000.0, modelText, estPrefix, formatDuration(estSec), basis));
         }
     }
 
@@ -2132,34 +2168,34 @@ public class ForgeSettingsDialog extends Dialog {
                     selectedTargetHours, selectedEarlyStoppingEnabled, lossHistory, calculateTotalDatasetBytes());
         }
 
-        double params = ForgeTelemetrySnapshot.resolveParamCount(snap.configuredModelSize);
-        long totalDataBytes = snap.initialEstimateSeconds > 0 ? calculateTotalDatasetBytesSafe() : 0;
-        double estSec = snap.initialEstimateSeconds;
+        long totalDataBytes = snap.totalDatasetBytes > 0 ? snap.totalDatasetBytes : calculateTotalDatasetBytesSafe();
+        double estSec = snap.estimatedTotalSeconds > 0 ? snap.estimatedTotalSeconds : snap.initialEstimateSeconds;
         double budgetHours = snap.configuredTimeBudgetHours > 0 ? snap.configuredTimeBudgetHours : selectedTargetHours;
-        double budgetSec = budgetHours * 3600.0;
-        boolean fitsBudget = estSec > 0 && estSec <= budgetSec;
-        boolean budgetUnknown = estSec <= 0 && !snap.isTrainingActive;
+        String modelSummary = modelSummaryText(snap);
+        String estTimeText = estSec > 0 ? formatDuration(estSec) + " (" + estimateBasisLabel(snap) + ")" : "N/A";
+        String batchSizeText = String.valueOf(snap.modelEffectiveBatch > 0 ? snap.modelEffectiveBatch : selectedBatchSize);
+        int epochsText = snap.totalEpochs > 0 ? snap.totalEpochs : snap.configuredEpochs;
 
         String throughputText = throughputText(snap);
         String lrText = snap.learningRate > 0 ? String.format("%.6f", snap.learningRate) : "N/A";
         String configSummaryHtml = String.format(
             "<div class=\"summary-bar\">" +
-            "  <div class=\"summary-item\"><span class=\"summary-label\">Model Size:</span> <span class=\"summary-value\">%s (%.1fM)</span></div>" +
+            "  <div class=\"summary-item\"><span class=\"summary-label\">Model Size:</span> <span class=\"summary-value\">%s</span></div>" +
             "  <div class=\"summary-item\"><span class=\"summary-label\">Epochs:</span> <span class=\"summary-value\">%d</span></div>" +
-            "  <div class=\"summary-item\"><span class=\"summary-label\">Batch Size:</span> <span class=\"summary-value\">%d</span></div>" +
+            "  <div class=\"summary-item\"><span class=\"summary-label\">Batch Size:</span> <span class=\"summary-value\">%s</span></div>" +
             "  <div class=\"summary-item\"><span class=\"summary-label\">Data Size:</span> <span class=\"summary-value\">%.2f MB</span></div>" +
             "  <div class=\"summary-item\"><span class=\"summary-label\">Learning Rate:</span> <span class=\"summary-value\">%s</span></div>" +
             "  <div class=\"summary-item\"><span class=\"summary-label\">Est. Time:</span> <span class=\"summary-value\">%s</span></div>" +
             "  <div class=\"summary-item\"><span class=\"summary-label\">Budget:</span> <span class=\"summary-value\">%.1f hrs (%s)</span></div>" +
             "  <div class=\"summary-item\"><span class=\"summary-label\">Throughput:</span> <span class=\"summary-value\">%s</span></div>" +
             "</div>",
-            snap.configuredModelSize, params / 1_000_000.0,
-            snap.configuredEpochs, selectedBatchSize,
+            modelSummary,
+            epochsText, batchSizeText,
             totalDataBytes / (1024.0 * 1024.0),
             lrText,
-            estSec > 0 ? formatDuration(estSec) : "N/A",
+            estTimeText,
             budgetHours,
-            budgetUnknown ? "UNKNOWN" : (fitsBudget ? "FEASIBLE" : "EXCEEDS BUDGET"),
+            budgetStateSummaryLabel(snap),
             throughputText
         );
 
@@ -2204,6 +2240,54 @@ public class ForgeSettingsDialog extends Dialog {
             return calculateTotalDatasetBytes();
         } catch (Exception e) {
             return 0;
+        }
+    }
+
+    /**
+     * Human-readable model size for the summary bar. For Model-Auto the configured preset
+     * name does not identify an architecture, so we show the REAL parameters/architecture
+     * published by the training engine; if not yet known we never fabricate the SMALL
+     * preset's parameter count.
+     */
+    private static String modelSummaryText(ForgeTelemetrySnapshot snap) {
+        String size = snap.configuredModelSize == null ? "" : snap.configuredModelSize.trim();
+        boolean autoParams = size.isEmpty() || "AUTO".equalsIgnoreCase(size)
+                || size.toUpperCase().startsWith("AUTO") || size.toUpperCase().startsWith("SMALL");
+        String label = (size.isEmpty() || "AUTO".equalsIgnoreCase(size)
+                || size.toUpperCase().startsWith("AUTO")) ? "AUTO" : size;
+        double params = snap.modelParamCount > 0 ? (double) snap.modelParamCount
+                : (autoParams ? -1.0 : ForgeTelemetrySnapshot.resolveParamCount(size));
+        if (params > 0.0) {
+            if (snap.modelDModel > 0 && snap.modelLayers > 0) {
+                return String.format("%s (%.1fM, d%d/l%d)", label, params / 1_000_000.0,
+                        snap.modelDModel, snap.modelLayers);
+            }
+            return String.format("%s (%.1fM)", label, params / 1_000_000.0);
+        }
+        return autoParams ? label + " (resolved during training)" : label;
+    }
+
+    private static String estimateBasisLabel(ForgeTelemetrySnapshot snap) {
+        String etaBasis = snap.etaBasis != null ? snap.etaBasis : "";
+        if (snap.estimatedRemainingSeconds >= 0.0
+                && (etaBasis.startsWith("measured") || etaBasis.startsWith("calibration"))) {
+            return "measured";
+        }
+        switch (snap.throughputBasis) {
+            case MEASURED_LIVE: return "measured live";
+            case MEASURED_HISTORY: return "measured history";
+            case ANALYTICAL_PRELIMINARY: return "preliminary";
+            default: return "unavailable";
+        }
+    }
+
+    private static String budgetStateSummaryLabel(ForgeTelemetrySnapshot snap) {
+        switch (snap.budgetState) {
+            case ON_TRACK: return "ON TRACK";
+            case AT_RISK: return "AT RISK";
+            case EXCEEDS_BUDGET: return "EXCEEDS BUDGET";
+            case COMPLETED: return "COMPLETED";
+            default: return "UNKNOWN";
         }
     }
 
