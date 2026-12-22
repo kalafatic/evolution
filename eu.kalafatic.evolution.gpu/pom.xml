@@ -24,6 +24,29 @@
     </properties>
 
     <dependencies>
+        <!-- Reuse the existing ENR CUDA capability detection, kernel registry,
+             shared CUDA context and allocation lifecycle; no ENR classes are
+             copied into Evolution. -->
+        <dependency>
+            <groupId>ai.enr</groupId>
+            <artifactId>enr-compute-cuda</artifactId>
+            <version>2.6.12-SNAPSHOT</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.enr</groupId>
+            <artifactId>enr-compute</artifactId>
+            <version>2.6.12-SNAPSHOT</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.enr</groupId>
+            <artifactId>enr-compute-cpu</artifactId>
+            <version>2.6.12-SNAPSHOT</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.enr</groupId>
+            <artifactId>enr-core</artifactId>
+            <version>2.6.12-SNAPSHOT</version>
+        </dependency>
         <dependency>
             <groupId>com.fasterxml.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>

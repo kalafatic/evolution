@@ -13,11 +13,21 @@ public final class TrainingMemoryRequest {
     public final int heads;
     public final int dff;
     public final int maxSeqLen;
+    /** Micro-batch size (physical batch per forward/backward pass). */
     public final int batchSize;
     public final int accumulationSteps;
+    /** Human-readable stage/workload label for observability (e.g. candidate-screening). */
+    public final String workload;
 
     public TrainingMemoryRequest(int vocabSize, int hiddenSize, int layers, int heads,
                                  int dff, int maxSeqLen, int batchSize, int accumulationSteps) {
+        this(vocabSize, hiddenSize, layers, heads, dff, maxSeqLen, batchSize, accumulationSteps,
+                "unspecified");
+    }
+
+    public TrainingMemoryRequest(int vocabSize, int hiddenSize, int layers, int heads,
+                                 int dff, int maxSeqLen, int batchSize, int accumulationSteps,
+                                 String workload) {
         this.vocabSize = vocabSize;
         this.hiddenSize = hiddenSize;
         this.layers = layers;
@@ -26,6 +36,12 @@ public final class TrainingMemoryRequest {
         this.maxSeqLen = maxSeqLen;
         this.batchSize = batchSize;
         this.accumulationSteps = Math.max(1, accumulationSteps);
+        this.workload = workload == null || workload.isBlank() ? "unspecified" : workload;
+    }
+
+    /** Effective batch = micro-batch * accumulation (reported; peak GPU scratch is per sequence). */
+    public int effectiveBatchSize() {
+        return Math.max(1, batchSize) * Math.max(1, accumulationSteps);
     }
 
     public static TrainingMemoryRequest from(ForgeJob.ModelConfig m, ForgeJob.TrainingConfig t) {
@@ -37,6 +53,7 @@ public final class TrainingMemoryRequest {
                 m != null ? m.getDff() : 0,
                 m != null ? m.getMaxSeqLen() : 0,
                 t != null ? Math.max(1, t.getBatchSize()) : 0,
-                t != null ? 1 : 1);
+                1,
+                "legacy-forge-job");
     }
 }

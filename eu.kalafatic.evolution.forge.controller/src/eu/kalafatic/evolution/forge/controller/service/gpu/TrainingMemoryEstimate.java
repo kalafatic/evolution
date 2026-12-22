@@ -29,4 +29,20 @@ public final class TrainingMemoryEstimate {
     public static TrainingMemoryEstimate failed(String reason) {
         return new TrainingMemoryEstimate(0L, Collections.emptyMap(), 0.0, false, reason);
     }
+
+    /** Stable component breakdown for logs/reports (weights, gradients, optimizer, ...). */
+    public String breakdownString() {
+        if (components.isEmpty()) {
+            return "unavailable";
+        }
+        StringBuilder sb = new StringBuilder();
+        boolean first = true;
+        for (java.util.Map.Entry<String, Long> e : components.entrySet()) {
+            if (!first) sb.append(", ");
+            first = false;
+            sb.append(e.getKey()).append('=').append(e.getValue());
+        }
+        sb.append(", total=").append(requiredBytes);
+        return sb.toString();
+    }
 }

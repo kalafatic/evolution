@@ -20,4 +20,12 @@ public final class GpuProcessInfo {
         this.looksLikeOllama = looksLikeOllama;
         this.looksLikeEnr = looksLikeEnr;
     }
+
+    /** Compact process description for admission/lifecycle diagnostics. */
+    public String summary() {
+        return pid + ":" + name + ":"
+                + (usedMemoryBytes >= 0 ? (usedMemoryBytes / (1024L * 1024L)) + "MiB" : "unknown")
+                + (looksLikeOllama ? "{ollama}" : "")
+                + (looksLikeEnr ? "{enr}" : "");
+    }
 }

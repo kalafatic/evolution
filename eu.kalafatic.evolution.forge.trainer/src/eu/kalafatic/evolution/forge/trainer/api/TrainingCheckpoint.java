@@ -27,6 +27,8 @@ public class TrainingCheckpoint implements Serializable {
     private static final String CHECKPOINT_TRAILER_TAG = "EVO_CHK_TOK";
     private static final String CONTROLLER_TRAILER_TAG = "EVO_CHK_CTRL";
     private static final int CONTROLLER_FORMAT_VERSION = 1;
+    private static final String RESUME_TRAILER_TAG = "EVO_CHK_RESUME";
+    private static final int RESUME_FORMAT_VERSION = 1;
 
     private String runId;
     private String modelName;
@@ -82,6 +84,29 @@ public class TrainingCheckpoint implements Serializable {
     private int controllerRecoveryCount = 0;
     private int controllerBestEpoch = -1;
     private double controllerBestLoss = Double.POSITIVE_INFINITY;
+
+    // ------------------------------------------------------------------
+    // Complete training execution state (resume trailer; absent in legacy files)
+    // ------------------------------------------------------------------
+    /** Learning-rate schedule horizon (total optimizer steps). -1 = not captured (legacy). */
+    private int schedulerTotalSteps = -1;
+    /** Warmup steps used by the schedule (0 for streaming schedule). */
+    private int schedulerWarmupSteps = 0;
+    /** Planned total processed tokens for telemetry/ETA, -1 = unknown. */
+    private long plannedTotalTokens = -1L;
+    /** Cumulative per-epoch training loss history (preserved across resume). */
+    private List<Double> lossHistory = new ArrayList<>();
+    /** Best-validation weights captured by the controller, if any. */
+    private float[] bestValidationWeights;
+    /** Mid-epoch interruption state: 0-based epoch index, -1 when not mid-epoch. */
+    private int partialEpochIndex = -1;
+    /** Number of source samples/windows already consumed in the partial epoch. */
+    private long partialSamplesConsumed = 0L;
+    /** Batch/window index already completed in the partial epoch (CPU batch path). */
+    private int partialBatchIndex = 0;
+    /** Accumulated valid loss tokens and raw loss sum already processed in the partial epoch. */
+    private double partialEpochValidTokens = 0.0;
+    private double partialEpochLossSum = 0.0;
 
     public TrainingCheckpoint() {
         this.timestamp = System.currentTimeMillis();
@@ -155,16 +180,14 @@ public class TrainingCheckpoint implements Serializable {
             String varianceKey = (optimizerV != null && canonicalKey != null && optimizerV.containsKey(canonicalKey))
                     ? canonicalKey : "p_" + i;
 
-            if (optimizerM != null && optimizerM.containsKey(momentKey)) {
-                chk.adamWMoments.add(optimizerM.get(momentKey).clone());
-            } else {
-                chk.adamWMoments.add(new float[p.getData().length]);
-            }
-            if (optimizerV != null && optimizerV.containsKey(varianceKey)) {
-                chk.adamWVariances.add(optimizerV.get(varianceKey).clone());
-            } else {
-                chk.adamWVariances.add(new float[p.getData().length]);
-            }
+            float[] savedM = optimizerM != null ? optimizerM.get(momentKey) : null;
+            float[] savedV = optimizerV != null ? optimizerV.get(varianceKey) : null;
+            // Ignore partial/legacy caller maps whose vector length does not match the
+            // parameter tensor; store exact-length zero moments instead of a corrupt state.
+            chk.adamWMoments.add(savedM != null && savedM.length == p.getData().length
+                    ? savedM.clone() : new float[p.getData().length]);
+            chk.adamWVariances.add(savedV != null && savedV.length == p.getData().length
+                    ? savedV.clone() : new float[p.getData().length]);
         }
 
         if (vocab != null) {
@@ -243,6 +266,39 @@ public class TrainingCheckpoint implements Serializable {
             throw new IllegalStateException(String.format(
                     "Checkpoint parameter count mismatch: saved %d tensors, target model has %d tensors",
                     modelWeights.size(), targetModel.parameters().size()));
+        }
+        if (adamWMoments.size() != modelWeights.size() || adamWVariances.size() != modelWeights.size()) {
+            throw new IllegalStateException(String.format(
+                    "Incomplete checkpoint: optimizer state tensor count mismatch (weights=%d, m=%d, v=%d)",
+                    modelWeights.size(), adamWMoments.size(), adamWVariances.size()));
+        }
+        for (int i = 0; i < modelWeights.size(); i++) {
+            if (adamWMoments.get(i).length != modelWeights.get(i).length
+                    || adamWVariances.get(i).length != modelWeights.get(i).length) {
+                throw new IllegalStateException("Incomplete checkpoint: optimizer moment length mismatch at tensor " + i);
+            }
+        }
+    }
+
+    /**
+     * Extended resume compatibility validation: architecture + optimizer state, plus optional
+     * dataset fingerprint and tokenizer identity binding. Empty/unknown values are treated as
+     * legacy-unbound; non-empty mismatches fail explicitly.
+     */
+    public void validateCompatibility(EvoLlmModel targetModel, String expectedDatasetFingerprint,
+                                      Map<String, Integer> expectedTokenizerVocab) {
+        validateCompatibility(targetModel);
+        if (expectedDatasetFingerprint != null && !expectedDatasetFingerprint.isBlank()
+                && datasetFingerprint != null && !datasetFingerprint.isBlank()
+                && !expectedDatasetFingerprint.equals(datasetFingerprint)) {
+            throw new IllegalStateException("Incompatible checkpoint dataset fingerprint: expected "
+                    + expectedDatasetFingerprint + ", saved " + datasetFingerprint);
+        }
+        if (expectedTokenizerVocab != null && !expectedTokenizerVocab.isEmpty()
+                && tokenizerVocab != null && !tokenizerVocab.isEmpty()
+                && !tokenizerVocab.equals(expectedTokenizerVocab)) {
+            throw new IllegalStateException("Incompatible checkpoint tokenizer vocabulary: saved "
+                    + tokenizerVocab.size() + " entries, expected " + expectedTokenizerVocab.size() + " entries");
         }
     }
 
@@ -327,6 +383,26 @@ public class TrainingCheckpoint implements Serializable {
                 dos.writeInt(controllerBestEpoch);
                 dos.writeDouble(controllerBestLoss);
             }
+
+            // Third extension trailer: complete execution/schedule/resume state. Written after
+            // the controller trailer so legacy readers still load everything before it.
+            dos.writeUTF(RESUME_TRAILER_TAG);
+            dos.writeInt(RESUME_FORMAT_VERSION);
+            dos.writeInt(schedulerTotalSteps);
+            dos.writeInt(schedulerWarmupSteps);
+            dos.writeLong(plannedTotalTokens);
+            dos.writeInt(lossHistory.size());
+            for (Double v : lossHistory) dos.writeDouble(v != null ? v : Double.NaN);
+            dos.writeBoolean(bestValidationWeights != null);
+            if (bestValidationWeights != null) {
+                dos.writeInt(bestValidationWeights.length);
+                for (float v : bestValidationWeights) dos.writeFloat(v);
+            }
+            dos.writeInt(partialEpochIndex);
+            dos.writeLong(partialSamplesConsumed);
+            dos.writeInt(partialBatchIndex);
+            dos.writeDouble(partialEpochValidTokens);
+            dos.writeDouble(partialEpochLossSum);
 
             dos.flush();
         }
@@ -442,6 +518,34 @@ public class TrainingCheckpoint implements Serializable {
                 // legacy checkpoint without controller trailer
             }
 
+            // Optional third trailer: complete scheduler/loss/resume state.
+            try {
+                String resumeTag = dis.readUTF();
+                if (RESUME_TRAILER_TAG.equals(resumeTag)) {
+                    int fmt = dis.readInt();
+                    if (fmt == RESUME_FORMAT_VERSION) {
+                        chk.schedulerTotalSteps = dis.readInt();
+                        chk.schedulerWarmupSteps = dis.readInt();
+                        chk.plannedTotalTokens = dis.readLong();
+                        int historySize = dis.readInt();
+                        chk.lossHistory = new ArrayList<>(Math.max(0, historySize));
+                        for (int i = 0; i < historySize; i++) chk.lossHistory.add(dis.readDouble());
+                        if (dis.readBoolean()) {
+                            int len = dis.readInt();
+                            chk.bestValidationWeights = new float[len];
+                            for (int i = 0; i < len; i++) chk.bestValidationWeights[i] = dis.readFloat();
+                        }
+                        chk.partialEpochIndex = dis.readInt();
+                        chk.partialSamplesConsumed = dis.readLong();
+                        chk.partialBatchIndex = dis.readInt();
+                        chk.partialEpochValidTokens = dis.readDouble();
+                        chk.partialEpochLossSum = dis.readDouble();
+                    }
+                }
+            } catch (EOFException legacyFormat) {
+                // legacy checkpoint without complete resume trailer
+            }
+
             return chk;
         }
     }
@@ -459,6 +563,56 @@ public class TrainingCheckpoint implements Serializable {
     public long getTimestamp() { return timestamp; }
     public long getProcessedTokens() { return processedTokens; }
     public void setProcessedTokens(long processedTokens) { this.processedTokens = processedTokens > 0 ? processedTokens : 0L; }
+
+    // ---- Complete execution-state accessors ----
+    public void setSchedulerState(int totalSteps, int warmupSteps, long plannedTokens) {
+        this.schedulerTotalSteps = totalSteps;
+        this.schedulerWarmupSteps = Math.max(0, warmupSteps);
+        this.plannedTotalTokens = plannedTokens;
+    }
+    public boolean hasSchedulerState() { return schedulerTotalSteps >= 0; }
+    public int getSchedulerTotalSteps() { return schedulerTotalSteps; }
+    public int getSchedulerWarmupSteps() { return schedulerWarmupSteps; }
+    public long getPlannedTotalTokens() { return plannedTotalTokens; }
+
+    public void setLossHistory(List<Double> history) {
+        this.lossHistory = new ArrayList<>();
+        if (history != null) {
+            for (Double v : history) if (v != null && Double.isFinite(v)) this.lossHistory.add(v);
+        }
+    }
+    public List<Double> getLossHistory() { return new ArrayList<>(lossHistory); }
+    public boolean hasLossHistory() { return !lossHistory.isEmpty(); }
+
+    public void setBestValidationWeights(float[] weights) {
+        this.bestValidationWeights = weights != null ? weights.clone() : null;
+    }
+    public boolean hasBestValidationWeights() { return bestValidationWeights != null; }
+    public float[] getBestValidationWeights() {
+        return bestValidationWeights != null ? bestValidationWeights.clone() : null;
+    }
+
+    public void setPartialEpochState(int epochIndex, long samplesConsumed, int batchIndex,
+                                     double validTokens, double lossSum) {
+        this.partialEpochIndex = epochIndex;
+        this.partialSamplesConsumed = Math.max(0L, samplesConsumed);
+        this.partialBatchIndex = Math.max(0, batchIndex);
+        this.partialEpochValidTokens = validTokens;
+        this.partialEpochLossSum = lossSum;
+    }
+    public void clearPartialEpochState() {
+        this.partialEpochIndex = -1;
+        this.partialSamplesConsumed = 0L;
+        this.partialBatchIndex = 0;
+        this.partialEpochValidTokens = 0.0;
+        this.partialEpochLossSum = 0.0;
+    }
+    public boolean hasPartialEpochState() { return partialEpochIndex >= 0; }
+    public int getPartialEpochIndex() { return partialEpochIndex; }
+    public long getPartialSamplesConsumed() { return partialSamplesConsumed; }
+    public int getPartialBatchIndex() { return partialBatchIndex; }
+    public double getPartialEpochValidTokens() { return partialEpochValidTokens; }
+    public double getPartialEpochLossSum() { return partialEpochLossSum; }
 
     public int getVocabSize() { return vocabSize; }
     public int getDModel() { return dModel; }

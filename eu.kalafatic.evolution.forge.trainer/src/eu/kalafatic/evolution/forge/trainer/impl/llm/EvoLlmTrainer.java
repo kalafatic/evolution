@@ -169,6 +169,19 @@ public class EvoLlmTrainer {
     private TrainingCheckpoint resumeCheckpoint = null;
     private EmbeddedAdamW activeOptimizer = null;
     private int lastCompletedEpochs = 0;
+    private String expectedDatasetFingerprint;
+    private java.util.Map<String, Integer> expectedTokenizerVocab;
+
+    // Complete execution-state snapshots persisted by the checkpoint resume trailer.
+    private int lastConfiguredTotalSteps = -1;
+    private int lastConfiguredWarmupSteps = 0;
+    private long lastPlannedTokens = -1L;
+    private boolean partialEpochActive = false;
+    private int partialEpochIndex = -1;
+    private int partialNextBatchIndex = 0;
+    private long partialSamplesConsumed = 0L;
+    private double partialEpochLossSum = 0.0;
+    private long partialEpochValidTokens = 0L;
 
     // Best-validation checkpoint tracking: retains a snapshot of the model weights
     // at the epoch with the lowest validation loss so the caller can select the
@@ -212,6 +225,12 @@ public class EvoLlmTrainer {
 
     public void setResumeCheckpoint(TrainingCheckpoint checkpoint) {
         this.resumeCheckpoint = checkpoint;
+    }
+
+    /** Binds resume validation to a dataset fingerprint and tokenizer vocabulary. */
+    public void setResumeIdentity(String datasetFingerprint, java.util.Map<String, Integer> tokenizerVocab) {
+        this.expectedDatasetFingerprint = datasetFingerprint;
+        this.expectedTokenizerVocab = tokenizerVocab != null ? new java.util.HashMap<>(tokenizerVocab) : null;
     }
 
     // Optional training termination criteria. Disabled by default so that plain
@@ -407,6 +426,27 @@ public class EvoLlmTrainer {
         // Persist the shared controller's accumulated decision state for deterministic
         // continuation (stagnation/overfit counters, LR multiplier, best criterion, etc.).
         chk.setControllerState(activeController);
+        if (lastConfiguredTotalSteps >= 0) {
+            chk.setSchedulerState(lastConfiguredTotalSteps, lastConfiguredWarmupSteps, lastPlannedTokens);
+        }
+        chk.setLossHistory(lossHistory);
+        if (bestCheckpointWeights != null) {
+            int total = 0;
+            for (float[] w : bestCheckpointWeights) total += w.length;
+            float[] flatBest = new float[total];
+            int pos = 0;
+            for (float[] w : bestCheckpointWeights) {
+                System.arraycopy(w, 0, flatBest, pos, w.length);
+                pos += w.length;
+            }
+            chk.setBestValidationWeights(flatBest);
+        }
+        if (partialEpochActive && partialEpochIndex >= 0) {
+            chk.setPartialEpochState(partialEpochIndex, partialSamplesConsumed, partialNextBatchIndex,
+                    partialEpochValidTokens, partialEpochLossSum);
+        } else {
+            chk.clearPartialEpochState();
+        }
         return chk;
     }
 
@@ -426,6 +466,25 @@ public class EvoLlmTrainer {
             names.add(name);
         }
         return names;
+    }
+
+    private void restorePersistedBestWeights(TrainingCheckpoint chk) {
+        if (chk == null || !chk.hasBestValidationWeights()) return;
+        float[] flat = chk.getBestValidationWeights();
+        List<Tensor> params = model.parameters();
+        int total = 0;
+        for (Tensor p : params) total += p.getData().length;
+        if (flat == null || flat.length != total) return;
+        List<float[]> restored = new ArrayList<>(params.size());
+        int pos = 0;
+        for (Tensor p : params) {
+            int len = p.getData().length;
+            float[] w = new float[len];
+            System.arraycopy(flat, pos, w, 0, len);
+            restored.add(w);
+            pos += len;
+        }
+        this.bestCheckpointWeights = restored;
     }
 
     /**
@@ -467,8 +526,21 @@ public class EvoLlmTrainer {
 
         int startEpoch = 0;
         int completedStepsPrior = 0;
+        int resumePartialEpoch = -1;
+        long resumePartialSamples = 0L;
+        long resumePartialValidTokens = 0L;
+        double resumePartialLoss = 0.0;
+        lastConfiguredTotalSteps = -1;
+        lastConfiguredWarmupSteps = 0;
+        lastPlannedTokens = -1L;
+        partialEpochActive = false;
+        partialEpochIndex = -1;
+        partialNextBatchIndex = 0;
+        partialSamplesConsumed = 0L;
+        partialEpochLossSum = 0.0;
+        partialEpochValidTokens = 0L;
         if (resumeCheckpoint != null) {
-            resumeCheckpoint.validateCompatibility(model);
+            resumeCheckpoint.validateCompatibility(model, expectedDatasetFingerprint, expectedTokenizerVocab);
             Map<String, float[]> restoredM = new HashMap<>();
             Map<String, float[]> restoredV = new HashMap<>();
             resumeCheckpoint.restoreInto(model, restoredM, restoredV);
@@ -476,10 +548,25 @@ public class EvoLlmTrainer {
                     restoredM, restoredV, (int) resumeCheckpoint.getTotalOptimizerSteps());
             startEpoch = resumeCheckpoint.getCompletedEpochs();
             completedStepsPrior = (int) resumeCheckpoint.getTotalOptimizerSteps();
-            lossHistory.add((double) resumeCheckpoint.getLastTrainLoss());
+            if (resumeCheckpoint.hasLossHistory()) {
+                lossHistory.clear();
+                lossHistory.addAll(resumeCheckpoint.getLossHistory());
+            } else {
+                if (resumeCheckpoint.getCompletedEpochs() > 0) lossHistory.add((double) resumeCheckpoint.getLastTrainLoss());
+            }
+            if (resumeCheckpoint.hasPartialEpochState()
+                    && resumeCheckpoint.getPartialEpochIndex() >= startEpoch) {
+                resumePartialEpoch = resumeCheckpoint.getPartialEpochIndex();
+                resumePartialSamples = resumeCheckpoint.getPartialSamplesConsumed();
+                resumePartialValidTokens = (long) resumeCheckpoint.getPartialEpochValidTokens();
+                resumePartialLoss = resumeCheckpoint.getPartialEpochLossSum();
+                startEpoch = resumePartialEpoch;
+            }
+            restorePersistedBestWeights(resumeCheckpoint);
         } else {
             lossHistory.clear();
         }
+        optimizerStepsExecuted = completedStepsPrior;
 
         int effectiveStartEpoch = Math.max(startEpoch, lastCompletedEpochs);
         if (effectiveStartEpoch >= epochs) {
@@ -522,9 +609,17 @@ public class EvoLlmTrainer {
         // Streaming sources cannot report an up-front horizon. Calibrate the schedule after
         // the first epoch (steps/epoch * epochs) instead of using the degenerate
         // computeScheduledLr(step, step, 0) form, which pinned every optimizer step to
-        // minLr and never used the configured initial learning rate.
+        // minLr and never used the configured initial learning rate. A resumed run restores
+        // the exact horizon persisted in the checkpoint (never recalibrates it).
         int streamingTotalSteps = 0;
         long streamingTotalTokens = 0L;
+        if (resumeCheckpoint != null && resumeCheckpoint.hasSchedulerState()) {
+            streamingTotalSteps = Math.max(0, resumeCheckpoint.getSchedulerTotalSteps());
+            streamingTotalTokens = Math.max(0L, resumeCheckpoint.getPlannedTotalTokens());
+            lastConfiguredTotalSteps = streamingTotalSteps;
+            lastConfiguredWarmupSteps = 0;
+            lastPlannedTokens = streamingTotalTokens;
+        }
         long epochStartTokens = lastProcessedTokens;
         streamSpeedAnchorTimeMs = System.currentTimeMillis();
         streamSpeedAnchorTokens = lastProcessedTokens;
@@ -548,6 +643,24 @@ public class EvoLlmTrainer {
                 boolean epochHadData = false;
                 boolean epochStoppedEarly = false;
                 long epochStartTime = System.currentTimeMillis();
+                long samplesConsumedThisEpoch = 0L;
+                partialEpochActive = true;
+                partialEpochIndex = epoch;
+                partialNextBatchIndex = 0;
+                partialSamplesConsumed = 0L;
+                partialEpochLossSum = 0.0;
+                partialEpochValidTokens = 0L;
+
+                if (epoch == resumePartialEpoch) {
+                    long toSkip = Math.min(resumePartialSamples, Long.MAX_VALUE);
+                    while (toSkip > 0 && it.hasNext()) { it.next(); toSkip--; }
+                    epochAcc[0] = (double) resumePartialValidTokens;
+                    epochAcc[1] = resumePartialLoss;
+                    partialSamplesConsumed = resumePartialSamples;
+                    partialEpochValidTokens = resumePartialValidTokens;
+                    partialEpochLossSum = resumePartialLoss;
+                    resumePartialEpoch = -1;
+                }
 
                 while (it.hasNext()) {
                     if (Thread.currentThread().isInterrupted() || abortRequested || pauseRequested || stopRequested) {
@@ -557,6 +670,9 @@ public class EvoLlmTrainer {
                         break;
                     }
                     TrainingSample s = it.next();
+                    samplesConsumedThisEpoch++;
+                    partialEpochValidTokens = (long) epochAcc[0];
+                    partialEpochLossSum = epochAcc[1];
                     if (s == null || s.inputIds == null || s.inputIds.length == 0) {
                         continue;
                     }
@@ -568,6 +684,9 @@ public class EvoLlmTrainer {
                         if (window.size() == accumulationSteps) {
                             optStep = processStreamWindow(window, optStep, controller, paramGroups,
                                     optimizer, epochAcc, streamingTotalSteps);
+                            partialSamplesConsumed = samplesConsumedThisEpoch;
+                            partialEpochValidTokens = (long) epochAcc[0];
+                            partialEpochLossSum = epochAcc[1];
                             window.clear();
                             double streamRemainingSec = updateStreamingSpeed(optStep, streamingTotalSteps, streamingTotalTokens);
                             notifyStreamMetrics(epoch, epochs, optStep, epochAcc, streamingTotalSteps, streamingTotalTokens,
@@ -576,6 +695,9 @@ public class EvoLlmTrainer {
                     }
                 }
 
+                if (epochStoppedEarly) {
+                    break;
+                }
                 // Final partial micro-batch.
                 if (!microBuffer.isEmpty()) {
                     window.add(buildBatches(new ArrayList<>(microBuffer), microBatchSize).get(0));
@@ -585,6 +707,9 @@ public class EvoLlmTrainer {
                 if (!window.isEmpty()) {
                     optStep = processStreamWindow(window, optStep, controller, paramGroups,
                             optimizer, epochAcc, streamingTotalSteps);
+                    partialSamplesConsumed = samplesConsumedThisEpoch;
+                    partialEpochValidTokens = (long) epochAcc[0];
+                    partialEpochLossSum = epochAcc[1];
                     window.clear();
                     double streamRemainingSec = updateStreamingSpeed(optStep, streamingTotalSteps, streamingTotalTokens);
                     notifyStreamMetrics(epoch, epochs, optStep, epochAcc, streamingTotalSteps, streamingTotalTokens,
@@ -606,6 +731,9 @@ public class EvoLlmTrainer {
                     if (tokensThisEpoch > 0) {
                         streamingTotalTokens = lastProcessedTokens + tokensThisEpoch * remainingEpochs;
                     }
+                    lastConfiguredTotalSteps = streamingTotalSteps;
+                    lastConfiguredWarmupSteps = 0;
+                    lastPlannedTokens = streamingTotalTokens;
                     epochStartTokens = lastProcessedTokens;
                 }
                 long epochValidTokens = (long) epochAcc[0];
@@ -630,6 +758,12 @@ public class EvoLlmTrainer {
                 lastLoss = avgTrainLoss;
                 completedEpochs = epoch + 1;
                 trained = true;
+                partialEpochActive = false;
+                partialEpochIndex = -1;
+                partialSamplesConsumed = 0L;
+                partialNextBatchIndex = 0;
+                partialEpochLossSum = 0.0;
+                partialEpochValidTokens = 0L;
 
                 double avgValLoss = evaluateValidation(valSource);
                 lastValLoss = avgValLoss;
@@ -861,17 +995,48 @@ public class EvoLlmTrainer {
 
         int startEpoch = 0;
         int completedStepsPrior = 0;
+        int resumePartialEpoch = -1;
+        int resumePartialBatchIndex = 0;
+        double resumePartialLoss = 0.0;
+        long resumePartialValidTokens = 0L;
+        lastConfiguredTotalSteps = -1;
+        lastConfiguredWarmupSteps = 0;
+        lastPlannedTokens = -1L;
+        partialEpochActive = false;
+        partialEpochIndex = -1;
+        partialNextBatchIndex = 0;
+        partialSamplesConsumed = 0L;
+        partialEpochLossSum = 0.0;
+        partialEpochValidTokens = 0L;
 
         // Check if resuming from checkpoint
         if (resumeCheckpoint != null) {
-            resumeCheckpoint.validateCompatibility(model);
+            resumeCheckpoint.validateCompatibility(model, expectedDatasetFingerprint, expectedTokenizerVocab);
             Map<String, float[]> restoredM = new HashMap<>();
             Map<String, float[]> restoredV = new HashMap<>();
             resumeCheckpoint.restoreInto(model, restoredM, restoredV);
             optimizer.loadState(model.parameters(), canonicalParameterNames(model.parameters()), restoredM, restoredV, (int) resumeCheckpoint.getTotalOptimizerSteps());
             startEpoch = resumeCheckpoint.getCompletedEpochs();
             completedStepsPrior = (int) resumeCheckpoint.getTotalOptimizerSteps();
-            lossHistory.add((double) resumeCheckpoint.getLastTrainLoss());
+            if (resumeCheckpoint.hasLossHistory()) {
+                lossHistory.clear();
+                lossHistory.addAll(resumeCheckpoint.getLossHistory());
+            } else {
+                if (resumeCheckpoint.getCompletedEpochs() > 0) lossHistory.add((double) resumeCheckpoint.getLastTrainLoss());
+            }
+            if (resumeCheckpoint.hasPartialEpochState()
+                    && resumeCheckpoint.getPartialEpochIndex() >= startEpoch) {
+                resumePartialEpoch = resumeCheckpoint.getPartialEpochIndex();
+                resumePartialBatchIndex = resumeCheckpoint.getPartialBatchIndex();
+                resumePartialLoss = resumeCheckpoint.getPartialEpochLossSum();
+                resumePartialValidTokens = (long) resumeCheckpoint.getPartialEpochValidTokens();
+                startEpoch = resumePartialEpoch;
+            }
+            if (resumeCheckpoint.hasSchedulerState()) {
+                lastConfiguredTotalSteps = Math.max(0, resumeCheckpoint.getSchedulerTotalSteps());
+                lastConfiguredWarmupSteps = Math.max(0, resumeCheckpoint.getSchedulerWarmupSteps());
+                lastPlannedTokens = resumeCheckpoint.getPlannedTotalTokens();
+            }
             System.out.printf("[EVO Trainer] Resuming from checkpoint: starting epoch %d/%d (completed prior: %d, steps: %d)%n",
                     startEpoch + 1, epochs, startEpoch, completedStepsPrior);
         } else {
@@ -891,7 +1056,7 @@ public class EvoLlmTrainer {
         forwardNanosTotal = 0L;
         backwardNanosTotal = 0L;
         optimizerNanosTotal = 0L;
-        optimizerStepsExecuted = 0L;
+        optimizerStepsExecuted = resumeCheckpoint != null ? completedStepsPrior : 0L;
         skippedWindows = 0L;
         skippedWindowReasons.clear();
         result.getMetadata().put("executionDevice", actualDevice);
@@ -927,6 +1092,10 @@ public class EvoLlmTrainer {
         List<TrainingBatch> initialBatches = buildBatches(trainSamples, microBatchSize);
         int stepsPerEpoch = Math.max(1, (initialBatches.size() + accumulationSteps - 1) / accumulationSteps);
         int totalOptimizationSteps = epochs * stepsPerEpoch;
+        if (resumeCheckpoint != null && resumeCheckpoint.hasSchedulerState()
+                && resumeCheckpoint.getSchedulerTotalSteps() > 0) {
+            totalOptimizationSteps = resumeCheckpoint.getSchedulerTotalSteps();
+        }
         result.setPlannedSteps(totalOptimizationSteps);
 
         long epochTokenCount = 0;
@@ -964,11 +1133,23 @@ public class EvoLlmTrainer {
         int warmupSteps = configuredWarmupSteps > 0
                 ? configuredWarmupSteps
                 : Math.max(1, (int) (totalOptimizationSteps * 0.03f));
+        if (resumeCheckpoint != null && resumeCheckpoint.hasSchedulerState()
+                && resumeCheckpoint.getSchedulerTotalSteps() > 0) {
+            warmupSteps = Math.max(0, resumeCheckpoint.getSchedulerWarmupSteps());
+        }
+        lastConfiguredTotalSteps = totalOptimizationSteps;
+        lastConfiguredWarmupSteps = warmupSteps;
+        lastPlannedTokens = totalTokensToTrain;
 
-        // Each train() invocation tracks its own best-validation checkpoint.
+        // Each train() invocation tracks its own best-validation checkpoint. On resume,
+        // restore the persisted best-validation weights instead of discarding them.
         bestValLoss = Double.POSITIVE_INFINITY;
         bestEpoch = -1;
-        bestCheckpointWeights = null;
+        if (resumeCheckpoint == null) {
+            bestCheckpointWeights = null;
+        } else {
+            restorePersistedBestWeights(resumeCheckpoint);
+        }
 
         // Divergence detection state (best train-loss reference + sudden-spike reference).
         double bestTrainLoss = Double.POSITIVE_INFINITY;
@@ -1027,11 +1208,30 @@ public class EvoLlmTrainer {
 
                 double epochTotalLoss = 0.0;
                 long epochValidTokens = 0;
+                int batchStartIndex = 0;
+                partialEpochActive = true;
+                partialEpochIndex = epoch;
+                partialNextBatchIndex = 0;
+                partialSamplesConsumed = 0L;
+                partialEpochLossSum = 0.0;
+                partialEpochValidTokens = 0L;
+                if (epoch == resumePartialEpoch) {
+                    batchStartIndex = Math.min(resumePartialBatchIndex, batches.size());
+                    epochTotalLoss = resumePartialLoss;
+                    epochValidTokens = resumePartialValidTokens;
+                    partialNextBatchIndex = batchStartIndex;
+                    partialEpochLossSum = epochTotalLoss;
+                    partialEpochValidTokens = epochValidTokens;
+                    resumePartialEpoch = -1;
+                }
                 long epochStartTime = System.currentTimeMillis();
 
                 boolean epochStoppedEarly = false;
 
-                for (int bIdx = 0; bIdx < batches.size(); bIdx += accumulationSteps) {
+                for (int bIdx = batchStartIndex; bIdx < batches.size(); bIdx += accumulationSteps) {
+                    partialNextBatchIndex = bIdx;
+                    partialEpochLossSum = epochTotalLoss;
+                    partialEpochValidTokens = epochValidTokens;
                     if (Thread.currentThread().isInterrupted()) {
                         System.out.printf("[EVO Trainer] Thread interrupted during epoch %d.%n", epoch + 1);
                         result.setTerminationStatus(TrainingTerminationStatus.TRAINING_INTERRUPTED);
@@ -1094,6 +1294,7 @@ public class EvoLlmTrainer {
                         for (ProgressListener listener : progressListeners) {
                             listener.onSkippedBatch(skippedWindows, reason);
                         }
+                        partialNextBatchIndex = Math.min(bIdx + accumulationSteps, batches.size());
                         continue;
                     }
 
@@ -1141,6 +1342,9 @@ public class EvoLlmTrainer {
 
                     totalProcessedTokens += windowValidTokens;
                     lastProcessedTokens = totalProcessedTokens;
+                    partialNextBatchIndex = Math.min(bIdx + accumulationSteps, batches.size());
+                    partialEpochLossSum = epochTotalLoss;
+                    partialEpochValidTokens = epochValidTokens;
 
                     long now = System.currentTimeMillis();
                     long durationMs = now - lastMeasurementTime;
@@ -1242,6 +1446,12 @@ public class EvoLlmTrainer {
                 if (lossHistory.size() > MAX_LOSS_HISTORY) {
                     lossHistory.remove(0);
                 }
+                partialEpochActive = false;
+                partialEpochIndex = -1;
+                partialNextBatchIndex = 0;
+                partialSamplesConsumed = 0L;
+                partialEpochLossSum = 0.0;
+                partialEpochValidTokens = 0L;
                 model.getTrainingState().setEpoch(epoch + 1);
                 model.getTrainingState().setStep(optStep);
                 model.getTrainingState().setLastLoss((float) avgTrainLoss);

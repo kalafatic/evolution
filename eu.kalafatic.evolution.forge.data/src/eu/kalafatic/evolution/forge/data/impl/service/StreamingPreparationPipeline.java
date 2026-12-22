@@ -114,6 +114,7 @@ public final class StreamingPreparationPipeline {
         options.semanticConfig = context.getSemanticSimilarityConfig();
         options.semanticProvider = context.getSemanticEmbeddingProvider();
 
+        context.resetSourceAccounting();
         try (StreamingPreparationSession session = new StreamingPreparationSession(work, context, options)) {
             int sourceIndex = 0;
             for (DatasetItem item : checkedItems) {
@@ -147,6 +148,8 @@ public final class StreamingPreparationPipeline {
                 long[] sourceRecords = new long[]{0};
                 String detectedFormat = formatFromAdapter(adapter, item);
                 boolean sourceFailed = false;
+                long skippedBefore = context.getSourceSkippedRecordCount();
+                long emptyBefore = context.getEmptySourceLineCount();
                 long stageStart = System.nanoTime();
                 try (BufferedWriter srcOut = new BufferedWriter(new OutputStreamWriter(
                         new BufferedOutputStream(new FileOutputStream(sourceSpool)), StandardCharsets.UTF_8))) {
@@ -179,6 +182,13 @@ public final class StreamingPreparationPipeline {
                     result.getFailedSources().add(item.getPath());
                     result.getErrors().add("Adapter error on " + item.getPath() + ": " + ex.getMessage());
                 }
+                long skippedDelta = context.getSourceSkippedRecordCount() - skippedBefore;
+                long emptyDelta = context.getEmptySourceLineCount() - emptyBefore;
+                session.noteAdapterSkipped(skippedDelta, emptyDelta);
+                if (skippedDelta > 0) {
+                    log(context, String.format("[FORGE-ADAPTER] source=%s skippedRecords=%d emptyLines=%d (see sourceAccounting)",
+                            item.getPath(), skippedDelta, emptyDelta));
+                }
                 long stagingNs = System.nanoTime() - stageStart;
                 long sourceSpoolBytes = sourceSpool.isFile() ? sourceSpool.length() : 0L;
 
@@ -208,6 +218,7 @@ public final class StreamingPreparationPipeline {
                                 }
                                 session.addParseTime(System.nanoTime() - parseStart);
                                 StreamingPreparationSession.IngestResult ir = session.ingest(sample, null, null, null);
+                                recordIngestOutcome(context, sample, ir);
                                 if (ir == StreamingPreparationSession.IngestResult.CANCELLED) {
                                     cancelled = true;
                                     break;
@@ -247,6 +258,9 @@ public final class StreamingPreparationPipeline {
             result.setRecordsRejected(session.rejectedCount());
             result.setDuplicateCount(session.duplicateCount());
             result.setDuplicateBytes(session.duplicateBytes());
+            result.setSourceAccounting(context.getSourceAccountingJson());
+            List<String> accountingWarnings = collectSourceAccountingWarnings(context.getSourceAccountingJson());
+            result.getWarnings().addAll(accountingWarnings);
 
             log(context, String.format("[FORGE-DEDUPE] inputRecords=%d duplicates=%d (exact=%d normalized=%d near=%d) rejected=%d uniqueRecords=%d",
                     session.recordsRead(), session.duplicateCount(), session.exactDuplicates(),
@@ -320,6 +334,56 @@ public final class StreamingPreparationPipeline {
                 result.getWarnings().add("Temporary preparation directory could not be fully cleaned: " + work);
             }
         }
+    }
+
+    private static void recordIngestOutcome(DatasetPreparationContext context, NormalizedSample sample,
+                                            StreamingPreparationSession.IngestResult ir) {
+        if (context == null || sample == null) return;
+        Object sourceObj = sample.getMetadata().get(CanonicalSampleMetadata.SOURCE_PATH);
+        Object lineObj = sample.getMetadata().get("sourceLine");
+        if (sourceObj == null || !(lineObj instanceof Number)) return;
+        long line = ((Number) lineObj).longValue();
+        String outcome;
+        String reason = null;
+        switch (ir) {
+            case ACCEPTED:
+            case ACCEPTED_TARGET_REACHED:
+                outcome = "ACCEPTED"; break;
+            case DUPLICATE_EXACT:
+                outcome = "DUPLICATE_EXACT"; break;
+            case DUPLICATE_NORMALIZED:
+                outcome = "DUPLICATE_NORMALIZED"; break;
+            case DUPLICATE_NEAR:
+                outcome = "DUPLICATE_NEAR"; break;
+            case CLEANER_REJECTED:
+                outcome = "REJECTED"; reason = "cleaner_rejected"; break;
+            case FILTER_REJECTED:
+                outcome = "REJECTED"; reason = "filter_rejected"; break;
+            case QUALITY_REJECTED:
+                outcome = "REJECTED"; reason = "quality_or_partition_rejected"; break;
+            case TARGET_STOPPED:
+                outcome = "TARGET_STOPPED"; reason = "target_byte_limit_reached"; break;
+            case CANCELLED:
+                outcome = "CANCELLED"; break;
+            default:
+                outcome = ir.name();
+        }
+        context.updateSourceLineOutcome(String.valueOf(sourceObj), line, outcome, reason);
+    }
+
+    private static List<String> collectSourceAccountingWarnings(JSONObject accounting) {
+        List<String> warnings = new ArrayList<>();
+        if (accounting == null) return warnings;
+        long skipped = accounting.optLong("totalSkippedRecords", 0L);
+        long empty = accounting.optLong("totalEmptyLines", 0L);
+        if (skipped > 0) {
+            warnings.add("SOURCE_LINES_SKIPPED: " + skipped
+                    + " non-empty physical source line(s) were malformed/unsupported and recorded as rejected");
+        }
+        if (empty > 0) {
+            warnings.add("SOURCE_LINES_EMPTY: " + empty + " blank physical source line(s) were ignored");
+        }
+        return warnings;
     }
 
     private static boolean deleteRecursively(Path root) {

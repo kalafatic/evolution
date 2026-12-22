@@ -98,6 +98,106 @@ public final class GpuTrainingEngine {
                 }
             }
 
+            // Weight-gradient GEMM that ACCUMULATES into C instead of overwriting it.
+            extern "C" __global__ void gemm_acc(const float* A, const float* B, float* C,
+                                                int M, int N, int K, int ta, int tb) {
+                extern __shared__ float smem_acc[];
+                float* As = smem_acc;
+                float* Bs = smem_acc + TILE * TILE;
+                int bx = blockIdx.x, by = blockIdx.y;
+                int tx = threadIdx.x, ty = threadIdx.y;
+                int row = by * TILE + ty;
+                int col = bx * TILE + tx;
+                float acc = 0.0f;
+                for (int t = 0; t < (K + TILE - 1) / TILE; t++) {
+                    int aRow = row;
+                    int aCol = t * TILE + tx;
+                    if (ta) {
+                        int aIdx = aCol * M + aRow;
+                        As[ty * TILE + tx] = (aCol < K && aRow < M) ? A[aIdx] : 0.0f;
+                    } else {
+                        As[ty * TILE + tx] = (aRow < M && aCol < K) ? A[aRow * K + aCol] : 0.0f;
+                    }
+                    int bRow = t * TILE + ty;
+                    int bCol = col;
+                    if (tb) {
+                        int bIdx = bCol * K + bRow;
+                        Bs[ty * TILE + tx] = (bRow < K && bCol < N) ? B[bIdx] : 0.0f;
+                    } else {
+                        Bs[ty * TILE + tx] = (bRow < K && bCol < N) ? B[bRow * N + bCol] : 0.0f;
+                    }
+                    __syncthreads();
+                    for (int k = 0; k < TILE; k++) {
+                        acc += As[ty * TILE + k] * Bs[k * TILE + tx];
+                    }
+                    __syncthreads();
+                }
+                if (row < M && col < N) {
+                    C[row * N + col] += acc;
+                }
+            }
+
+            // SM120/Blackwell exact-architecture tiled GEMM (32x32 tile, 16x16 threads,
+            // 2x2 outputs per thread, padded shared memory to avoid bank conflicts).
+            // Same FP32 accumulation semantics as the generic 16x16 kernel; selected by
+            // the capability-driven ENR kernel registry on SM 12.0 after numerical checks.
+            #define TILE32 32
+            #define LD32 33
+            extern "C" __global__ void gemm_tiled32(const float* A, const float* B, float* C,
+                                                     int M, int N, int K, int ta, int tb) {
+                __shared__ float As[TILE32 * LD32];
+                __shared__ float Bs[TILE32 * LD32];
+                int tx = threadIdx.x;
+                int ty = threadIdx.y;
+                int baseRow = blockIdx.y * TILE32;
+                int baseCol = blockIdx.x * TILE32;
+                int tid = ty * 16 + tx;
+                float acc00 = 0.0f, acc01 = 0.0f, acc10 = 0.0f, acc11 = 0.0f;
+                for (int kt = 0; kt < (K + TILE32 - 1) / TILE32; kt++) {
+                    int kBase = kt * TILE32;
+                    for (int i = 0; i < 4; i++) {
+                        int p = tid + i * 256;
+                        int r = p / TILE32;
+                        int c = p - r * TILE32;
+                        int ar = baseRow + r;
+                        int ac = kBase + c;
+                        float av = 0.0f;
+                        if (ar < M && ac < K) {
+                            av = ta ? A[ac * M + ar] : A[ar * K + ac];
+                        }
+                        As[r * LD32 + c] = av;
+                        int br = kBase + r;
+                        int bc = baseCol + c;
+                        float bv = 0.0f;
+                        if (br < K && bc < N) {
+                            bv = tb ? B[bc * K + br] : B[br * N + bc];
+                        }
+                        Bs[r * LD32 + c] = bv;
+                    }
+                    __syncthreads();
+                    #pragma unroll
+                    for (int k = 0; k < TILE32; k++) {
+                        float a0 = As[(ty * 2) * LD32 + k];
+                        float a1 = As[(ty * 2 + 1) * LD32 + k];
+                        float b0 = Bs[k * LD32 + (tx * 2)];
+                        float b1 = Bs[k * LD32 + (tx * 2 + 1)];
+                        acc00 += a0 * b0;
+                        acc01 += a0 * b1;
+                        acc10 += a1 * b0;
+                        acc11 += a1 * b1;
+                    }
+                    __syncthreads();
+                }
+                int r0 = baseRow + ty * 2;
+                int r1 = r0 + 1;
+                int c0 = baseCol + tx * 2;
+                int c1 = c0 + 1;
+                if (r0 < M && c0 < N) C[r0 * N + c0] = acc00;
+                if (r0 < M && c1 < N) C[r0 * N + c1] = acc01;
+                if (r1 < M && c0 < N) C[r1 * N + c0] = acc10;
+                if (r1 < M && c1 < N) C[r1 * N + c1] = acc11;
+            }
+
             extern "C" __global__ void addv(const float* a, const float* b, float* c, int n) {
                 int i = blockIdx.x * blockDim.x + threadIdx.x;
                 if (i < n) c[i] = a[i] + b[i];
@@ -106,6 +206,11 @@ public final class GpuTrainingEngine {
             extern "C" __global__ void add_into(float* out, const float* add, int n) {
                 int i = blockIdx.x * blockDim.x + threadIdx.x;
                 if (i < n) out[i] += add[i];
+            }
+
+            extern "C" __global__ void copy_f32(const float* src, float* dst, int n) {
+                int i = blockIdx.x * blockDim.x + threadIdx.x;
+                if (i < n) dst[i] = src[i];
             }
 
             extern "C" __global__ void zero(float* a, int n) {
@@ -162,6 +267,62 @@ public final class GpuTrainingEngine {
                     float normX = x[off + i] / rms;
                     float dNorm = dy[off + i] * w[i];
                     dx[off + i] = (dNorm - normX * dot / dim) / rms;
+                }
+            }
+
+            // LayerNorm forward/backward (used by dense models that prefer affine
+            // mean/variance normalization instead of RMSNorm; same layout as rmsnorm).
+            extern "C" __global__ void layernorm_fwd(const float* x, const float* w, const float* b,
+                                                     float* y, int rows, int dim, float eps) {
+                int r = blockIdx.x * blockDim.x + threadIdx.x;
+                if (r >= rows) return;
+                int off = r * dim;
+                float mean = 0.0f;
+                for (int i = 0; i < dim; i++) mean += x[off + i];
+                mean /= (float) dim;
+                float var = 0.0f;
+                for (int i = 0; i < dim; i++) {
+                    float v = x[off + i] - mean;
+                    var += v * v;
+                }
+                float inv = rsqrtf(var / (float) dim + eps);
+                for (int i = 0; i < dim; i++) {
+                    float norm = (x[off + i] - mean) * inv;
+                    float wv = w != 0 ? w[i] : 1.0f;
+                    y[off + i] = norm * wv + (b != 0 ? b[i] : 0.0f);
+                }
+            }
+
+            extern "C" __global__ void layernorm_bwd(const float* x, const float* w, const float* dy,
+                                                     float* dx, float* dw, float* db,
+                                                     int rows, int dim, float eps) {
+                int r = blockIdx.x * blockDim.x + threadIdx.x;
+                if (r >= rows) return;
+                int off = r * dim;
+                float mean = 0.0f;
+                for (int i = 0; i < dim; i++) mean += x[off + i];
+                mean /= (float) dim;
+                float var = 0.0f;
+                for (int i = 0; i < dim; i++) {
+                    float v = x[off + i] - mean;
+                    var += v * v;
+                }
+                float inv = rsqrtf(var / (float) dim + eps);
+                float sumDy = 0.0f, sumDyNorm = 0.0f;
+                for (int i = 0; i < dim; i++) {
+                    float norm = (x[off + i] - mean) * inv;
+                    float wv = w != 0 ? w[i] : 1.0f;
+                    float g = dy[off + i] * wv;
+                    sumDy += g;
+                    sumDyNorm += g * norm;
+                    if (dw != 0) atomicAdd(&dw[i], dy[off + i] * norm);
+                    if (db != 0) atomicAdd(&db[i], dy[off + i]);
+                }
+                for (int i = 0; i < dim; i++) {
+                    float norm = (x[off + i] - mean) * inv;
+                    float wv = w != 0 ? w[i] : 1.0f;
+                    float g = dy[off + i] * wv;
+                    dx[off + i] = (g - sumDy / (float) dim - norm * sumDyNorm / (float) dim) * inv;
                 }
             }
 
@@ -268,20 +429,76 @@ public final class GpuTrainingEngine {
                 dV[c * dModel + ho + hd] = acc;
             }
 
-            extern "C" __global__ void attn_bwd_dqdk(const float* Q, const float* K, const float* V,
-                                                     const float* dConcat, const float* probs,
-                                                     const int* blockIds,
-                                                     float* dQ, float* dK,
-                                                     int seqLen, int dModel, int numHeads, float scale) {
+            // Attention backward dQ pass: one thread per (row, head) computes dScore for
+            // the causal row and accumulates dQ without atomics. It also stores dScore in
+            // the persisted-probability scratch buffer (safe because attn_bwd_dv has
+            // already consumed the probabilities) for the parallel dK pass. Block-diagonal
+            // masking keeps packed sequence blocks isolated.
+            extern "C" __global__ void attn_bwd_dq(const float* Q, const float* K, const float* V,
+                                                   const float* dConcat, float* probs,
+                                                   const int* blockIds, float* dQ,
+                                                   int seqLen, int dModel, int numHeads, float scale) {
                 int idx = blockIdx.x * blockDim.x + threadIdx.x;
                 if (idx >= seqLen * numHeads) return;
                 int r = idx / numHeads, h = idx % numHeads;
                 int headDim = dModel / numHeads, ho = h * headDim;
                 int rBlock = blockIds[r];
-                // Reuse the softmax probabilities persisted by the forward pass, and compute
-                // each per-column dConcat.V dot exactly once. Removes the previous redundant
-                // Q.K recomputation from the backward path. Block-diagonal masking: only
-                // attend within the same packed sequence block.
+                float dsArr[__MAXT__];
+                float dotSum = 0.0f;
+                for (int c = 0; c <= r; c++) {
+                    if (blockIds[c] != rBlock) continue;
+                    float ds = 0.0f;
+                    for (int d = 0; d < headDim; d++) ds += dConcat[r * dModel + ho + d] * V[c * dModel + ho + d];
+                    dsArr[c] = ds;
+                    dotSum += ds * probs[(h * seqLen + r) * seqLen + c];
+                }
+                for (int c = 0; c <= r; c++) {
+                    if (blockIds[c] != rBlock) continue;
+                    float p = probs[(h * seqLen + r) * seqLen + c];
+                    float dScore = p * (dsArr[c] - dotSum) * scale;
+                    probs[(h * seqLen + r) * seqLen + c] = dScore;
+                    for (int d = 0; d < headDim; d++) {
+                        dQ[r * dModel + ho + d] += dScore * K[c * dModel + ho + d];
+                    }
+                }
+            }
+
+            // Attention backward dK pass: one thread per (column, head, head-dim) sums
+            // dScore[r,c] * Q[r] over r >= c. No global atomics and full-grid parallelism
+            // across all positions/heads/dimensions.
+            extern "C" __global__ void attn_bwd_dk(const float* Q, const int* blockIds,
+                                                   const float* dScores, float* dK,
+                                                   int seqLen, int dModel, int numHeads) {
+                int idx = blockIdx.x * blockDim.x + threadIdx.x;
+                int headDim = dModel / numHeads;
+                int total = numHeads * seqLen * headDim;
+                if (idx >= total) return;
+                int hd = idx % headDim;
+                int tmp = idx / headDim;
+                int c = tmp % seqLen, h = tmp / seqLen;
+                int ho = h * headDim;
+                int cBlock = blockIds[c];
+                float acc = 0.0f;
+                for (int r = c; r < seqLen; r++) {
+                    if (blockIds[r] != cBlock) continue;
+                    float dScore = dScores[(h * seqLen + r) * seqLen + c];
+                    acc += dScore * Q[r * dModel + ho + hd];
+                }
+                dK[c * dModel + ho + hd] = acc;
+            }
+
+            // Pre-optimization baseline attention backward (kept for reproducible
+            // baseline-vs-optimized benchmarks via -Devo.forge.kernel.set=legacy).
+            extern "C" __global__ void attn_bwd_dqdk_legacy(const float* Q, const float* K, const float* V,
+                                                            const float* dConcat, const float* probs,
+                                                            const int* blockIds,
+                                                            float* dQ, float* dK,
+                                                            int seqLen, int dModel, int numHeads, float scale) {
+                int idx = blockIdx.x * blockDim.x + threadIdx.x;
+                if (idx >= seqLen * numHeads) return;
+                int r = idx / numHeads, h = idx % numHeads;
+                int headDim = dModel / numHeads, ho = h * headDim;
+                int rBlock = blockIds[r];
                 float dsArr[__MAXT__];
                 float dotSum = 0.0f;
                 for (int c = 0; c <= r; c++) {
@@ -325,8 +542,13 @@ public final class GpuTrainingEngine {
                                                   float* dLogits, float* loss_out, int seqLen, int vocab, float normFactor) {
                 int t = blockIdx.x * blockDim.x + threadIdx.x;
                 if (t >= seqLen) return;
-                if (mask[t] == 0.0f) return;
                 int off = t * vocab;
+                if (mask[t] == 0.0f) {
+                    // Masked positions contribute no gradient; explicitly zero the row
+                    // instead of leaving stale values from recycled/pooled device memory.
+                    for (int v = 0; v < vocab; v++) dLogits[off + v] = 0.0f;
+                    return;
+                }
                 float maxLogit = -1e30f;
                 for (int v = 0; v < vocab; v++) { float l = logits[off + v]; if (l > maxLogit) maxLogit = l; }
                 float sumExp = 0.0f;
@@ -342,6 +564,23 @@ public final class GpuTrainingEngine {
             }
 
             extern "C" __global__ void grad_norm_sq(const float* grad, float* out, int n) {
+                // Block-level reduction followed by one atomic per block. The previous
+                // per-element atomicAdd serialized millions of threads onto one address.
+                __shared__ float s[256];
+                int tid = threadIdx.x;
+                int i = blockIdx.x * blockDim.x + tid;
+                float g = (i < n) ? grad[i] : 0.0f;
+                s[tid] = g * g;
+                __syncthreads();
+                for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+                    if (tid < stride) s[tid] += s[tid + stride];
+                    __syncthreads();
+                }
+                if (tid == 0) atomicAdd(out, s[0]);
+            }
+
+            // Pre-optimization baseline gradient-norm reduction (per-element atomic).
+            extern "C" __global__ void grad_norm_sq_legacy(const float* grad, float* out, int n) {
                 int i = blockIdx.x * blockDim.x + threadIdx.x;
                 if (i >= n) return;
                 float g = grad[i];
@@ -381,7 +620,7 @@ public final class GpuTrainingEngine {
      * verify that correctness-critical kernel details (e.g. the softmax-normalisation in
      * {@code attn_fwd}) are present without requiring a GPU at test time.
      */
-    static String cudaSourceForTest() {
+    public static String cudaSourceForTest() {
         return CUDA_SOURCE;
     }
 
@@ -631,6 +870,10 @@ public final class GpuTrainingEngine {
         long dLoss = a(dev, 1);
 
         // ---- Forward ----
+        // Single-sequence training still feeds the kernel's block-id mask with all-zero
+        // block IDs (one causal block) so the packed-sequence kernel contract is uniform.
+        long dBlockIds = a(dev, T);
+        dev.memcpyHtoD(dBlockIds, new int[T]);
         mod.function("embed_fwd").launch(T * D, List.of(dW, dTokens, fX[0], T, D));
         for (int b = 0; b < L; b++) {
             rmsFwd(dev, mod, fX[b], dW + offAttnNorm(b) * 4L, fN1[b], T, D);
@@ -639,7 +882,7 @@ public final class GpuTrainingEngine {
             gemm(dev, mod, fN1[b], dW + offWV(b) * 4L, fV[b], T, D, D, 0, 0);
             mod.function("rope_fwd").launch(T * H, List.of(fQ[b], dCos, dSin, D, H, T, 0));
             mod.function("rope_fwd").launch(T * H, List.of(fK[b], dCos, dSin, D, H, T, 0));
-            mod.function("attn_fwd").launch(T * H, List.of(fQ[b], fK[b], fV[b], fAttnOut[b], fProbs[b], T, D, H, scale));
+            attnFwd(mod, fQ[b], fK[b], fV[b], fAttnOut[b], fProbs[b], dBlockIds, T, scale);
             gemm(dev, mod, fAttnOut[b], dW + offWO(b) * 4L, fAttnProj[b], T, D, D, 0, 0);
             mod.function("addv").launch(T * D, List.of(fX[b], fAttnProj[b], fAfterAttn[b], T * D));
             rmsFwd(dev, mod, fAfterAttn[b], dW + offFfnNorm(b) * 4L, fN2[b], T, D);
@@ -691,8 +934,8 @@ public final class GpuTrainingEngine {
             gemm(dev, mod, dAfterAttnB, dW + offWO(b) * 4L, dConcat, T, D, D, 0, 1);          // dConcat
             long dDQ = a(dev, T * D), dDK = a(dev, T * D), dDV = a(dev, T * D);
             zero(dev, mod, dDQ, T * D); zero(dev, mod, dDK, T * D); zero(dev, mod, dDV, T * D);
-            mod.function("attn_bwd_dv").launch(H * T * headDim, List.of(fProbs[b], dConcat, dDV, T, D, H));
-            mod.function("attn_bwd_dqdk").launch(T * H, List.of(fQ[b], fK[b], fV[b], dConcat, fProbs[b], dDQ, dDK, T, D, H, scale));
+            attnBwdDv(mod, fProbs[b], dConcat, dDV, dBlockIds, T);
+            attnBwdDqdk(mod, fQ[b], fK[b], fV[b], dConcat, fProbs[b], dDQ, dDK, dBlockIds, T, scale);
             mod.function("rope_bwd").launch(T * H, List.of(dDQ, dCos, dSin, D, H, T, 0));
             mod.function("rope_bwd").launch(T * H, List.of(dDK, dCos, dSin, D, H, T, 0));
             long dN1b = a(dev, T * D);
@@ -735,9 +978,10 @@ public final class GpuTrainingEngine {
         if (dev == null) throw new IllegalStateException("No CUDA device");
         final float scale = 1.0f / (float) Math.sqrt(headDim);
         int T = tokens.length;
+        long dW = 0L, dCos = 0L, dSin = 0L;
         try {
             Module mod = dev.compile("evo_transformer", cudaSource(cfg.maxSeqLen));
-            long dW = dev.alloc(flatWeights.length * 4L);
+            dW = dev.alloc(flatWeights.length * 4L);
             dev.memcpyHtoD(dW, flatWeights);
             int pairs = headDim / 2;
             float[] cosT = new float[cfg.maxSeqLen * pairs], sinT = new float[cfg.maxSeqLen * pairs];
@@ -745,7 +989,8 @@ public final class GpuTrainingEngine {
                 double theta = p / Math.pow(10000.0, (2.0 * i) / headDim);
                 cosT[p * pairs + i] = (float) Math.cos(theta); sinT[p * pairs + i] = (float) Math.sin(theta);
             }
-            long dCos = dev.alloc(cosT.length * 4L), dSin = dev.alloc(sinT.length * 4L);
+            dCos = dev.alloc(cosT.length * 4L);
+            dSin = dev.alloc(sinT.length * 4L);
             dev.memcpyHtoD(dCos, cosT); dev.memcpyHtoD(dSin, sinT);
 
             long dTokens = a(dev, T);
@@ -757,6 +1002,8 @@ public final class GpuTrainingEngine {
             long dAttnOut = a(dev, T * D), dAttnProj = a(dev, T * D), dAfterAttn = a(dev, T * D);
             long dN2 = a(dev, T * D), dGate = a(dev, T * F), dUp = a(dev, T * F), dH = a(dev, T * F), dFfnOut = a(dev, T * D);
             long dProbs = a(dev, H * T * T);
+            long dBlockIds = a(dev, T);
+            dev.memcpyHtoD(dBlockIds, new int[T]);
 
             mod.function("embed_fwd").launch(T * D, List.of(dW, dTokens, fX[0], T, D));
             for (int b = 0; b < L; b++) {
@@ -766,7 +1013,7 @@ public final class GpuTrainingEngine {
                 gemm(dev, mod, dN1, dW + offWV(b) * 4L, dVb, T, D, D, 0, 0);
                 mod.function("rope_fwd").launch(T * H, List.of(dQ, dCos, dSin, D, H, T, 0));
                 mod.function("rope_fwd").launch(T * H, List.of(dK, dCos, dSin, D, H, T, 0));
-                mod.function("attn_fwd").launch(T * H, List.of(dQ, dK, dVb, dAttnOut, dProbs, T, D, H, scale));
+                attnFwd(mod, dQ, dK, dVb, dAttnOut, dProbs, dBlockIds, T, scale);
                 gemm(dev, mod, dAttnOut, dW + offWO(b) * 4L, dAttnProj, T, D, D, 0, 0);
                 mod.function("addv").launch(T * D, List.of(fX[b], dAttnProj, dAfterAttn, T * D));
                 rmsFwd(dev, mod, dAfterAttn, dW + offFfnNorm(b) * 4L, dN2, T, D);
@@ -781,10 +1028,12 @@ public final class GpuTrainingEngine {
             dev.synchronize();
             float[] logits = new float[T * V];
             dev.memcpyDtoH(logits, dLogits);
-            freeScratch(dev);
             return logits;
         } finally {
-            // persistent weights/cos/sin are freed when the device arena closes (short-lived test usage)
+            freeScratch(dev);
+            if (dSin != 0L) dev.free(dSin);
+            if (dCos != 0L) dev.free(dCos);
+            if (dW != 0L) dev.free(dW);
         }
     }
 
@@ -792,7 +1041,7 @@ public final class GpuTrainingEngine {
         long dNorm = a(dev, 1);
         float[] z = {0.0f};
         dev.memcpyHtoD(dNorm, z);
-        mod.function("grad_norm_sq").launch(totalParams, List.of(dGrad, dNorm, totalParams));
+        gradNormSq(mod, dGrad, dNorm, totalParams);
         dev.synchronize();
         float[] nb = new float[1];
         dev.memcpyDtoH(nb, dNorm);
@@ -826,17 +1075,63 @@ public final class GpuTrainingEngine {
     }
     private void zero(CudaDevice dev, Module mod, long buf, int n) { mod.function("zero").launch(n, List.of(buf, n)); }
     private void gemm(CudaDevice dev, Module mod, long A, long B, long C, int M, int N, int K, int ta, int tb) {
+        String kernelName = eu.kalafatic.evolution.gpu.adapter.GpuTrainingKernelPolicy.gemmKernelName();
+        if ("gemm_tiled32".equals(kernelName)) {
+            int gridX = (N + 31) / 32;
+            int gridY = (M + 31) / 32;
+            int sharedMemBytes = 2 * 32 * 33 * 4;
+            mod.function(kernelName).launchGrid2D(gridX, gridY, 16, 16, sharedMemBytes,
+                    List.of(A, B, C, M, N, K, ta, tb));
+            return;
+        }
         int gridX = (N + TILE - 1) / TILE;
         int gridY = (M + TILE - 1) / TILE;
         int blockX = TILE, blockY = TILE;
         int sharedMemBytes = 2 * TILE * TILE * 4; // two float tiles
-        mod.function("gemm").launchGrid2D(gridX, gridY, blockX, blockY, sharedMemBytes, List.of(A, B, C, M, N, K, ta, tb));
+        mod.function(kernelName).launchGrid2D(gridX, gridY, blockX, blockY, sharedMemBytes, List.of(A, B, C, M, N, K, ta, tb));
+    }
+    /** GEMM variant that accumulates into C (for weight gradients across accumulate() calls). */
+    private void gemmAcc(CudaDevice dev, Module mod, long A, long B, long C, int M, int N, int K, int ta, int tb) {
+        int gridX = (N + TILE - 1) / TILE;
+        int gridY = (M + TILE - 1) / TILE;
+        int sharedMemBytes = 2 * TILE * TILE * 4;
+        mod.function("gemm_acc").launchGrid2D(gridX, gridY, TILE, TILE, sharedMemBytes,
+                List.of(A, B, C, M, N, K, ta, tb));
     }
     private void rmsFwd(CudaDevice dev, Module mod, long x, long w, long y, int rows, int dim) {
         mod.function("rmsnorm_fwd").launch(rows, List.of(x, w, y, rows, dim, 1e-5f));
     }
     private void rmsBwd(CudaDevice dev, Module mod, long x, long w, long dw, long dy, long dx, int rows, int dim) {
         mod.function("rmsnorm_bwd").launch(rows, List.of(x, w, dy, dx, dw, rows, dim, 1e-5f));
+    }
+    private void attnFwd(Module mod, long q, long k, long v, long out, long probs,
+                         long blockIds, int t, float scale) {
+        mod.function("attn_fwd").launch(t * H,
+                List.of(q, k, v, out, probs, blockIds, t, D, H, scale));
+    }
+    private void attnBwdDv(Module mod, long probs, long dConcat, long dV,
+                           long blockIds, int t) {
+        mod.function("attn_bwd_dv").launch(H * t * headDim,
+                List.of(probs, dConcat, blockIds, dV, t, D, H));
+    }
+    private void gradNormSq(Module mod, long dGrad, long dNorm, int n) {
+        String fn = eu.kalafatic.evolution.gpu.adapter.GpuTrainingKernelPolicy.legacyKernelSet()
+                ? "grad_norm_sq_legacy" : "grad_norm_sq";
+        mod.function(fn).launch(n, List.of(dGrad, dNorm, n));
+    }
+    private void attnBwdDqdk(Module mod, long q, long k, long v, long dConcat, long probs,
+                             long dQ, long dK, long blockIds, int t, float scale) {
+        if (eu.kalafatic.evolution.gpu.adapter.GpuTrainingKernelPolicy.legacyKernelSet()) {
+            mod.function("attn_bwd_dqdk_legacy").launch(t * H,
+                    List.of(q, k, v, dConcat, probs, blockIds, dQ, dK, t, D, H, scale));
+            return;
+        }
+        // Split attention backward into an atomic-free dQ pass and a fully parallel dK
+        // pass. The dQ pass overwrites `probs` with dScore after attn_bwd_dv consumed it.
+        mod.function("attn_bwd_dq").launch(t * H,
+                List.of(q, k, v, dConcat, probs, blockIds, dQ, t, D, H, scale));
+        mod.function("attn_bwd_dk").launch(t * D,
+                List.of(q, blockIds, probs, dK, t, D, H));
     }
 
     // Weight offsets (in floats).
@@ -1133,7 +1428,14 @@ public final class GpuTrainingEngine {
             dev.memcpyHtoD(dTokens, tokens, t);
             dev.memcpyHtoD(dLabels, labels, t);
             dev.memcpyHtoD(dMask, mask, t);
-            if (blockIds != null) dev.memcpyHtoD(dBlockIds, blockIds, t);
+            if (blockIds != null) {
+                dev.memcpyHtoD(dBlockIds, blockIds, t);
+            } else {
+                // One causal block covering all positions: identical semantics to
+                // single-sequence causal attention while satisfying the packed-sequence
+                // kernel parameter contract.
+                dev.memcpyHtoD(dBlockIds, new int[t]);
+            }
 
             // ---- Forward ----
             if (timings != null) {
@@ -1153,13 +1455,7 @@ public final class GpuTrainingEngine {
                     mod.function("rope_fwd").launch(t * H, List.of(fQ[b], dCos, dSin, D, H, t, 0));
                     mod.function("rope_fwd").launch(t * H, List.of(fK[b], dCos, dSin, D, H, t, 0));
                 }
-                if (blockIds != null) {
-                    mod.function("attn_fwd").launch(t * H,
-                        List.of(fQ[b], fK[b], fV[b], fAttnOut[b], fProbs[b], dBlockIds, t, D, H, scale));
-                } else {
-                    mod.function("attn_fwd").launch(t * H,
-                        List.of(fQ[b], fK[b], fV[b], fAttnOut[b], fProbs[b], t, D, H, scale));
-                }
+                attnFwd(mod, fQ[b], fK[b], fV[b], fAttnOut[b], fProbs[b], dBlockIds, t, scale);
                 gemm(dev, mod, fAttnOut[b], dW + offWO(b) * 4L, fAttnProj[b], t, D, D, 0, 0);
                 mod.function("addv").launch(t * D, List.of(fX[b], fAttnProj[b], fAfterAttn[b], t * D));
                 rmsFwd(dev, mod, fAfterAttn[b], dW + offFfnNorm(b) * 4L, fN2[b], t, D);
@@ -1180,7 +1476,6 @@ public final class GpuTrainingEngine {
 
             // ---- Backward ----
             // Use backward scratch buffers (pre-allocated) instead of per-call alloc/free.
-            long dFinal_ = dFinal;           // dFinal buffer reused for dDX after dDLogits
             long b_dDh   = bScratch[0];      // backward scratch buffer 0
             long b_dDGate = bScratch[1];     // backward scratch buffer 1
             long b_dDUp   = bScratch[2];     // backward scratch buffer 2
@@ -1198,48 +1493,47 @@ public final class GpuTrainingEngine {
             long b_dXAttn = bScratch[14];    // backward scratch buffer 14
             long b_dBlockIn = bScratch[15];  // backward scratch buffer 15
 
-            gemm(dev, mod, dFinal, dDLogits, dGrad + offLmHead() * 4L, D, V, t, 1, 0);   // dLmHead
-            gemm(dev, mod, dDLogits, dW + offLmHead() * 4L, dFinal, t, D, V, 0, 1);      // dFinal
-            rmsBwd(dev, mod, dFinal, dW + offOutNorm() * 4L, dGrad + offOutNorm() * 4L, dFinal, dFinal_, t, D);
+            gemmAcc(dev, mod, dFinal, dDLogits, dGrad + offLmHead() * 4L, D, V, t, 1, 0);   // dLmHead
+            // Upstream gradient w.r.t. output-norm must go into a SEPARATE buffer; the
+            // output-norm backward also needs the forward input fX[L] (not the upstream
+            // gradient). Reusing dFinal for both corrupted every downstream gradient.
+            long dFinalUp = bScratch[14]; // temporary; reused later as b_dXAttn inside blocks
+            gemm(dev, mod, dDLogits, dW + offLmHead() * 4L, dFinalUp, t, D, V, 0, 1);    // dFinal
+            rmsBwd(dev, mod, fX[L], dW + offOutNorm() * 4L, dGrad + offOutNorm() * 4L, dFinalUp, dFinal, t, D);
 
-            long dOut = dFinal_;
+            long dOut = dFinal;
             for (int b = L - 1; b >= 0; b--) {
                 gemm(dev, mod, dOut, dW + offW2(b) * 4L, b_dDh, t, F, D, 0, 1);             // dh = dOut @ W2^T
-                gemm(dev, mod, fH[b], dOut, dGrad + offW2(b) * 4L, F, D, t, 1, 0);        // dW2
+                gemmAcc(dev, mod, fH[b], dOut, dGrad + offW2(b) * 4L, F, D, t, 1, 0);        // dW2
                 mod.function("swiglu_bwd").launch(t * F, List.of(fGate[b], fUp[b], b_dDh, b_dDGate, b_dDUp, t * F));
                 rmsFwd(dev, mod, fAfterAttn[b], dW + offFfnNorm(b) * 4L, b_dN2b, t, D);
-                gemm(dev, mod, b_dN2b, b_dDGate, dGrad + offW1(b) * 4L, D, F, t, 1, 0);        // dW1
-                gemm(dev, mod, b_dN2b, b_dDUp, dGrad + offW3(b) * 4L, D, F, t, 1, 0);         // dW3
+                gemmAcc(dev, mod, b_dN2b, b_dDGate, dGrad + offW1(b) * 4L, D, F, t, 1, 0);        // dW1
+                gemmAcc(dev, mod, b_dN2b, b_dDUp, dGrad + offW3(b) * 4L, D, F, t, 1, 0);         // dW3
                 gemm(dev, mod, b_dDGate, dW + offW1(b) * 4L, b_dN2grad, t, D, F, 0, 1);
                 gemm(dev, mod, b_dDUp, dW + offW3(b) * 4L, b_dN2grad2, t, D, F, 0, 1);
                 mod.function("addv").launch(t * D, List.of(b_dN2grad, b_dN2grad2, b_dN2grad, t * D));
                 rmsBwd(dev, mod, fAfterAttn[b], dW + offFfnNorm(b) * 4L, dGrad + offFfnNorm(b) * 4L, b_dN2grad, b_dAfterAttnB, t, D);
                 mod.function("add_into").launch(t * D, List.of(b_dAfterAttnB, dOut, t * D));
 
-                gemm(dev, mod, fAttnOut[b], b_dAfterAttnB, dGrad + offWO(b) * 4L, D, D, t, 1, 0);  // dWO
+                gemmAcc(dev, mod, fAttnOut[b], b_dAfterAttnB, dGrad + offWO(b) * 4L, D, D, t, 1, 0);  // dWO
                 gemm(dev, mod, b_dAfterAttnB, dW + offWO(b) * 4L, b_dConcat, t, D, D, 0, 1);          // dConcat
                 zero(dev, mod, b_dDQ, t * D); zero(dev, mod, b_dDK, t * D); zero(dev, mod, b_dDV, t * D);
-                if (blockIds != null) {
-                    mod.function("attn_bwd_dv").launch(H * t * headDim, List.of(fProbs[b], b_dConcat, b_dDV, dBlockIds, t, D, H));
-                    mod.function("attn_bwd_dqdk").launch(t * H, List.of(fQ[b], fK[b], fV[b], b_dConcat, fProbs[b], b_dDQ, b_dDK, dBlockIds, t, D, H, scale));
-                } else {
-                    mod.function("attn_bwd_dv").launch(H * t * headDim, List.of(fProbs[b], b_dConcat, b_dDV, t, D, H));
-                    mod.function("attn_bwd_dqdk").launch(t * H, List.of(fQ[b], fK[b], fV[b], b_dConcat, fProbs[b], b_dDQ, b_dDK, t, D, H, scale));
-                }
+                attnBwdDv(mod, fProbs[b], b_dConcat, b_dDV, dBlockIds, t);
+                attnBwdDqdk(mod, fQ[b], fK[b], fV[b], b_dConcat, fProbs[b], b_dDQ, b_dDK, dBlockIds, t, scale);
                 if (useRoPE) {
                     mod.function("rope_bwd").launch(t * H, List.of(b_dDQ, dCos, dSin, D, H, t, 0));
                     mod.function("rope_bwd").launch(t * H, List.of(b_dDK, dCos, dSin, D, H, t, 0));
                 }
                 rmsFwd(dev, mod, fX[b], dW + offAttnNorm(b) * 4L, b_dN1b, t, D);
-                gemm(dev, mod, b_dN1b, b_dDQ, dGrad + offWQ(b) * 4L, D, D, t, 1, 0);   // dWQ
-                gemm(dev, mod, b_dN1b, b_dDK, dGrad + offWK(b) * 4L, D, D, t, 1, 0);   // dWK
-                gemm(dev, mod, b_dN1b, b_dDV, dGrad + offWV(b) * 4L, D, D, t, 1, 0);   // dWV
+                gemmAcc(dev, mod, b_dN1b, b_dDQ, dGrad + offWQ(b) * 4L, D, D, t, 1, 0);   // dWQ
+                gemmAcc(dev, mod, b_dN1b, b_dDK, dGrad + offWK(b) * 4L, D, D, t, 1, 0);   // dWK
+                gemmAcc(dev, mod, b_dN1b, b_dDV, dGrad + offWV(b) * 4L, D, D, t, 1, 0);   // dWV
                 gemm(dev, mod, b_dDQ, dW + offWQ(b) * 4L, b_dN1grad, t, D, D, 0, 1);
                 gemm(dev, mod, b_dDK, dW + offWK(b) * 4L, b_tmp, t, D, D, 0, 1);
                 mod.function("add_into").launch(t * D, List.of(b_dN1grad, b_tmp, t * D));
                 gemm(dev, mod, b_dDV, dW + offWV(b) * 4L, b_tmp, t, D, D, 0, 1);
                 mod.function("add_into").launch(t * D, List.of(b_dN1grad, b_tmp, t * D));
-                rmsBwd(dev, mod, fX[b], dW + offAttnNorm(b) * 4L, dGrad + offAttnNorm(b) * 4L, b_dN1b, b_dXAttn, t, D);
+                rmsBwd(dev, mod, fX[b], dW + offAttnNorm(b) * 4L, dGrad + offAttnNorm(b) * 4L, b_dN1grad, b_dXAttn, t, D);
                 mod.function("addv").launch(t * D, List.of(b_dAfterAttnB, b_dXAttn, b_dBlockIn, t * D));
                 dOut = b_dBlockIn;
             }
@@ -1278,9 +1572,11 @@ public final class GpuTrainingEngine {
             try {
                 final float scale = 1.0f / (float) Math.sqrt(headDim);
                 long dTokens = s.apply(t), dLabels = s.apply(t), dMask = s.apply(t);
+                long dBlockIds = s.apply(t);
                 dev.memcpyHtoD(dTokens, tokens);
                 dev.memcpyHtoD(dLabels, labels);
                 dev.memcpyHtoD(dMask, mask, t);
+                dev.memcpyHtoD(dBlockIds, new int[t]);
 
                 long[] fX = new long[L + 1];
                 long[] fN1 = new long[L], fQ = new long[L], fK = new long[L], fV = new long[L], fAttnOut = new long[L];
@@ -1310,7 +1606,7 @@ public final class GpuTrainingEngine {
                         mod.function("rope_fwd").launch(t * H, List.of(fQ[b], dCos, dSin, D, H, t, 0));
                         mod.function("rope_fwd").launch(t * H, List.of(fK[b], dCos, dSin, D, H, t, 0));
                     }
-                    mod.function("attn_fwd").launch(t * H, List.of(fQ[b], fK[b], fV[b], fAttnOut[b], fProbs[b], t, D, H, scale));
+                    attnFwd(mod, fQ[b], fK[b], fV[b], fAttnOut[b], fProbs[b], dBlockIds, t, scale);
                     gemm(dev, mod, fAttnOut[b], dW + offWO(b) * 4L, fAttnProj[b], t, D, D, 0, 0);
                     mod.function("addv").launch(t * D, List.of(fX[b], fAttnProj[b], fAfterAttn[b], t * D));
                     rmsFwd(dev, mod, fAfterAttn[b], dW + offFfnNorm(b) * 4L, fN2[b], t, D);
@@ -1342,7 +1638,7 @@ public final class GpuTrainingEngine {
             long dNorm = dev.alloc(4L);
             float[] z = {0.0f};
             dev.memcpyHtoD(dNorm, z);
-            mod.function("grad_norm_sq").launch(totalParams, List.of(dGrad, dNorm, totalParams));
+            gradNormSq(mod, dGrad, dNorm, totalParams);
             dev.synchronize();
             float[] nb = new float[1];
             dev.memcpyDtoH(nb, dNorm);
@@ -1392,6 +1688,18 @@ public final class GpuTrainingEngine {
         public void close() {
             if (closed) return;
             closed = true;
+            // Buffers may still be referenced by queued kernels (e.g. constructor zeroing
+            // or a caller's last accumulate/optimizerStep without a final sync). Wait for
+            // the device before returning memory to the shared ENR allocator so a later
+            // session cannot reallocate an address that is still being written.
+            try {
+                dev.synchronize();
+            } catch (Throwable ignored) {
+            }
+            if (scratchMaxSeqLen > 0) {
+                freeScratchBuffers();
+                scratchMaxSeqLen = -1;
+            }
             dev.free(dW);
             dev.free(dGrad);
             dev.free(dM);

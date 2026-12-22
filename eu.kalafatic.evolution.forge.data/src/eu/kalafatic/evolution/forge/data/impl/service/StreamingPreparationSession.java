@@ -119,6 +119,7 @@ final class StreamingPreparationSession implements Closeable {
     private long languageUnknownCount, mixedLanguageCount;
 
     private long stagedRecords, stagedSpoolBytes, discardedStagedRecords;
+    private long adapterSkippedRecords, adapterEmptySourceLines;
     private long explicitGroupSamples, conversationGroupSamples, contentGroupSamples;
     private long checkedGroupKeys, crossPartitionGroupOverlap;
     private long repairedRecords;
@@ -498,6 +499,23 @@ final class StreamingPreparationSession implements Closeable {
         rejectedBytes += Math.max(0, rawBytesLen);
         rawBytes += Math.max(0, rawBytesLen);
         qualityRejectReasons.merge("unparseable record", 1L, Long::sum);
+    }
+
+    /**
+     * Accounts for physical source records/lines skipped by a streaming adapter before they
+     * reached ingestion (malformed JSON, invalid encoding, missing/null fields, invalid
+     * metadata, unsupported record types). Every skipped non-empty line is a rejected
+     * record; blank lines are tracked separately as physical source lines, not records.
+     */
+    void noteAdapterSkipped(long skippedRecords, long emptySourceLines) {
+        if (skippedRecords > 0) {
+            adapterSkippedRecords += skippedRecords;
+            recordsRead += skippedRecords;
+            qualityRejections += skippedRecords;
+            rejected += skippedRecords;
+            qualityRejectReasons.merge("adapter skipped malformed/unsupported source record", skippedRecords, Long::sum);
+        }
+        if (emptySourceLines > 0) adapterEmptySourceLines += emptySourceLines;
     }
 
     void noteCancellation() {
@@ -1185,6 +1203,8 @@ final class StreamingPreparationSession implements Closeable {
         performance.put("discardedStagedRecords", discardedStagedRecords);
         performance.put("stagedSpoolBytes", stagedSpoolBytes);
         performance.put("recordsRead", recordsRead);
+        performance.put("adapterSkippedRecords", adapterSkippedRecords);
+        performance.put("emptySourceLines", adapterEmptySourceLines);
         performance.put("acceptedRecords", acceptedCount);
         performance.put("rejectedRecords", rejected);
         performance.put("recordsRepaired", repairedRecords);
@@ -1231,6 +1251,9 @@ final class StreamingPreparationSession implements Closeable {
         diagnostics.put("runtimeMetrics", runtime);
         diagnostics.put("streaming", true);
         diagnostics.put("pipeline", "StreamingPreparationPipeline/StreamingPreparationSession");
+        diagnostics.put("sourceAccounting", context.getSourceAccountingJson());
+        diagnostics.put("adapterSkippedRecords", adapterSkippedRecords);
+        diagnostics.put("emptySourceLines", adapterEmptySourceLines);
         return diagnostics;
     }
 

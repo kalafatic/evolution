@@ -1,0 +1,5 @@
+name, memory.total [MiB], memory.used [MiB], memory.free [MiB], utilization.gpu [%], driver_version
+NVIDIA GeForce RTX 5070 Ti, 16303 MiB, 14652 MiB, 1191 MiB, 38 %, 595.112.07
+pid, process_name, used_gpu_memory [MiB]
+14652, /usr/libexec/gnome-remote-desktop-daemon, 225 MiB
+1525957, /usr/local/lib/ollama/llama-server, 14362 MiB

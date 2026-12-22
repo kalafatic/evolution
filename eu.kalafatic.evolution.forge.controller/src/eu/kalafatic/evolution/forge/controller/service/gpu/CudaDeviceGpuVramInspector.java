@@ -30,8 +30,10 @@ public final class CudaDeviceGpuVramInspector implements GpuVramInspector {
             long total = ((Number) cls.getMethod("getTotalMemBytes").invoke(dev)).longValue();
             long[] info = (long[]) cls.getMethod("memGetInfo").invoke(dev);
             long free = info != null && info.length > 0 ? info[0] : -1;
-            return new GpuVramSnapshot(GpuInspectionStatus.GPU_AVAILABLE, name, -1, total, -1, free,
-                    -1, -1, "", true, Collections.emptyList(), "cuda-device", "", now);
+            long used = total > 0 && free >= 0 ? Math.max(0L, total - free) : -1L;
+            return new GpuVramSnapshot(GpuInspectionStatus.GPU_AVAILABLE, name, -1, total, used, free,
+                    -1, -1, "", true, Collections.emptyList(), "cuda-device",
+                    "in-process CUDA context query; other processes are not enumerated", now);
         } catch (Throwable t) {
             return new GpuVramSnapshot(GpuInspectionStatus.INSPECTION_FAILED, "", -1, -1, -1, -1,
                     -1, -1, "", false, Collections.emptyList(), "cuda-device", t.getMessage(), now);

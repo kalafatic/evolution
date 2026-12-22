@@ -4,9 +4,10 @@ Bundle-Name: EVO GPU Module (native library wrapper)
 Bundle-SymbolicName: eu.kalafatic.evolution.gpu
 Bundle-Version: 2.6.12.qualifier
 Bundle-RequiredExecutionEnvironment: JavaSE-25
-Bundle-ClassPath: ., lib/gpu.jar
+Bundle-ClassPath: ., lib/gpu.jar, lib/enr-core.jar, lib/enr-compute.jar, lib/enr-compute-cpu.jar, lib/enr-compute-cuda.jar
 Export-Package: eu.kalafatic.evolution.gpu.cuda,
  eu.kalafatic.evolution.gpu.diag,
- eu.kalafatic.evolution.gpu.trainer
+ eu.kalafatic.evolution.gpu.trainer,
+ eu.kalafatic.evolution.gpu.adapter
 Import-Package: com.fasterxml.jackson.databind;resolution:=optional,com.fasterxml.jackson.databind.node;resolution:=optional
 Automatic-Module-Name: eu.kalafatic.evolution.gpu

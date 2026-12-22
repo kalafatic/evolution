@@ -1,0 +1,26 @@
+--- GpuBundleWiringTest
+Tests run: 8, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.005 s -- in eu.kalafatic.evolution.controller.tests.GpuBundleWiringTest
+--- GpuAdapterCpuParityTest
+Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.032 s -- in eu.kalafatic.evolution.controller.tests.GpuAdapterCpuParityTest
+--- ForgeGpuStreamingWeightUpdateTest
+Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.154 s -- in eu.kalafatic.evolution.controller.tests.ForgeGpuStreamingWeightUpdateTest
+--- GpuStreamingLrScheduleTest
+Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 2.334 s -- in eu.kalafatic.evolution.controller.tests.GpuStreamingLrScheduleTest
+--- CpuGpuSchedulerParityTest
+Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.305 s -- in eu.kalafatic.evolution.controller.tests.CpuGpuSchedulerParityTest
+--- GpuSchedulerMathTest
+Tests run: 7, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.019 s -- in eu.kalafatic.evolution.controller.tests.GpuSchedulerMathTest
+--- GpuTrainingThroughputPilotTest
+Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 49.32 s -- in eu.kalafatic.evolution.controller.tests.GpuTrainingThroughputPilotTest
+--- RuntimeClassOriginTest
+Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.010 s -- in eu.kalafatic.evolution.controller.tests.RuntimeClassOriginTest
+--- GpuTrainingTelemetryTest
+Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.006 s -- in eu.kalafatic.evolution.controller.tests.GpuTrainingTelemetryTest
+--- outputs
+[GPU-CPU-PARITY] EvoLlmModel.forward == GpuTrainingEngine.forwardLogits (maxAbsDiff=1.3113021850585938E-6, weights=3632, tokens=12)
+[GPU-HOST] stepCount=16 hostWeightDelta=0.01599705219268799
+[GPU-HOST] checkpointSteps=16 processedTokens=512 momentsNonZero=true
+[GPU-PILOT] params=6293760 seqLen=256 microBatch=32 steps=40
+[GPU-PILOT] device=CUDA backend=EVO-CUDA (EVO-CUDA on NVIDIA GeForce RTX 5070 Ti (ENR shared CUDA runtime)) executedSteps=40 tokens=327680 elapsed=49046 ms throughput=6681 tok/s
+[GPU-PILOT] implied runtime for 5M token-positions: 12.5 min
+[D1-REGRESSION] GPU streaming LR schedule: epoch1 steps=4 all at initialLr=0.001; calibrated horizon=12; final lr=4.999999873689376E-5 (minLr=5.0E-5); total observed steps=12

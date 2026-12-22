@@ -53,8 +53,10 @@ fi
 log "JDK (whole pipeline): $JDK"
 
 GPU_MODULE="eu.kalafatic.evolution.gpu"
-GPU_JAR="$GPU_MODULE/target/eu.kalafatic.evolution.gpu.native-2.6.11-SNAPSHOT.jar"
+GPU_JAR="$GPU_MODULE/target/eu.kalafatic.evolution.gpu.native-2.6.12-SNAPSHOT.jar"
 GPU_LIB="eu.kalafatic.evolution.gpu.bundle/lib/gpu.jar"
+ENR_M2="${HOME}/.m2/repository/ai/enr"
+ENR_VERSION="2.6.12-SNAPSHOT"
 
 # ---------------------------------------------------------------------------
 # Stage 1 — GPU jar (stable FFM, Java 25)
@@ -70,10 +72,22 @@ fi
 # ---------------------------------------------------------------------------
 # Stage 2 — stage the fresh jar into the wrapper (never a stale artifact)
 # ---------------------------------------------------------------------------
-log "Stage 2/3: staging GPU jar into wrapper lib/"
+log "Stage 2/3: staging GPU jar and ENR runtime jars into wrapper lib/"
 mkdir -p "$(dirname "$GPU_LIB")"
 cp "$GPU_JAR" "$GPU_LIB"
 log "Staged: $GPU_LIB ($(stat -c%s "$GPU_LIB") bytes)"
+# The GPU wrapper bundle reuses ENR's CUDA detection, kernel registry and shared
+# context/allocation lifecycle. Stage the unmodified ENR dependency jars alongside
+# gpu.jar so the embedded Bundle-ClassPath resolves ai.enr.* inside Equinox/OSGi.
+for m in enr-core enr-compute enr-compute-cpu enr-compute-cuda; do
+  src="$ENR_M2/$m/$ENR_VERSION/$m-$ENR_VERSION.jar"
+  if [ ! -f "$src" ]; then
+    echo "ERROR: ENR dependency jar not found: $src (build/install ENR $ENR_VERSION first)" >&2
+    exit 1
+  fi
+  cp "$src" "eu.kalafatic.evolution.gpu.bundle/lib/$m.jar"
+  log "Staged: eu.kalafatic.evolution.gpu.bundle/lib/$m.jar ($(stat -c%s "eu.kalafatic.evolution.gpu.bundle/lib/$m.jar") bytes)"
+done
 
 # ---------------------------------------------------------------------------
 # Stage 3 — Tycho reactor (products)

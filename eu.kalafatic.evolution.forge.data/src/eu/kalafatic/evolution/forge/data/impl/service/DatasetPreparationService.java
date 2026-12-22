@@ -192,6 +192,10 @@ public class DatasetPreparationService {
                     result.setSourcesProcessed(checkedItems.size());
                     result.setTrainSamplesCount((int) Math.min(Integer.MAX_VALUE, cachedArtifact.getReportedTrainSampleCount()));
                     result.setValSamplesCount((int) Math.min(Integer.MAX_VALUE, cachedArtifact.getReportedValSampleCount()));
+                    JSONObject cachedPrep = cachedArtifact.getPreparationDiagnostics();
+                    if (cachedPrep != null && cachedPrep.optJSONObject("sourceAccounting") != null) {
+                        result.setSourceAccounting(new JSONObject(cachedPrep.getJSONObject("sourceAccounting").toString()));
+                    }
                     DatasetSourceStats cachedStats = cachedArtifact.getStats();
                     if (cachedStats != null) {
                         result.setAcceptedBytes(cachedStats.getAcceptedBytes());
@@ -322,6 +326,12 @@ public class DatasetPreparationService {
         context.log("Records Accepted: " + result.getRecordsAccepted());
         context.log("Records Rejected: " + result.getRecordsRejected());
         context.log("Duplicate Count: " + result.getDuplicateCount());
+        JSONObject sa = result.getSourceAccounting();
+        if (sa != null && sa.length() > 0) {
+            context.log("Physical Source Lines: " + sa.optLong("totalPhysicalLines", 0)
+                    + " (empty: " + sa.optLong("totalEmptyLines", 0)
+                    + ", skipped records: " + sa.optLong("totalSkippedRecords", 0) + ")");
+        }
         context.log("Usable Bytes: " + result.getAcceptedBytes());
         context.log("Target Bytes: " + (result.getTargetBytes() > 0 ? String.valueOf(result.getTargetBytes()) : "unlimited"));
         context.log("Output: " + outputPath);

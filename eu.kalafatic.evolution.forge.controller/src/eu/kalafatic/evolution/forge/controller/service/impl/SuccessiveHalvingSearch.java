@@ -1,5 +1,8 @@
 package eu.kalafatic.evolution.forge.controller.service.impl;
 
+import eu.kalafatic.evolution.forge.controller.service.gpu.TrainingFailureClass;
+import eu.kalafatic.evolution.forge.controller.service.gpu.TrainingFailureClassifier;
+
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -38,6 +41,10 @@ public final class SuccessiveHalvingSearch {
         public final String stopReason;
         /** Wall-clock duration of this candidate's training run (0 when not measured). */
         public final long durationMs;
+        /** Authoritative outcome classification (never null for runner-produced metrics). */
+        public final TrainingFailureClass failureClass;
+        /** False when admission failed before any training step was executed. */
+        public final boolean started;
 
         public CandidateMetrics(double trainLoss, double valLoss, int epochs, long steps,
                                 long tokens, boolean diverged, boolean overfit, String stopReason) {
@@ -47,6 +54,13 @@ public final class SuccessiveHalvingSearch {
         public CandidateMetrics(double trainLoss, double valLoss, int epochs, long steps,
                                 long tokens, boolean diverged, boolean overfit, String stopReason,
                                 long durationMs) {
+            this(trainLoss, valLoss, epochs, steps, tokens, diverged, overfit, stopReason,
+                    durationMs, legacyClassification(trainLoss, valLoss, diverged), true);
+        }
+
+        public CandidateMetrics(double trainLoss, double valLoss, int epochs, long steps,
+                                long tokens, boolean diverged, boolean overfit, String stopReason,
+                                long durationMs, TrainingFailureClass failureClass, boolean started) {
             this.trainLoss = trainLoss;
             this.valLoss = valLoss;
             this.epochs = epochs;
@@ -56,6 +70,17 @@ public final class SuccessiveHalvingSearch {
             this.overfit = overfit;
             this.stopReason = stopReason;
             this.durationMs = durationMs;
+            this.started = started;
+            this.failureClass = failureClass != null ? failureClass
+                    : legacyClassification(trainLoss, valLoss, diverged);
+        }
+
+        private static TrainingFailureClass legacyClassification(double trainLoss, double valLoss,
+                                                                 boolean diverged) {
+            if (diverged) return TrainingFailureClass.NUMERICAL_DIVERGENCE;
+            double criterion = Double.isFinite(valLoss) ? valLoss : trainLoss;
+            return Double.isFinite(criterion) ? TrainingFailureClass.SUCCESS
+                    : TrainingFailureClass.TRAINING_FAILED;
         }
 
         /** Ranking criterion: validation loss when finite, otherwise training loss. */
@@ -64,7 +89,8 @@ public final class SuccessiveHalvingSearch {
         }
 
         public boolean usable() {
-            return !diverged && Double.isFinite(criterion());
+            return started && !diverged && failureClass == TrainingFailureClass.SUCCESS
+                    && Double.isFinite(criterion());
         }
     }
 
@@ -72,6 +98,7 @@ public final class SuccessiveHalvingSearch {
     public static final class Stage {
         public final String name;
         public final Map<String, Double> criteria = new LinkedHashMap<>();
+        public final Map<String, TrainingFailureClass> classifications = new LinkedHashMap<>();
 
         Stage(String name) {
             this.name = name;
@@ -84,12 +111,56 @@ public final class SuccessiveHalvingSearch {
         public final CandidateMetrics winnerMetrics;
         public final List<Stage> stages;
         public final String reason;
+        /** Last observed classification per candidate signature (screen or refinement). */
+        public final Map<String, TrainingFailureClass> classifications;
+        /** True when no candidate in any stage started training (all resource-blocked). */
+        public final boolean notStarted;
 
-        SearchResult(CandidateConfig winner, CandidateMetrics winnerMetrics, List<Stage> stages, String reason) {
+        SearchResult(CandidateConfig winner, CandidateMetrics winnerMetrics, List<Stage> stages,
+                     String reason, Map<String, TrainingFailureClass> classifications,
+                     boolean notStarted) {
             this.winner = winner;
             this.winnerMetrics = winnerMetrics;
             this.stages = stages;
             this.reason = reason;
+            this.classifications = classifications == null ? Map.of()
+                    : Map.copyOf(classifications);
+            this.notStarted = notStarted;
+        }
+
+        public boolean allResourceBlocked() {
+            if (classifications.isEmpty()) return false;
+            for (TrainingFailureClass c : classifications.values()) {
+                if (c == null || !c.isResourceBlocked()) return false;
+            }
+            return true;
+        }
+
+        public TrainingFailureClass dominantFailureClass() {
+            Map<TrainingFailureClass, Integer> counts = new LinkedHashMap<>();
+            for (TrainingFailureClass c : classifications.values()) {
+                if (c != null) counts.merge(c, 1, Integer::sum);
+            }
+            TrainingFailureClass best = TrainingFailureClass.TRAINING_FAILED;
+            int bestCount = -1;
+            for (Map.Entry<TrainingFailureClass, Integer> e : counts.entrySet()) {
+                if (e.getValue() > bestCount) {
+                    best = e.getKey();
+                    bestCount = e.getValue();
+                }
+            }
+            return best;
+        }
+
+        public String classificationSummary() {
+            StringBuilder sb = new StringBuilder();
+            boolean first = true;
+            for (Map.Entry<String, TrainingFailureClass> e : classifications.entrySet()) {
+                if (!first) sb.append(", ");
+                first = false;
+                sb.append(e.getKey()).append('=').append(e.getValue());
+            }
+            return sb.toString();
         }
     }
 
@@ -105,8 +176,9 @@ public final class SuccessiveHalvingSearch {
 
     public SearchResult search(List<CandidateConfig> candidates, CandidateRunner runner) {
         List<Stage> stages = new ArrayList<>();
+        Map<String, TrainingFailureClass> classifications = new LinkedHashMap<>();
         if (candidates == null || candidates.isEmpty()) {
-            return new SearchResult(null, null, stages, "no candidates");
+            return new SearchResult(null, null, stages, "no candidates", classifications, true);
         }
 
         // Stage A — screening.
@@ -116,10 +188,12 @@ public final class SuccessiveHalvingSearch {
             CandidateMetrics m = runner.run(c, screenEpochs);
             screen.put(c, m);
             screenStage.criteria.put(c.signature(), m == null ? Double.NaN : m.criterion());
+            screenStage.classifications.put(c.signature(), classificationOf(m));
+            classifications.put(c.signature(), classificationOf(m));
         }
         stages.add(screenStage);
 
-        // Eliminate diverged / invalid candidates.
+        // Eliminate diverged / invalid / unstarted resource-blocked candidates.
         List<CandidateConfig> survivors = new ArrayList<>();
         for (CandidateConfig c : candidates) {
             CandidateMetrics m = screen.get(c);
@@ -128,7 +202,13 @@ public final class SuccessiveHalvingSearch {
             }
         }
         if (survivors.isEmpty()) {
-            return new SearchResult(null, null, stages, "all candidates diverged or failed during screening");
+            boolean notStarted = true;
+            for (CandidateMetrics m : screen.values()) {
+                if (m != null && m.started) notStarted = false;
+            }
+            return new SearchResult(null, null, stages,
+                    "all candidates failed during screening: " + summarize(classifications),
+                    classifications, notStarted);
         }
         survivors.sort(Comparator.comparingDouble(c -> screen.get(c).criterion()));
 
@@ -138,6 +218,7 @@ public final class SuccessiveHalvingSearch {
         Stage promoteStage = new Stage("PROMOTE");
         for (CandidateConfig c : promoted) {
             promoteStage.criteria.put(c.signature(), screen.get(c).criterion());
+            promoteStage.classifications.put(c.signature(), classificationOf(screen.get(c)));
         }
         stages.add(promoteStage);
 
@@ -148,6 +229,8 @@ public final class SuccessiveHalvingSearch {
             CandidateMetrics m = runner.run(c, refineEpochs);
             refine.put(c, m);
             refineStage.criteria.put(c.signature(), m == null ? Double.NaN : m.criterion());
+            refineStage.classifications.put(c.signature(), classificationOf(m));
+            classifications.put(c.signature(), classificationOf(m));
         }
         stages.add(refineStage);
 
@@ -164,9 +247,33 @@ public final class SuccessiveHalvingSearch {
             }
         }
         if (winner == null) {
-            return new SearchResult(null, null, stages, "no promoted candidate produced a usable refined result");
+            return new SearchResult(null, null, stages,
+                    "no promoted candidate produced a usable refined result: " + summarize(classifications),
+                    classifications, false);
         }
         return new SearchResult(winner, winnerMetrics, stages,
-                "selected candidate with best validation criterion " + String.format("%.4f", best));
+                "selected candidate with best validation criterion " + String.format("%.4f", best),
+                classifications, false);
+    }
+
+    private static TrainingFailureClass classificationOf(CandidateMetrics m) {
+        if (m == null) return TrainingFailureClass.TRAINING_FAILED;
+        return m.failureClass != null ? m.failureClass : TrainingFailureClassifier.forStopReason(
+                m.stopReason, m.diverged, m.started, false);
+    }
+
+    private static String summarize(Map<String, TrainingFailureClass> classifications) {
+        Map<TrainingFailureClass, Integer> counts = new LinkedHashMap<>();
+        for (TrainingFailureClass c : classifications.values()) {
+            counts.merge(c, 1, Integer::sum);
+        }
+        StringBuilder sb = new StringBuilder();
+        boolean first = true;
+        for (Map.Entry<TrainingFailureClass, Integer> e : counts.entrySet()) {
+            if (!first) sb.append(", ");
+            first = false;
+            sb.append(e.getKey()).append('x').append(e.getValue());
+        }
+        return sb.toString();
     }
 }

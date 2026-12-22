@@ -43,6 +43,16 @@ public class GpuSmallProfileSmokeTest {
         float[] initial = engine.initWeights(cfg);
 
         long[] before = CudaDevice.tryCreate().memGetInfo();
+        GpuMemoryEstimator.MemoryEstimate occupancyEstimate = GpuMemoryEstimator.estimate(
+                engine.getTotalParams(), cfg.vocabSize, cfg.dModel, cfg.numHeads,
+                cfg.numBlocks, cfg.dff, cfg.maxSeqLen, before[0]);
+        if (!occupancyEstimate.fits) {
+            System.out.println("[GpuSmallProfileSmokeTest] BLOCKED: external GPU occupancy leaves "
+                    + "insufficient free VRAM for the SMALL profile: " + occupancyEstimate
+                    + " (free=" + before[0] + " bytes)");
+            Assume.assumeTrue("BLOCKED: insufficient free VRAM (external GPU occupancy): "
+                    + occupancyEstimate, false);
+        }
 
         // Small controlled dataset (8 samples × 64 tokens).
         Random r = new Random(7);

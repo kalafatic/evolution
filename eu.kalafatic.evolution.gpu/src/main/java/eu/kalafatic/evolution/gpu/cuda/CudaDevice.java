@@ -12,8 +12,11 @@ import java.lang.invoke.MethodHandle;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import eu.kalafatic.evolution.gpu.adapter.EnrCudaRuntimeBridge;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Genuine NVIDIA CUDA device backend using the Java 21 Foreign Function &amp; Memory
@@ -61,6 +64,12 @@ public final class CudaDevice implements AutoCloseable {
     private boolean closed = false;
     private String lastError = "";
     private final ThreadLocal<Boolean> contextCurrent = ThreadLocal.withInitial(() -> false);
+    // When ENR CUDA infrastructure is present, Forge binds the shared ENR CUDA
+    // context and delegates allocation/free lifecycle to the existing ENR
+    // CudaBackend rather than creating a second context/memory manager.
+    private final EnrCudaRuntimeBridge enrBridge;
+    private final boolean ownsContext;
+    private final Map<Long, Long> sharedAllocationSizes = new ConcurrentHashMap<>();
 
     // Execution-instrumentation counters (process-wide). These make real CUDA
     // activity independently observable: a diagnostic can read the deltas before
@@ -81,10 +90,16 @@ public final class CudaDevice implements AutoCloseable {
     public static synchronized CudaDevice tryCreate() {
         if (instance == null) {
             try {
+                EnrCudaRuntimeBridge bridge = null;
+                try {
+                    bridge = EnrCudaRuntimeBridge.tryGet();
+                } catch (Throwable ignored) {
+                    // Optional ENR dependency absent/unavailable: explicit fallback below.
+                }
                 instance = new CudaDevice(findLibrary("libcuda.so", new String[]{
                         "/usr/lib/x86_64-linux-gnu/libcuda.so.1",
                         "/usr/lib/x86_64-linux-gnu/libcuda.so",
-                        "/usr/lib64/libcuda.so.1"}), 0);
+                        "/usr/lib64/libcuda.so.1"}), findNvrtc(), 0, bridge);
             } catch (Throwable t) {
                 instance = null;
             }
@@ -101,13 +116,19 @@ public final class CudaDevice implements AutoCloseable {
     }
 
     public CudaDevice(String cudaLibPath, int deviceOrdinal) {
-        this(cudaLibPath, findNvrtc(), deviceOrdinal);
+        this(cudaLibPath, findNvrtc(), deviceOrdinal, null);
     }
 
     public CudaDevice(String cudaLibPath, String nvrtcLibPath, int deviceOrdinal) {
+        this(cudaLibPath, nvrtcLibPath, deviceOrdinal, null);
+    }
+
+    private CudaDevice(String cudaLibPath, String nvrtcLibPath, int deviceOrdinal,
+                       EnrCudaRuntimeBridge bridge) {
         this.cudaLibPath = cudaLibPath;
         this.nvrtcLibPath = nvrtcLibPath;
         this.deviceOrdinal = deviceOrdinal;
+        this.enrBridge = (bridge != null && bridge.available()) ? bridge : null;
 
         SymbolLookup cuda = SymbolLookup.libraryLookup(Path.of(cudaLibPath), arena);
         preloadNvrtcDependencies();
@@ -129,7 +150,7 @@ public final class CudaDevice implements AutoCloseable {
         cuLaunchKernel = down(cuda, "cuLaunchKernel", I32, ADDR, I32, I32, I32, I32, I32, I32, I32, ADDR, ADDR, ADDR);
         cuCtxSynchronize = down(cuda, "cuCtxSynchronize", I32);
         cuMemGetInfo = down(cuda, "cuMemGetInfo", I32, ADDR, ADDR);
-        cuMemGetInfo_v2 = downOrNull(cuda, "cuMemGetInfo_v2", I32, I32, ADDR, ADDR, ADDR);
+        cuMemGetInfo_v2 = downOrNull(cuda, "cuMemGetInfo_v2", I32, ADDR, ADDR);
         cuDeviceTotalMem_v2 = downOrNull(cuda, "cuDeviceTotalMem_v2", I32, ADDR, I32);
         cuGetErrorString = down(cuda, "cuGetErrorString", I32, I32, ADDR);
         cuEventCreate = down(cuda, "cuEventCreate", I32, ADDR, I32);
@@ -161,7 +182,13 @@ public final class CudaDevice implements AutoCloseable {
         this.computeCapabilityMinor = attribute(devOrdinal, 76); // COMPUTE_CAPABILITY_MINOR
 
         this.context = arena.allocate(8);
-        check((int) invoke(cuCtxCreate, context, 0, devOrdinal), "cuCtxCreate");
+        if (enrBridge != null) {
+            context.set(ADDR, 0, MemorySegment.ofAddress(enrBridge.sharedContextHandle()));
+            this.ownsContext = false;
+        } else {
+            check((int) invoke(cuCtxCreate, context, 0, devOrdinal), "cuCtxCreate");
+            this.ownsContext = true;
+        }
 
         // Total device memory. The legacy cuMemGetInfo / cuDeviceTotalMem return a
         // 32-bit-truncated value (0xFFFFFFFF = 4 GiB) on GPUs with >4 GiB of VRAM
@@ -244,6 +271,21 @@ public final class CudaDevice implements AutoCloseable {
      */
     private void ensureContext() {
         if (context == null || contextCurrent.get()) return;
+        if (enrBridge != null) {
+            try {
+                int rc = ai.enr.compute.cuda.CudaDriver.cuCtxSetCurrent(enrBridge.sharedContextHandle());
+                if (rc != 0) {
+                    throw new IllegalStateException("cuCtxSetCurrent(ENR shared context) failed: " + rc);
+                }
+            } catch (IllegalStateException e) {
+                throw e;
+            } catch (Throwable t) {
+                throw new IllegalStateException("cuCtxSetCurrent(ENR shared context) failed: "
+                        + t.getMessage(), t);
+            }
+            contextCurrent.set(true);
+            return;
+        }
         check((int) invoke(cuCtxSetCurrent, context.get(ADDR, 0)), "cuCtxSetCurrent");
         contextCurrent.set(true);
     }
@@ -289,13 +331,20 @@ public final class CudaDevice implements AutoCloseable {
     /** Free + total device memory in bytes (64-bit correct; prefers the _v2 API). */
     public long[] memGetInfo() {
         ensureContext();
+        if (enrBridge != null) {
+            try (Arena confined = Arena.ofConfined()) {
+                return ai.enr.compute.cuda.CudaDriver.cuMemGetInfo(confined);
+            } catch (Throwable t) {
+                throw new IllegalStateException("cuMemGetInfo failed via ENR CUDA runtime: "
+                        + t.getMessage(), t);
+            }
+        }
         try (Arena confined = Arena.ofConfined()) {
             MemorySegment free = confined.allocate(8);
             MemorySegment total = confined.allocate(8);
             if (cuMemGetInfo_v2 != null) {
-                MemorySegment largest = confined.allocate(8);
                 try {
-                    if ((int) invoke(cuMemGetInfo_v2, deviceOrdinal, free, total, largest) == 0) {
+                    if ((int) invoke(cuMemGetInfo_v2, free, total) == 0) {
                         long t = total.get(I64, 0);
                         if (t > 0) {
                             return new long[]{free.get(I64, 0), t};
@@ -326,6 +375,19 @@ public final class CudaDevice implements AutoCloseable {
             throw new IllegalStateException("cuMemAlloc size " + bytes + " bytes exceeds device total "
                     + totalMemBytes + " bytes (" + (totalMemBytes / (1024 * 1024)) + " MiB)");
         }
+        if (enrBridge != null) {
+            try {
+                long ptr = enrBridge.allocate(bytes);
+                sharedAllocationSizes.put(ptr, bytes);
+                memAllocCount.incrementAndGet();
+                return ptr;
+            } catch (RuntimeException oom) {
+                long[] mem = memGetInfo();
+                throw new IllegalStateException("cuMemAlloc via ENR shared allocator failed: "
+                        + oom.getMessage() + " (requested=" + bytes + " bytes, free=" + mem[0]
+                        + " bytes, total=" + mem[1] + " bytes, device=" + deviceName + ")", oom);
+            }
+        }
         ensureContext();
         // Confined arena so the 8-byte pointer scratch segment is released immediately
         // after the call. The previous implementation allocated it in the process-lifetime
@@ -349,13 +411,65 @@ public final class CudaDevice implements AutoCloseable {
 
     public void free(long devPtr) {
         if (devPtr == 0) return;
+        if (enrBridge != null) {
+            Long bytes = sharedAllocationSizes.remove(devPtr);
+            if (bytes != null) {
+                enrBridge.free(devPtr, bytes);
+                memFreeCount.incrementAndGet();
+                return;
+            }
+        }
         ensureContext();
         invoke(cuMemFree, devPtr);
         memFreeCount.incrementAndGet();
     }
 
+    /** True when this device uses the shared ENR CUDA context/allocation lifecycle. */
+    public boolean usesSharedEnrRuntime() {
+        return enrBridge != null;
+    }
+
+    /** Active bytes tracked by this Forge runtime (maps to ENR allocation lifecycle when shared). */
+    public long getActiveAllocationBytes() {
+        long sum = 0L;
+        for (Long value : sharedAllocationSizes.values()) {
+            sum += value == null ? 0L : value;
+        }
+        return sum;
+    }
+
+    /** Current total device allocations reported by the shared ENR backend (0 when unavailable). */
+    public long getSharedEnrAllocatedBytes() {
+        return enrBridge == null ? 0L : enrBridge.allocatedBytes();
+    }
+
+    /** Peak device allocations reported by the shared ENR backend (0 when unavailable). */
+    public long getSharedEnrPeakAllocatedBytes() {
+        return enrBridge == null ? 0L : enrBridge.peakAllocatedBytes();
+    }
+
+    public long getSharedEnrActiveAllocationCount() {
+        return enrBridge == null ? 0L : enrBridge.activeAllocationCount();
+    }
+
     public void memcpyHtoD(long devPtr, float[] host) {
         ensureContext();
+        if (enrBridge != null) {
+            try (Arena confined = Arena.ofConfined()) {
+                MemorySegment h = confined.allocate((long) host.length * 4);
+                h.copyFrom(MemorySegment.ofArray(host));
+                int rc = ai.enr.compute.cuda.CudaDriver.cuMemcpyHtoD(devPtr, h, (long) host.length * 4);
+                if (rc != 0) {
+                    throw new IllegalStateException("cuMemcpyHtoD failed: " + rc);
+                }
+            } catch (IllegalStateException e) {
+                throw e;
+            } catch (Throwable t) {
+                throw new IllegalStateException("cuMemcpyHtoD failed: " + t.getMessage(), t);
+            }
+            memcpyCount.incrementAndGet();
+            return;
+        }
         // Confined arena so the temporary host staging buffer is released immediately
         // after the transfer (the shared process arena would otherwise retain every
         // copy for the process lifetime and grow without bound across candidates).
@@ -369,6 +483,22 @@ public final class CudaDevice implements AutoCloseable {
 
     public void memcpyHtoD(long devPtr, int[] host) {
         ensureContext();
+        if (enrBridge != null) {
+            try (Arena confined = Arena.ofConfined()) {
+                MemorySegment h = confined.allocate((long) host.length * 4);
+                h.copyFrom(MemorySegment.ofArray(host));
+                int rc = ai.enr.compute.cuda.CudaDriver.cuMemcpyHtoD(devPtr, h, (long) host.length * 4);
+                if (rc != 0) {
+                    throw new IllegalStateException("cuMemcpyHtoD failed: " + rc);
+                }
+            } catch (IllegalStateException e) {
+                throw e;
+            } catch (Throwable t) {
+                throw new IllegalStateException("cuMemcpyHtoD failed: " + t.getMessage(), t);
+            }
+            memcpyCount.incrementAndGet();
+            return;
+        }
         try (Arena confined = Arena.ofConfined()) {
             MemorySegment h = confined.allocate((long) host.length * 4);
             h.copyFrom(MemorySegment.ofArray(host));
@@ -387,6 +517,22 @@ public final class CudaDevice implements AutoCloseable {
         ensureContext();
         int n = Math.min(length, host.length);
         if (n <= 0) return;
+        if (enrBridge != null) {
+            try (Arena confined = Arena.ofConfined()) {
+                MemorySegment h = confined.allocate((long) n * 4);
+                h.copyFrom(MemorySegment.ofArray(host).asSlice(0, (long) n * 4));
+                int rc = ai.enr.compute.cuda.CudaDriver.cuMemcpyHtoD(devPtr, h, (long) n * 4);
+                if (rc != 0) {
+                    throw new IllegalStateException("cuMemcpyHtoD failed: " + rc);
+                }
+            } catch (IllegalStateException e) {
+                throw e;
+            } catch (Throwable t) {
+                throw new IllegalStateException("cuMemcpyHtoD failed: " + t.getMessage(), t);
+            }
+            memcpyCount.incrementAndGet();
+            return;
+        }
         try (Arena confined = Arena.ofConfined()) {
             MemorySegment h = confined.allocate((long) n * 4);
             h.copyFrom(MemorySegment.ofArray(host).asSlice(0, (long) n * 4));
@@ -399,6 +545,22 @@ public final class CudaDevice implements AutoCloseable {
         ensureContext();
         int n = Math.min(length, host.length);
         if (n <= 0) return;
+        if (enrBridge != null) {
+            try (Arena confined = Arena.ofConfined()) {
+                MemorySegment h = confined.allocate((long) n * 4);
+                h.copyFrom(MemorySegment.ofArray(host).asSlice(0, (long) n * 4));
+                int rc = ai.enr.compute.cuda.CudaDriver.cuMemcpyHtoD(devPtr, h, (long) n * 4);
+                if (rc != 0) {
+                    throw new IllegalStateException("cuMemcpyHtoD failed: " + rc);
+                }
+            } catch (IllegalStateException e) {
+                throw e;
+            } catch (Throwable t) {
+                throw new IllegalStateException("cuMemcpyHtoD failed: " + t.getMessage(), t);
+            }
+            memcpyCount.incrementAndGet();
+            return;
+        }
         try (Arena confined = Arena.ofConfined()) {
             MemorySegment h = confined.allocate((long) n * 4);
             h.copyFrom(MemorySegment.ofArray(host).asSlice(0, (long) n * 4));
@@ -409,6 +571,22 @@ public final class CudaDevice implements AutoCloseable {
 
     public void memcpyDtoH(float[] host, long devPtr) {
         ensureContext();
+        if (enrBridge != null) {
+            try (Arena confined = Arena.ofConfined()) {
+                MemorySegment h = confined.allocate((long) host.length * 4);
+                int rc = ai.enr.compute.cuda.CudaDriver.cuMemcpyDtoH(h, devPtr, (long) host.length * 4);
+                if (rc != 0) {
+                    throw new IllegalStateException("cuMemcpyDtoH failed: " + rc);
+                }
+                MemorySegment.ofArray(host).copyFrom(h);
+            } catch (IllegalStateException e) {
+                throw e;
+            } catch (Throwable t) {
+                throw new IllegalStateException("cuMemcpyDtoH failed: " + t.getMessage(), t);
+            }
+            memcpyCount.incrementAndGet();
+            return;
+        }
         try (Arena confined = Arena.ofConfined()) {
             MemorySegment h = confined.allocate((long) host.length * 4);
             check((int) invoke(cuMemcpyDtoH, h, devPtr, (long) host.length * 4), "cuMemcpyDtoH");
@@ -419,6 +597,19 @@ public final class CudaDevice implements AutoCloseable {
 
     public void synchronize() {
         ensureContext();
+        if (enrBridge != null) {
+            try {
+                int rc = ai.enr.compute.cuda.CudaDriver.cuCtxSynchronize();
+                if (rc != 0) {
+                    throw new IllegalStateException("cuCtxSynchronize failed: " + rc);
+                }
+            } catch (IllegalStateException e) {
+                throw e;
+            } catch (Throwable t) {
+                throw new IllegalStateException("cuCtxSynchronize failed: " + t.getMessage(), t);
+            }
+            return;
+        }
         check((int) invoke(cuCtxSynchronize), "cuCtxSynchronize");
     }
 
@@ -429,6 +620,13 @@ public final class CudaDevice implements AutoCloseable {
      */
     public long createEvent() {
         ensureContext();
+        if (enrBridge != null) {
+            try {
+                return ai.enr.compute.cuda.CudaDriver.cuEventCreate();
+            } catch (Throwable t) {
+                throw new IllegalStateException("cuEventCreate failed: " + t.getMessage(), t);
+            }
+        }
         try (Arena confined = Arena.ofConfined()) {
             MemorySegment ev = confined.allocate(8);
             check((int) invoke(cuEventCreate, ev, 0), "cuEventCreate");
@@ -440,6 +638,17 @@ public final class CudaDevice implements AutoCloseable {
     public void recordEvent(long event) {
         if (event == 0) return;
         ensureContext();
+        if (enrBridge != null) {
+            try {
+                int rc = ai.enr.compute.cuda.CudaDriver.cuEventRecord(event, 0L);
+                if (rc != 0) throw new IllegalStateException("cuEventRecord failed: " + rc);
+            } catch (IllegalStateException e) {
+                throw e;
+            } catch (Throwable t) {
+                throw new IllegalStateException("cuEventRecord failed: " + t.getMessage(), t);
+            }
+            return;
+        }
         check((int) invoke(cuEventRecord, event, 0L), "cuEventRecord");
     }
 
@@ -449,6 +658,13 @@ public final class CudaDevice implements AutoCloseable {
      */
     public float eventElapsedMs(long startEvent, long endEvent) {
         ensureContext();
+        if (enrBridge != null) {
+            try {
+                return ai.enr.compute.cuda.CudaDriver.cuEventElapsedTime(startEvent, endEvent);
+            } catch (Throwable t) {
+                throw new IllegalStateException("cuEventElapsedTime failed: " + t.getMessage(), t);
+            }
+        }
         try (Arena confined = Arena.ofConfined()) {
             MemorySegment ms = confined.allocate(4);
             check((int) invoke(cuEventElapsedTime, ms, startEvent, endEvent), "cuEventElapsedTime");
@@ -460,6 +676,13 @@ public final class CudaDevice implements AutoCloseable {
     public void destroyEvent(long event) {
         if (event == 0) return;
         ensureContext();
+        if (enrBridge != null) {
+            try {
+                ai.enr.compute.cuda.CudaDriver.cuEventDestroy(event);
+            } catch (Throwable ignored) {
+            }
+            return;
+        }
         invoke(cuEventDestroy, event);
     }
 
@@ -549,8 +772,19 @@ public final class CudaDevice implements AutoCloseable {
                 }
                 idx++;
             }
-            int rc = (int) invoke(cuLaunchKernel, function, gridX, gridY, gridZ, blockX, blockY, blockZ,
-                    0, MemorySegment.NULL, kparams, MemorySegment.NULL);
+            int rc;
+            if (enrBridge != null) {
+                try {
+                    rc = ai.enr.compute.cuda.CudaDriver.cuLaunchKernel(
+                            function.address(), gridX, gridY, gridZ,
+                            blockX, blockY, blockZ, 0, 0L, kparams);
+                } catch (Throwable t) {
+                    throw new IllegalStateException("cuLaunchKernel failed: " + t.getMessage(), t);
+                }
+            } else {
+                rc = (int) invoke(cuLaunchKernel, function, gridX, gridY, gridZ, blockX, blockY, blockZ,
+                        0, MemorySegment.NULL, kparams, MemorySegment.NULL);
+            }
             check(rc, "cuLaunchKernel");
         }
         kernelLaunchCount.incrementAndGet();
@@ -582,8 +816,19 @@ public final class CudaDevice implements AutoCloseable {
                 }
                 idx++;
             }
-            int rc = (int) invoke(cuLaunchKernel, function, gridX, gridY, gridZ, blockX, blockY, blockZ,
-                    sharedMemBytes, MemorySegment.NULL, kparams, MemorySegment.NULL);
+            int rc;
+            if (enrBridge != null) {
+                try {
+                    rc = ai.enr.compute.cuda.CudaDriver.cuLaunchKernel(
+                            function.address(), gridX, gridY, gridZ,
+                            blockX, blockY, blockZ, sharedMemBytes, 0L, kparams);
+                } catch (Throwable t) {
+                    throw new IllegalStateException("cuLaunchKernel failed: " + t.getMessage(), t);
+                }
+            } else {
+                rc = (int) invoke(cuLaunchKernel, function, gridX, gridY, gridZ, blockX, blockY, blockZ,
+                        sharedMemBytes, MemorySegment.NULL, kparams, MemorySegment.NULL);
+            }
             check(rc, "cuLaunchKernel");
         }
         kernelLaunchCount.incrementAndGet();
@@ -593,7 +838,21 @@ public final class CudaDevice implements AutoCloseable {
     public void close() {
         if (!closed) {
             closed = true;
-            if (context != null) {
+            try {
+                synchronize();
+            } catch (Throwable ignored) {
+            }
+            if (enrBridge != null) {
+                for (Map.Entry<Long, Long> entry : new ArrayList<>(sharedAllocationSizes.entrySet())) {
+                    try {
+                        enrBridge.free(entry.getKey(), entry.getValue());
+                    } catch (Throwable ignored) {
+                        // best-effort cleanup; all other buffers owned by ENR lifecycle
+                    }
+                }
+                sharedAllocationSizes.clear();
+            }
+            if (context != null && ownsContext) {
                 try { invoke(cuCtxDestroy, context.get(ADDR, 0)); } catch (Throwable ignored) {}
             }
             try { arena.close(); } catch (Throwable ignored) {}
@@ -604,6 +863,7 @@ public final class CudaDevice implements AutoCloseable {
     public static final class Module {
         private final CudaDevice device;
         private final MemorySegment module;
+        private final Map<String, Kernel> functions = new ConcurrentHashMap<>();
 
         Module(CudaDevice device, MemorySegment module) {
             this.device = device;
@@ -611,16 +871,25 @@ public final class CudaDevice implements AutoCloseable {
         }
 
         public Kernel function(String name) {
+            Kernel cached = functions.get(name);
+            if (cached != null) {
+                return cached;
+            }
             device.ensureContext();
             // Confined arena: the function-handle scratch and name copy are transient; the
             // returned Kernel holds the resolved CUfunction handle (a global-scoped segment),
-            // not the arena-owned scratch. The previous shared-arena allocation retained the
-            // scratch for every kernel-lookup call over the process lifetime.
+            // not the arena-owned scratch. Resolved handles are cached per module to avoid a
+            // cuModuleGetFunction driver call on every training kernel launch.
             try (Arena confined = Arena.ofConfined()) {
                 MemorySegment fn = confined.allocate(8);
                 MemorySegment fnName = confined.allocateFrom(name);
                 device.check((int) device.invoke(device.cuModuleGetFunction, fn, module, fnName), "cuModuleGetFunction");
-                return new Kernel(device, fn.get(ADDR, 0), name);
+                // Re-wrap the handle with global scope so the cached Kernel never references
+                // the transient confined arena used to receive the driver result.
+                MemorySegment functionHandle = MemorySegment.ofAddress(fn.get(ADDR, 0).address());
+                Kernel kernel = new Kernel(device, functionHandle, name);
+                Kernel raced = functions.putIfAbsent(name, kernel);
+                return raced != null ? raced : kernel;
             }
         }
     }

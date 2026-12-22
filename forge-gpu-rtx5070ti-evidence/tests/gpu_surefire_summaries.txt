@@ -1,0 +1,16 @@
+Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.001 s -- in eu.kalafatic.evolution.gpu.trainer.GpuBugSeverityDiagnostic
+Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.006 s -- in eu.kalafatic.evolution.gpu.diag.CudaComputeVerifierTest
+Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.012 s -- in eu.kalafatic.evolution.gpu.diag.CudaDeviceDiagnosticsTest
+Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.023 s -- in eu.kalafatic.evolution.gpu.trainer.GpuKernelInvariantTest
+Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.043 s -- in eu.kalafatic.evolution.gpu.trainer.GpuTimingSeparationTest
+Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.061 s -- in eu.kalafatic.evolution.gpu.trainer.GpuCheckpointStateTest
+Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.088 s -- in eu.kalafatic.evolution.gpu.diag.NvidiaGpuDetectorTest
+Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.175 s -- in eu.kalafatic.evolution.gpu.trainer.EvoGpuModelSerializerTest
+Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.208 s -- in eu.kalafatic.evolution.gpu.trainer.GpuTrainingProcessTest
+Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 6.271 s -- in eu.kalafatic.evolution.gpu.trainer.GpuSmallProfileSmokeTest
+Tests run: 2, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.444 s -- in eu.kalafatic.evolution.gpu.trainer.GpuSyntheticLearningTest
+Tests run: 3, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.006 s -- in eu.kalafatic.evolution.gpu.cuda.CudaDeviceMemoryReportingTest
+Tests run: 3, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.254 s -- in eu.kalafatic.evolution.gpu.trainer.GpuTrainingFunctionalTest
+Tests run: 3, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0 s -- in eu.kalafatic.evolution.gpu.trainer.GpuMemoryEstimatorTest
+Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.297 s -- in eu.kalafatic.evolution.gpu.trainer.GpuCalibrationBenchmarkTest
+Tests run: 9, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 1.475 s -- in eu.kalafatic.evolution.gpu.adapter.GpuHardwareAdapterArchitectureTest

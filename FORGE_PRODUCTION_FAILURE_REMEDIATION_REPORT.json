@@ -1,0 +1,338 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-22T05:04:51.690795+01:00",
+  "repository": "/home/petr/git/evolution-221126",
+  "task": "Forge/DARWIN production GPU admission failure remediation and verification",
+  "decision": {
+    "status": "PASS_WITH_EXTERNAL_GPU_OCCUPANCY_LIMITATION",
+    "summary": "Production failure root causes fixed; focused regression 307/307 PASS; bounded production DARWIN/Forge CPU path PASS; tiny real-GPU integration PASS; production-scale GPU training BLOCKED by measured external ollama/llama-server occupancy (never unloaded).",
+    "implementationStatus": "IMPLEMENTED_AND_FOCUSED_VERIFIED",
+    "productionScaleGpuTrainingStatus": "BLOCKED_BY_EXTERNAL_GPU_OCCUPANCY",
+    "fullRepositoryTestStatus": "NOT_TESTED"
+  },
+  "confirmedFacts": [
+    "Production log required=2602146202 and deficit=1248434586 are reproduced exactly by the legacy estimator for vocab=4736,dModel=1024,layers=8,heads=16,dff=4096,seqLen=256,batch=8,workspace=256MiB,margin=20% at free=1353711616: legacyParams=110362624 (under-count vs canonical 143934464), oldBase=2168455168, oldRequiredWithMargin=2602146202, deficit=1248434586.",
+    "Production AUTO sizing passed snap.vramTotal instead of live free VRAM minus reserves to AutoSizingService, selected v4736-d1024-l8-h16-sl4096-p143934464-seed42, and had a legacy ForgeAutoConfigurator.suggest fallback ignoring live resource feasibility.",
+    "Candidate screening and candidate search admission failures were treated as numerical divergence and repeated identical resource-blocked candidates; no distinct screening vs final workload admission report existed for every candidate.",
+    "UI epoch provenance had multiple defects: ForgeSettingsDialog.getUiStateJson forced epochsExplicitlySet = epochsExplicitlySet || selectedEpochs != 4; forge.html defaulted the epoch input/display to 10 and persisted epochsExplicitlySet=true with no source; LLMDarwinEngine hardcoded override source uiState.epochs(epochsExplicitlySet=true). Thus a restored/persisted 10 could become an unexplained 3->10 override.",
+    "Live GPU is occupied by external /usr/local/lib/ollama/llama-server (about 14.0-14.46 GiB) plus gnome-remote-desktop-daemon (~225 MiB); observed free VRAM ~1.08-1.55 GiB. No Forge reservation or ENR allocation leak was found; ENR allocatedBytes=0 and activeAllocationCount=0 after real-GPU test training.",
+    "Forge final refinement and offline candidate GPU failures previously fell back to CPU trainer; this path was removed in favor of explicit failure classification and clean abort (no silent CUDA->CPU fallback, no lowered safety margin)."
+  ],
+  "hypotheses": [
+    "The exact prior human/UI action that set persisted epochs=10 cannot be proven from the incident log because the engine fabricated the source string; it is consistent with restored/persisted UI state or the web UI default of 10. Provenance and defaults are now fixed and engine reports legacy-explicit honestly.",
+    "The production incident was not a CUDA allocation OOM: training never started because admission rejected every candidate before allocation. External Ollama occupancy is the dominant VRAM consumer, and the oversized model/seqLen selection compounded it."
+  ],
+  "rootCauses": [
+    {
+      "id": "R1",
+      "title": "AUTO sized from total VRAM instead of free budget",
+      "status": "FIXED",
+      "evidence": "LLMDarwinEngine.resolveAutoConfiguration used snap.vramTotal; AutoSizingService accepted 16GB budget despite ~1.35GB free."
+    },
+    {
+      "id": "R2",
+      "title": "Inaccurate GPU admission estimator",
+      "status": "FIXED",
+      "evidence": "Legacy TrainingMemoryEstimator under-counted canonical params (110362624 vs 143934464), omitted decay mask and shared activation scratch. New estimator reuses canonical parameter formula and GpuMemoryEstimator activation scratch with breakdown weights/gradients/optimizer/decayMask/activations/workspace."
+    },
+    {
+      "id": "R3",
+      "title": "Admission gate out of sync with execution reserves",
+      "status": "FIXED",
+      "evidence": "GpuAdmissionService now applies shared GpuResourceCoordinator safety+ENR reserves in addition to existing 20% margin; no margins lowered."
+    },
+    {
+      "id": "R4",
+      "title": "Repeated resource-blocked candidates misclassified as divergence",
+      "status": "FIXED",
+      "evidence": "Typed GpuAdmissionBlockedException, TrainingFailureClass, TrainingFailureClassifier, SuccessiveHalvingSearch classifications, non-repeating resource-aware fallback with fresh snapshot."
+    },
+    {
+      "id": "R5",
+      "title": "Epoch override provenance fabricated/stale",
+      "status": "FIXED",
+      "evidence": "ForgeSettingsDialog, ChatMgmtGroup, forge.html and LLMDarwinEngine.resolveEpochDecision now track ui-default/ui-restored/ui-user-edit/quick-preset/smart-scaling/web-ui-user-edit and legacy-explicit explicitly."
+    },
+    {
+      "id": "R6",
+      "title": "GPU occupancy/lifecycle not observable enough",
+      "status": "FIXED",
+      "evidence": "GpuMemoryDiagnostics formats snapshot + process list + estimate breakdown + reserves + lease + side-effect-free ENR counters; persisted to gpuAdmission UI state and lifecycle logs."
+    },
+    {
+      "id": "R7",
+      "title": "Silent CUDA->CPU fallback on training phase failure",
+      "status": "FIXED",
+      "evidence": "runOfflineTraining and final refinement no longer fall back to CPU on GPU failure; explicit CPU remains supported and all GPU failures are classified and abort cleanly."
+    }
+  ],
+  "modifiedFiles": [
+    "eu.kalafatic.evolution.forge.controller/src/eu/kalafatic/evolution/forge/controller/service/gpu/TrainingFailureClass.java",
+    "eu.kalafatic.evolution.forge.controller/src/eu/kalafatic/evolution/forge/controller/service/gpu/TrainingFailureClassifier.java",
+    "eu.kalafatic.evolution.forge.controller/src/eu/kalafatic/evolution/forge/controller/service/gpu/GpuAdmissionBlockedException.java",
+    "eu.kalafatic.evolution.forge.controller/src/eu/kalafatic/evolution/forge/controller/service/gpu/GpuMemoryDiagnostics.java",
+    "eu.kalafatic.evolution.forge.controller/src/eu/kalafatic/evolution/forge/controller/service/gpu/TrainingMemoryRequest.java",
+    "eu.kalafatic.evolution.forge.controller/src/eu/kalafatic/evolution/forge/controller/service/gpu/TrainingMemoryEstimator.java",
+    "eu.kalafatic.evolution.forge.controller/src/eu/kalafatic/evolution/forge/controller/service/gpu/TrainingMemoryEstimate.java",
+    "eu.kalafatic.evolution.forge.controller/src/eu/kalafatic/evolution/forge/controller/service/gpu/GpuAdmissionResult.java",
+    "eu.kalafatic.evolution.forge.controller/src/eu/kalafatic/evolution/forge/controller/service/gpu/GpuAdmissionService.java",
+    "eu.kalafatic.evolution.forge.controller/src/eu/kalafatic/evolution/forge/controller/service/gpu/GpuVramSnapshot.java",
+    "eu.kalafatic.evolution.forge.controller/src/eu/kalafatic/evolution/forge/controller/service/gpu/GpuProcessInfo.java",
+    "eu.kalafatic.evolution.forge.controller/src/eu/kalafatic/evolution/forge/controller/service/gpu/CudaDeviceGpuVramInspector.java",
+    "eu.kalafatic.evolution.forge.controller/src/eu/kalafatic/evolution/forge/controller/service/impl/SuccessiveHalvingSearch.java",
+    "eu.kalafatic.evolution.forge.controller/src/eu/kalafatic/evolution/forge/controller/service/sizing/AutoSizingService.java",
+    "eu.kalafatic.evolution.controller/src/eu/kalafatic/evolution/controller/orchestration/selfdev/LLMDarwinEngine.java",
+    "eu.kalafatic.evolution.controller/src/eu/kalafatic/evolution/controller/orchestration/forge.html",
+    "eu.kalafatic.evolution.view/src/eu/kalafatic/evolution/view/dialogs/ForgeSettingsDialog.java",
+    "eu.kalafatic.evolution.view/src/eu/kalafatic/evolution/view/editors/pages/aichat/ChatMgmtGroup.java",
+    "eu.kalafatic.evolution.controller.tests/src/eu/kalafatic/evolution/controller/tests/ForgeProductionFailureRemediationTest.java",
+    "eu.kalafatic.evolution.gpu/src/test/java/eu/kalafatic/evolution/gpu/trainer/GpuSmallProfileSmokeTest.java"
+  ],
+  "filesInspected": [
+    "LLMDarwinEngine.java",
+    "ForgeOrchestratorImpl.java",
+    "AutoSizingService.java",
+    "ForgeAutoConfigurator.java",
+    "CandidateConfig.java",
+    "SuccessiveHalvingSearch.java",
+    "ForgeExperimentStore.java",
+    "ForgeSettingsDialog.java",
+    "ChatMgmtGroup.java",
+    "forge.html",
+    "TrainingMemoryEstimator.java",
+    "TrainingMemoryRequest.java",
+    "GpuAdmissionService.java",
+    "GpuAdmissionGate.java",
+    "GpuAdmissionLease.java",
+    "GpuVramInspector/NvidiaSmi/CudaDevice/Fallback classes",
+    "GpuVramMonitor.java",
+    "MemoryAdmissionService.java",
+    "ForgeTrainingRuntime.java",
+    "GpuHardwareAdapter.java",
+    "NvidiaGpuHardwareAdapter.java",
+    "GpuResourceCoordinator.java",
+    "GpuMemoryEstimator.java",
+    "GpuTrainingEngine.java",
+    "GpuTrainingAdapter.java",
+    "EvoLlmTrainer.java",
+    "TrainingCheckpoint.java",
+    "ForgeDeviceSelector.java",
+    "ForgeProductionFailureRemediationTest.java",
+    "GpuSmallProfileSmokeTest.java"
+  ],
+  "tests": [
+    {
+      "id": "S1",
+      "name": "Insufficient VRAM is NOT_STARTED, not divergence, no checkpoint/export",
+      "status": "PASS",
+      "command": "-Dtest=ForgeProductionFailureRemediationTest#scenario1_insufficientVramIsNotStartedNoDivergenceOrCheckpoint",
+      "details": "Admission INSUFFICIENT_VRAM; breakdown components; process list; search winner=null; notStarted=true; allResourceBlocked=true; no .chk files; no export."
+    },
+    {
+      "id": "S2",
+      "name": "Resource-adjusted AUTO selects admissible architecture",
+      "status": "PASS",
+      "command": "-Dtest=ForgeProductionFailureRemediationTest#scenario2_resourceAdjustedAutoSelectsFeasibleConfiguration",
+      "details": "Live constrained budget selects smaller config with vramRequiredWithMargin <= budget and admission READY_GPU."
+    },
+    {
+      "id": "S3",
+      "name": "No-feasible GPU clean termination",
+      "status": "PASS",
+      "command": "-Dtest=ForgeProductionFailureRemediationTest#scenario3_noFeasibleGpuTerminatesCleanly",
+      "details": "Budget 0 -> AutoSizing empty; fallback empty; classification RESOURCE_UNAVAILABLE/INSUFFICIENT_VRAM clean."
+    },
+    {
+      "id": "S4",
+      "name": "Resource recovery recompute from fresh snapshot",
+      "status": "PASS",
+      "command": "-Dtest=ForgeProductionFailureRemediationTest#scenario4_resourceRecoveryRecomputesAutoAndAdmission",
+      "details": "Fresh recheck READY_GPU after recovery; higher capacity selected; unchanged resources do not repeat attempted candidates."
+    },
+    {
+      "id": "S5",
+      "name": "UI/default vs explicit epoch provenance",
+      "status": "PASS",
+      "command": "-Dtest=ForgeProductionFailureRemediationTest#scenario5_explicitUiEpochProvenanceIsRecordedAndDefaultIsNotExplicit",
+      "details": "Restored 10 not explicit -> AUTO 3; explicit ui-user-edit -> 10 with source; legacy labelled honestly; SWT and web defaults/keys verified."
+    },
+    {
+      "id": "S6",
+      "name": "Screening vs final workloads / admission separation",
+      "status": "PASS",
+      "command": "-Dtest=ForgeProductionFailureRemediationTest#scenario6_screeningAndFinalRefinementUseSeparateWorkloads",
+      "details": "Screen seqLen=256 vs final seqLen=2048; screen READY_GPU while final INSUFFICIENT_VRAM on same snapshot."
+    },
+    {
+      "id": "S7",
+      "name": "Candidate failure classification covers all required classes",
+      "status": "PASS",
+      "command": "-Dtest=ForgeProductionFailureRemediationTest#scenario7_candidateFailureClassificationCoversAllClasses",
+      "details": "INSUFFICIENT_VRAM, RESOURCE_UNAVAILABLE, NUMERICAL_DIVERGENCE, TRAINING_FAILED, VALIDATION_FAILED, TIMEOUT, CANCELLED, SUCCESS; resource-blocked candidate not promoted."
+    },
+    {
+      "id": "S8",
+      "name": "Checkpoint recovery including gradient accumulation/scheduler",
+      "status": "PASS",
+      "command": "-Dtest=ForgeCheckpointResumeStateRegressionTest,ForgeGpuBackwardAccumulationRegressionTest,GpuCheckpointStateTest",
+      "details": "Reused existing regression suites; exact CPU resume and gradient/backward accumulation and GPU moments round-trip passed in focused run / GPU module run."
+    },
+    {
+      "id": "S9",
+      "name": "Real GPU integration or BLOCKED with measured reason",
+      "status": "PASS_WITH_BLOCKED_SMALL_PROFILE",
+      "command": "-Dtest=ForgeProductionFailureRemediationTest#scenario9_realGpuIntegrationOrBlockedWithMeasuredReason ; ./mvnw -o -f eu.kalafatic.evolution.gpu/pom.xml test",
+      "details": "Tiny real GPU training PASS with measured occupancy, weights updated, loss finite, ENR allocatedBytes=0 after release. Production-scale live preflight INSUFFICIENT_VRAM with measured values. GpuSmallProfileSmokeTest BLOCKED/Skipped with measured free=1013972992, estimate total=1052MiB > available=967MiB, margin=-182MiB due external llama-server."
+    },
+    {
+      "id": "S10",
+      "name": "Deterministic reproduction of original incident",
+      "status": "PASS",
+      "command": "-Dtest=ForgeProductionFailureRemediationTest#scenario10_deterministicReproductionOfOriginalIncident",
+      "details": "Exact reproduction oldRequiredWithMargin=2602146202, deficit=1248434586, oldParams=110362624 vs canonical=143934464; incident screening rejected; idle AUTO keeps capacity with reduced seqLen; occupied AUTO selects smaller admissible config."
+    },
+    {
+      "id": "E2E",
+      "name": "Bounded production DARWIN/Forge CPU workflow",
+      "status": "PASS",
+      "command": "-Dtest=ForgeProductionFailureRemediationTest#scenario11_boundedProductionDarwinForgeCpuPathUsesProvenanceAndCompletes",
+      "details": "Isolated temp user.home/state/project; real LLMDarwinEngine.orchestrateEvolution; NANO explicit 1 epoch; training-report.json architectureSource=EXPLICIT_PRESET, epochsOverrideSource=ui-user-edit, effectiveEpochs=1; .evo exported; 8.14s."
+    },
+    {
+      "id": "FOCUSED",
+      "name": "Focused Tycho controller/forge/view regression suite",
+      "status": "PASS",
+      "command": "JAVA_HOME=/usr/lib/jvm/java-25-openjdk-amd64 ./mvnw -o -pl eu.kalafatic.evolution.controller.tests -am verify -Dtest=<focused list> -DfailIfNoTests=false",
+      "details": "307 tests run, 0 failures, 0 errors, 0 skipped, BUILD SUCCESS"
+    },
+    {
+      "id": "GPU-MODULE",
+      "name": "GPU module unit/hardware tests",
+      "status": "PASS_WITH_1_BLOCKED",
+      "command": "JAVA_HOME=/usr/lib/jvm/java-25-openjdk-amd64 ./mvnw -o -f eu.kalafatic.evolution.gpu/pom.xml test",
+      "details": "33 tests run, 0 failures, 0 errors, 1 skipped (BLOCKED GpuSmallProfileSmokeTest external occupancy). All other 32 PASS."
+    },
+    {
+      "id": "BUILD-COMPILE",
+      "name": "Compile affected modules",
+      "status": "PASS",
+      "command": "JAVA_HOME=/usr/lib/jvm/java-25-openjdk-amd64 ./mvnw -o -pl eu.kalafatic.evolution.forge.controller,eu.kalafatic.evolution.controller,eu.kalafatic.evolution.view -am compile -DskipTests",
+      "details": "BUILD SUCCESS"
+    },
+    {
+      "id": "FULL-SUITE",
+      "name": "Entire repository test suite",
+      "status": "NOT_TESTED",
+      "command": "not executed",
+      "details": "Only focused 307-test Tycho suite and 33-test GPU module suite were executed; network-dependent/unrelated suites excluded."
+    },
+    {
+      "id": "PROD-GPU-TRAIN",
+      "name": "Full 10-epoch production GPU training",
+      "status": "BLOCKED",
+      "command": "not executed (external llama-server occupancy; no explicit approval to unload or run full training)",
+      "details": "Production-scale workload measured INSUFFICIENT_VRAM on live GPU; never launched."
+    }
+  ],
+  "buildResults": {
+    "java": "openjdk 25 (/usr/lib/jvm/java-25-openjdk-amd64)",
+    "compile": {
+      "status": "PASS",
+      "log": "/tmp/forge-production-failure-remediation/results/forge_remediation_final_compile.log"
+    },
+    "focusedTycho": {
+      "status": "PASS",
+      "testsRun": 307,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0,
+      "log": "/tmp/forge-production-failure-remediation/results/forge_remediation_final_focused_tests.log"
+    },
+    "gpuModule": {
+      "status": "PASS_WITH_1_BLOCKED",
+      "testsRun": 33,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 1,
+      "log": "/tmp/forge-production-failure-remediation/results/forge_remediation_gpu_tests2.log"
+    }
+  },
+  "gpuRuntimeMeasurements": {
+    "incidentLog": {
+      "freeBytes": 1353711616,
+      "oldRequiredWithMargin": 2602146202,
+      "deficit": 1248434586
+    },
+    "liveAtReportCapture": {
+      "tool": "nvidia-smi",
+      "gpu": "NVIDIA GeForce RTX 5070 Ti",
+      "totalMiB": 16303,
+      "usedMiB": 14296,
+      "freeMiB": 1547,
+      "processes": [
+        {
+          "pid": 14652,
+          "name": "gnome-remote-desktop-daemon",
+          "usedMiB": 225
+        },
+        {
+          "pid": 3525882,
+          "name": "llama-server",
+          "usedMiB": 14006,
+          "owner": "ollama"
+        }
+      ]
+    },
+    "scenario9Run": {
+      "measuredOccupancy": "total=16303MiB used=14636MiB free=1207MiB llama-server=14346MiB ollama; gnome-remote-desktop=225MiB",
+      "tinyAdmission": {
+        "state": "READY_GPU",
+        "freeBytes": 1265631232,
+        "admissibleBytes": 602197197,
+        "requiredBytes": 268916608,
+        "marginBytes": 53783322
+      },
+      "tinyTraining": "PASS: optimizer steps > 0, weights changed, finite loss; after training ENR allocatedBytes=0 activeAllocationCount=0; CUDA context ~228MiB process overhead released on JVM exit",
+      "productionScaleAdmission": {
+        "state": "INSUFFICIENT_VRAM",
+        "classification": "INSUFFICIENT_VRAM",
+        "freeBytes": 1265631232,
+        "admissibleBytes": 602197197,
+        "requiredBytes": 3612954624,
+        "safetyMarginBytes": 722590925,
+        "deficitBytes": 3733348352
+      }
+    },
+    "gpuSmallProfileSmoke": {
+      "status": "BLOCKED",
+      "reason": "external GPU occupancy leaves insufficient free VRAM for SMALL profile",
+      "freeBytes": 1013972992,
+      "estimate": "params=186 MiB, grad=186 MiB, moments=373 MiB, activations=119 MiB, total=1052 MiB, available=967 MiB, fits=false, margin=-182 MiB"
+    }
+  },
+  "evidencePaths": [
+    "/tmp/forge-production-failure-remediation/results/forge_remediation_final_focused_tests.log",
+    "/tmp/forge-production-failure-remediation/results/forge_remediation_gpu_tests2.log",
+    "/tmp/forge-production-failure-remediation/results/forge_remediation_final_compile.log",
+    "/tmp/forge-production-failure-remediation/results/eu.kalafatic.evolution.controller.tests.ForgeProductionFailureRemediationTest-output.txt",
+    "/tmp/forge-production-failure-remediation/results/eu.kalafatic.evolution.controller.tests.ForgeProductionFailureRemediationTest.txt",
+    "/tmp/forge-production-failure-remediation/results/live_gpu_occupancy_20261222.txt",
+    "/home/petr/git/evolution-221126/FORGE_PRODUCTION_FAILURE_REMEDIATION_REPORT.md",
+    "/home/petr/git/evolution-221126/FORGE_PRODUCTION_FAILURE_REMEDIATION_REPORT.json"
+  ],
+  "reproductionCommands": [
+    "cd /home/petr/git/evolution-221126",
+    "JAVA_HOME=/usr/lib/jvm/java-25-openjdk-amd64 ./mvnw -o -pl eu.kalafatic.evolution.forge.controller,eu.kalafatic.evolution.controller,eu.kalafatic.evolution.view -am compile -DskipTests",
+    "JAVA_HOME=/usr/lib/jvm/java-25-openjdk-amd64 ./mvnw -o -pl eu.kalafatic.evolution.controller.tests -am verify -Dtest=ForgeProductionFailureRemediationTest -DfailIfNoTests=false",
+    "JAVA_HOME=/usr/lib/jvm/java-25-openjdk-amd64 ./mvnw -o -pl eu.kalafatic.evolution.controller.tests -am verify -Dtest=<focused list: AutoSizingAndEpochProvenanceRegressionTest,AutoSizingProductionIntegrationTest,AutoSizingServiceTest,AutoSizingSmallCorpusFixedVocabRegressionTest,CheckpointContinuationTest,CosmopediaTokenizerSuitabilityTest,CpuGpuSchedulerParityTest,CudaDiagnosticServiceTest,DatasetAcquisitionAndSizeTest,DatasetAdmissionSemanticsTest,DatasetBuilderInstructionMaskTest,DatasetQualificationAndAdmissionTest,DatasetQualificationDiagnosticsRegressionTest,DatasetQualityAndLeakageVerificationTest,DatasetSelectionAndAdapterIntegrationTest,ForgeAutoConfiguratorTest,ForgeBestCheckpointRestoreTest,ForgeCheckpointResumeStateRegressionTest,ForgeEpochOverridePropagationTest,ForgeEpochResolutionTest,ForgeExperimentStoreTest,ForgeForensicTrainingAuditTest,ForgeGpuBackwardAccumulationRegressionTest,ForgeGpuStreamingWeightUpdateTest,ForgeGpuVerificationServiceTest,ForgeLifecycleStopPauseResumeAbortTest,ForgeNumericalGateUsesValidationLossTest,ForgeSemanticGateTest,ForgeStepAccountingAndLossCorrectnessTest,ForgeTrainingIntegrityAndSyncTest,GpuAdapterCpuParityTest,GpuSchedulerMathTest,GpuStreamingLrScheduleTest,GpuTrainingThroughputPilotTest,JsonlSourceAccountingRegressionTest,MarkdownCleanerAndTokenizerAuditTest,PadPlaceholderTokenRegressionTest,SimpleBPETokenizerDecoderTest,SimpleBPETokenizerRareCharFallbackTest,StreamingInstructionMaskAndValidationPolicyTest,StreamingTrainingDataTest,TokenizerCorpusCoverageTest,TokenizerFittingIsolationTest,TokenizerVocabularyUtilizationRegressionTest,TrainingAndArtifactLifecycleVerificationTest,TrainingCheckpointControllerStateTest,TrainingCheckpointTokenAccountingTest,TrainingDataPreparationPipelineTest,TrainingResumeLifecycleTest,UniversalDatasetPreparationPipelineTest,ForgeProductionFailureRemediationTest,GpuAdmissionServiceTest,GpuInterventionServiceTest,GpuVramMonitorLeaseTest,MemoryAdmissionServiceTest,VramReleaseCoordinatorTest,ForgeWorkloadConsistencyTest> -DfailIfNoTests=false",
+    "JAVA_HOME=/usr/lib/jvm/java-25-openjdk-amd64 ./mvnw -o -f eu.kalafatic.evolution.gpu/pom.xml test",
+    "nvidia-smi --query-gpu=name,memory.total,memory.used,memory.free --format=csv,noheader,nounits && nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader,nounits"
+  ],
+  "remainingRisks": [
+    "External ollama/llama-server continues to occupy ~14 GiB VRAM; production-scale GPU admission is correctly rejected as INSUFFICIENT_VRAM until the user frees VRAM or selects explicit CPU. No external process was terminated or unloaded.",
+    "Full production-scale GPU training (including original 10-epoch Cosmopedia run) was not executed; only tiny real-GPU training and bounded production CPU orchestration were executed.",
+    "Entire repository test suite not executed; focused 307-test Forge/controller suite and 33-test GPU module suite executed.",
+    "PDE launch uses ignored bin/ outputs; Tycho build updated target/classes and wrappers; Eclipse workspace build/relaunch is required for PDE runtime.",
+    "Legacy ForgeOrchestratorImpl job path was not changed; the production DARWIN/Forge LLMDarwinEngine path was remediated."
+  ]
+}

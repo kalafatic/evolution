@@ -1,5 +1,9 @@
 package eu.kalafatic.evolution.forge.controller.service.sizing;
 
+import eu.kalafatic.evolution.forge.controller.service.gpu.GpuAdmissionService;
+import eu.kalafatic.evolution.forge.controller.service.gpu.TrainingMemoryEstimate;
+import eu.kalafatic.evolution.forge.controller.service.gpu.TrainingMemoryEstimator;
+import eu.kalafatic.evolution.forge.controller.service.gpu.TrainingMemoryRequest;
 import eu.kalafatic.evolution.forge.controller.service.impl.ForgeAutoConfigurator;
 
 import java.util.ArrayList;
@@ -60,23 +64,40 @@ public final class AutoSizingService {
         int budget = maxCandidates > 0 ? maxCandidates : 6;
         long sizingTokens = Math.max(1024L, profile.effectiveTokens);
 
+        boolean actualSmallVocab = fixedVocabSize > 0 && fixedVocabSize < 1024;
         int vocab = fixedVocabSize > 0
-                ? Math.max(1024, fixedVocabSize)
+                ? fixedVocabSize
                 : ForgeAutoConfigurator.suggestVocabularySize(sizingTokens);
-        vocab = Math.max(1024, vocab);
+        if (fixedVocabSize <= 0) vocab = Math.max(1024, vocab);
 
         // Genuinely different architectures: vary width (dModel) and depth (blocks).
-        int[] dModels = { 128, 256, 512, 1024 };
-        int[] blocksPerD = { 2, 4, 6, 8 };
+        // When the caller supplies the ACTUAL compacted tokenizer vocabulary and it is
+        // small (<1024), the legacy 1024-vocabulary floor and >=787k minimum grid made
+        // every small corpus infeasible. Include genuinely small architectures only for
+        // that actual-vocabulary case; the default no-vocab grid (and its resource
+        // admission behavior) is unchanged.
+        int[] dModels = actualSmallVocab
+                ? new int[] { 16, 32, 64, 128, 256, 512 }
+                : new int[] { 128, 256, 512, 1024 };
+        int[] blocksPerD = actualSmallVocab
+                ? new int[] { 1, 2, 4, 6 }
+                : new int[] { 2, 4, 6, 8 };
 
         List<TrainingConfiguration> candidates = new ArrayList<>();
         Set<String> seen = new LinkedHashSet<>();
+        TrainingMemoryEstimator memoryEstimator = new TrainingMemoryEstimator();
+
+        // A GPU-present profile with no positive available VRAM budget cannot admit any
+        // workload: return no feasible candidate rather than selecting an unadmitted model.
+        if (hw.gpuAvailable && hw.vramBytes <= 0) {
+            return candidates;
+        }
 
         for (int dModel : dModels) {
             for (int blocks : blocksPerD) {
                 int heads = Math.max(1, dModel / 64);
                 int dff = 4 * dModel;
-                int seqLen = Math.min(4096, Math.max(128, dModel * 4));
+                int defaultSeqLen = Math.min(4096, Math.max(128, dModel * 4));
                 long params = ForgeAutoConfigurator.countParameters(vocab, dModel, heads, blocks, dff);
 
                 // Data efficiency band: reject wildly over- or under-parameterized designs.
@@ -88,16 +109,48 @@ public final class AutoSizingService {
                 // Batch is derived from sequence length and the available accelerator budget;
                 // accumulation splits the effective batch into memory-bounded micro-batches.
                 long memoryForBatch = hw.gpuAvailable && hw.vramBytes > 0 ? hw.vramBytes : 0L;
+                int seqLen = defaultSeqLen;
                 int batchSize = ForgeAutoConfigurator.suggestBatchSize(seqLen, memoryForBatch);
                 int accumulationSteps = Math.min(4, Math.max(1, batchSize));
-                long deviceBytes = estimateDeviceBytes(params, seqLen, batchSize);
-                long heapBytes = eu.kalafatic.evolution.forge.controller.service.memory.MemoryAdmissionService
-                        .estimateTrainingWorkingSetBytes(params, seqLen, batchSize, blocks, dModel, dff);
-
-                // Resource feasibility: reject candidates that exceed the budget.
-                if (hw.gpuAvailable && hw.vramBytes > 0 && deviceBytes > hw.vramBytes) {
+                TrainingMemoryEstimate memEstimate = memoryEstimator.estimate(new TrainingMemoryRequest(
+                        vocab, dModel, blocks, heads, dff, seqLen, batchSize, accumulationSteps,
+                        "auto-candidate v" + vocab + "-d" + dModel + "-l" + blocks));
+                if (memEstimate == null || !memEstimate.complete) {
                     continue;
                 }
+                long deviceBytesBase = memEstimate.requiredBytes;
+                long deviceBytes = deviceBytesBase
+                        + Math.round(deviceBytesBase * GpuAdmissionService.DEFAULT_SAFETY_MARGIN_RATIO);
+
+                // Resource-aware adaptation: if the default sequence length for this width does
+                // not fit, reduce maxSeqLen (keeping the dataset-derived architecture/capacity)
+                // to the largest sequence length that fits the live budget. Never lower the
+                // safety margin or admit an infeasible workload.
+                if (hw.gpuAvailable && deviceBytes > hw.vramBytes) {
+                    int feasibleSeq = maxFeasibleSeqLen(memoryEstimator, hw, vocab, dModel, heads,
+                            blocks, dff, defaultSeqLen);
+                    if (feasibleSeq <= 0) {
+                        continue;
+                    }
+                    seqLen = feasibleSeq;
+                    batchSize = ForgeAutoConfigurator.suggestBatchSize(seqLen, memoryForBatch);
+                    accumulationSteps = Math.min(4, Math.max(1, batchSize));
+                    memEstimate = memoryEstimator.estimate(new TrainingMemoryRequest(
+                            vocab, dModel, blocks, heads, dff, seqLen, batchSize, accumulationSteps,
+                            "auto-candidate v" + vocab + "-d" + dModel + "-l" + blocks +
+                                    " seqLenReduced=" + seqLen + "/" + defaultSeqLen));
+                    if (memEstimate == null || !memEstimate.complete) {
+                        continue;
+                    }
+                    deviceBytesBase = memEstimate.requiredBytes;
+                    deviceBytes = deviceBytesBase
+                            + Math.round(deviceBytesBase * GpuAdmissionService.DEFAULT_SAFETY_MARGIN_RATIO);
+                    if (deviceBytes > hw.vramBytes) {
+                        continue;
+                    }
+                }
+                long heapBytes = eu.kalafatic.evolution.forge.controller.service.memory.MemoryAdmissionService
+                        .estimateTrainingWorkingSetBytes(params, seqLen, batchSize, blocks, dModel, dff);
                 if (hw.ramBytes > 0 && heapBytes > hw.ramBytes) {
                     continue;
                 }
@@ -126,8 +179,9 @@ public final class AutoSizingService {
                         .datasetProfileId(profile.profileId)
                         .hardwareProfileId(hw.toString())
                         .algorithmVersion(ALGORITHM_VERSION)
-                        .rationale(String.format("effectiveTokens=%d params=%d tokens/param=%.1f batch=%d acc=%d",
-                                sizingTokens, params, tokensPerParam, batchSize, accumulationSteps))
+                        .rationale(String.format("effectiveTokens=%d params=%d tokens/param=%.1f batch=%d acc=%d vramBase=%d vramRequiredWithMargin=%d",
+                                sizingTokens, params, tokensPerParam, batchSize, accumulationSteps,
+                                deviceBytesBase, deviceBytes))
                         .seed(42)
                         .build());
             }
@@ -153,6 +207,40 @@ public final class AutoSizingService {
         return candidates;
     }
 
+    /**
+     * Largest sequence length in [128, defaultSeqLen] whose admission-equivalent memory
+     * (base + safety margin) fits {@code hw.vramBytes}, or -1 when even 128 does not fit.
+     */
+    private static int maxFeasibleSeqLen(TrainingMemoryEstimator estimator, HardwareProfile hw,
+                                         int vocab, int dModel, int heads, int blocks, int dff,
+                                         int defaultSeqLen) {
+        int lo = 128;
+        int hi = Math.min(Math.max(128, defaultSeqLen), 4096);
+        int best = -1;
+        long memoryForBatch = hw.vramBytes;
+        while (lo <= hi) {
+            int mid = (lo + hi) >>> 1;
+            int batch = ForgeAutoConfigurator.suggestBatchSize(mid, memoryForBatch);
+            int acc = Math.min(4, Math.max(1, batch));
+            TrainingMemoryEstimate est = estimator.estimate(new TrainingMemoryRequest(
+                    vocab, dModel, blocks, heads, dff, mid, batch, acc,
+                    "auto-candidate-feasibility v" + vocab + "-d" + dModel + "-l" + blocks));
+            if (est == null || !est.complete) {
+                hi = mid - 1;
+                continue;
+            }
+            long required = est.requiredBytes
+                    + Math.round(est.requiredBytes * GpuAdmissionService.DEFAULT_SAFETY_MARGIN_RATIO);
+            if (required <= hw.vramBytes) {
+                best = mid;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        return best;
+    }
+
     /** Selects the top-ranked feasible candidate, or {@code null} when none is feasible. */
     public static TrainingConfiguration selectBest(DatasetProfile profile, HardwareProfile hw) {
         return selectBest(profile, hw, -1);
@@ -165,8 +253,10 @@ public final class AutoSizingService {
     }
 
     /**
-     * Conservative device-memory estimate: weights (4 B) + gradients (4 B) + AdamW moments
-     * (8 B) per parameter, plus forward+backward activations for the batch.
+     * Legacy conservative device-memory helper retained for API compatibility. Candidate
+     * generation uses the authoritative workload-specific {@link TrainingMemoryEstimator}
+     * (which reuses the shared GPU runtime activation-scratch model) instead of this
+     * simplified formula.
      */
     public static long estimateDeviceBytes(long paramCount, int seqLen, int batch) {
         long modelAndOptimizer = paramCount * 16L;

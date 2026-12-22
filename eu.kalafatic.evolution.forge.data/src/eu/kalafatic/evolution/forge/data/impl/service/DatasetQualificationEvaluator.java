@@ -978,6 +978,7 @@ public final class DatasetQualificationEvaluator {
         long minTokens = Long.MAX_VALUE, maxTokens = 0;
         Map<String, Long> seqBuckets = new LinkedHashMap<>();
         Set<Integer> usedTokenIds = new HashSet<>();
+        Map<Integer, Long> tokenFreq = new HashMap<>();
         Map<String, JSONObject> perLang = new LinkedHashMap<>();
         boolean unkKnown = tokenizer instanceof SimpleBPETokenizer;
         int unkId = unkKnown ? ((SimpleBPETokenizer) tokenizer).getUnkTokenId() : -1;
@@ -1004,6 +1005,7 @@ public final class DatasetQualificationEvaluator {
             seqBuckets.merge(bucket, 1L, Long::sum);
             for (Integer id : ids) {
                 usedTokenIds.add(id);
+                tokenFreq.merge(id, 1L, Long::sum);
                 if (unkKnown && id != null && id == unkId) unknownTokens++;
             }
             String lang = str(s.getMetadata().get("detectedLanguage"), "unknown");
@@ -1045,6 +1047,75 @@ public final class DatasetQualificationEvaluator {
             tok.put("unknownMethod", "tokenizer does not expose an UNK id; coverage is distinct-used-id ratio");
         }
         tok.put("usedDistinctTokenIds", usedTokenIds.size());
+        // Vocabulary-utilization and fallback metrics. "Real" vocabulary excludes synthetic
+        // <pad_N> placeholders; byte tokens and special tokens are counted separately because
+        // a byte-fallback inventory is legitimately unused on clean ASCII text and must not
+        // be misread as vocabulary underutilization.
+        int usedDistinct = usedTokenIds.size();
+        int realVocab = tokenizer instanceof SimpleBPETokenizer
+                ? ((SimpleBPETokenizer) tokenizer).getRealVocabSize() : tokenizer.getVocabSize();
+        int activeVocab = 0, byteVocab = 0, specialVocab = 0, placeholderVocab = 0;
+        if (tokenizer instanceof SimpleBPETokenizer bpe2) {
+            for (String token : bpe2.getVocab().keySet()) {
+                if (token.startsWith("<pad_")) { placeholderVocab++; continue; }
+                if (SimpleBPETokenizer.isByteToken(token)) { byteVocab++; continue; }
+                if (SimpleBPETokenizer.isSpecialToken(token)) { specialVocab++; continue; }
+                activeVocab++;
+            }
+        } else {
+            activeVocab = Math.max(0, realVocab);
+        }
+        long usedActiveIds = 0, usedByteIds = 0, usedSpecialIds = 0;
+        long byteTokenOccurrences = 0, charTokenOccurrences = 0;
+        long activeTokenOccurrences = 0, specialTokenOccurrences = 0;
+        long singletonIds = 0;
+        double tokenEntropy = 0.0;
+        if (tokenizer instanceof SimpleBPETokenizer bpe3 && totalTokens > 0) {
+            for (Map.Entry<Integer, Long> e : tokenFreq.entrySet()) {
+                long c = e.getValue();
+                if (c == 1L) singletonIds++;
+                double p = (double) c / totalTokens;
+                tokenEntropy -= p * Math.log(p);
+                String token = bpe3.getToken(e.getKey());
+                if (token == null) continue;
+                if (SimpleBPETokenizer.isByteToken(token)) {
+                    usedByteIds++;
+                    byteTokenOccurrences += c;
+                } else if (SimpleBPETokenizer.isSpecialToken(token)) {
+                    usedSpecialIds++;
+                    specialTokenOccurrences += c;
+                } else {
+                    usedActiveIds++;
+                    activeTokenOccurrences += c;
+                    if (token.codePointCount(0, token.length()) == 1
+                            && !SimpleBPETokenizer.METASPACE.equals(token)) {
+                        charTokenOccurrences += c;
+                    }
+                }
+            }
+        }
+        tok.put("configuredVocabSize", tokenizer.getVocabSize());
+        tok.put("realVocabSize", realVocab);
+        tok.put("paddingPlaceholderCount", placeholderVocab);
+        tok.put("byteTokenVocabularyCount", byteVocab);
+        tok.put("specialTokenVocabularyCount", specialVocab);
+        tok.put("activeVocabularySize", activeVocab);
+        tok.put("usedRealTokenIds", usedDistinct);
+        tok.put("unusedRealTokenIds", Math.max(0, realVocab - usedDistinct));
+        tok.put("unusedActiveTokenIds", Math.max(0, activeVocab - (int) usedActiveIds));
+        tok.put("usedActiveTokenIds", usedActiveIds);
+        tok.put("usedByteTokenIds", usedByteIds);
+        tok.put("usedSpecialTokenIds", usedSpecialIds);
+        tok.put("vocabularyUtilization", realVocab == 0 ? 0.0 : round((double) usedDistinct / realVocab));
+        tok.put("activeVocabularyUtilization", activeVocab == 0 ? 0.0 : round((double) usedActiveIds / activeVocab));
+        tok.put("singletonTokenIdCount", singletonIds);
+        tok.put("tokenEntropyNats", round(tokenEntropy));
+        tok.put("byteFallbackTokenCount", byteTokenOccurrences);
+        tok.put("byteFallbackTokenRate", totalTokens == 0 ? 0.0 : round((double) byteTokenOccurrences / totalTokens));
+        tok.put("characterTokenCount", charTokenOccurrences);
+        tok.put("characterTokenRate", totalTokens == 0 ? 0.0 : round((double) charTokenOccurrences / totalTokens));
+        tok.put("activeTokenRate", totalTokens == 0 ? 0.0 : round((double) activeTokenOccurrences / totalTokens));
+        tok.put("specialTokenRate", totalTokens == 0 ? 0.0 : round((double) specialTokenOccurrences / totalTokens));
         JSONObject langOut = new JSONObject();
         for (Map.Entry<String, JSONObject> e : perLang.entrySet()) {
             JSONObject l = e.getValue();
@@ -1061,8 +1132,26 @@ public final class DatasetQualificationEvaluator {
         if (sampled == 0) issues.add("no sampled documents");
         if (emptyRate > 0.05) issues.add("empty tokenization rate " + round(emptyRate));
         if (!Double.isNaN(unkRate) && unkRate > 0.15) issues.add("unknown-token rate " + round(unkRate));
-        if (tok.optDouble("bytesPerToken", 0) > 0 && tok.optDouble("bytesPerToken", 0) < 1.0) {
-            issues.add("low bytes-per-token " + tok.optDouble("bytesPerToken"));
+        double bytesPerToken = tok.optDouble("bytesPerToken", 0.0);
+        double byteFallbackRate = tok.optDouble("byteFallbackTokenRate", 0.0);
+        double activeUtil = tok.optDouble("activeVocabularyUtilization", 1.0);
+        // Suitability is based on whether the tokenizer actually represents the corpus
+        // efficiently, not on the configured vocabulary size alone. A tiny tokenizer whose
+        // active vocabulary is exhausted falls back to per-byte tokens and produces near
+        // character-level tokenization (bytes/token ~= 1). The thresholds only apply to
+        // non-trivial corpora and are accompanied by explicit metrics so small legitimate
+        // datasets are not rejected merely for having a small vocabulary.
+        if (totalChars >= 512 && bytesPerToken > 0 && bytesPerToken < 1.25) {
+            issues.add("low compression: bytes/token " + round(bytesPerToken) + " (<1.25)");
+        }
+        if (totalChars >= 512 && totalTokens > 0 && byteFallbackRate > 0.50) {
+            issues.add("excessive byte-fallback token rate " + round(byteFallbackRate));
+        }
+        if (totalChars >= 512 && activeVocab >= 16 && activeUtil < 0.10) {
+            issues.add("very low active-vocabulary utilization " + round(activeUtil));
+        }
+        if (totalChars >= 512 && usedDistinct < 8) {
+            issues.add("insufficient distinct token diversity (" + usedDistinct + " used ids)");
         }
         boolean suitable = issues.isEmpty();
         tok.put("suitable", suitable);

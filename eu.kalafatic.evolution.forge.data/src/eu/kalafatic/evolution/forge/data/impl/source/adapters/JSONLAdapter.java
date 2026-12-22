@@ -74,6 +74,8 @@ public class JSONLAdapter implements StreamingDatasetSourceAdapter {
         context.log("[forge.dataset] Preparing source JSONL: " + file.getName());
         int linesCount = 0, emptyLinesCount = 0, validJsonCount = 0, invalidJsonCount = 0;
         int rejectedConversationCount = 0, unsupportedStructureCount = 0, accepted = 0;
+        int invalidEncodingCount = 0, invalidMetadataCount = 0, missingFieldCount = 0;
+        String sourcePath = file.getAbsolutePath();
         InputStream fis = new FileInputStream(file);
         if (file.getName().endsWith(".gz")) fis = new GZIPInputStream(fis);
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(fis, StandardCharsets.UTF_8))) {
@@ -82,33 +84,108 @@ public class JSONLAdapter implements StreamingDatasetSourceAdapter {
                 if (context != null && context.isCancelled()) break;
                 linesCount++;
                 String trimmed = line.trim();
-                if (trimmed.isEmpty()) { emptyLinesCount++; continue; }
+                if (trimmed.isEmpty()) {
+                    emptyLinesCount++;
+                    if (context != null) context.recordPhysicalSourceLine(sourcePath, linesCount,
+                            "EMPTY_LINE", "blank_or_whitespace_line", null);
+                    continue;
+                }
+                // Invalid UTF-8 is decoded by the InputStreamReader with U+FFFD replacement
+                // characters. Record the physical line explicitly instead of letting the
+                // JSON parser fail with a misleading malformed-JSON reason.
+                if (trimmed.indexOf('\uFFFD') >= 0) {
+                    invalidEncodingCount++;
+                    if (context != null) context.recordPhysicalSourceLine(sourcePath, linesCount,
+                            "INVALID_ENCODING", "replacement_character_detected", null);
+                    continue;
+                }
                 JSONObject json;
                 try {
                     json = new JSONObject(trimmed);
                     validJsonCount++;
                 } catch (Exception ex) {
                     invalidJsonCount++;
+                    if (context != null) context.recordPhysicalSourceLine(sourcePath, linesCount,
+                            "MALFORMED_JSON", "JSON parse error: " + ex.getMessage(), null);
                     continue;
                 }
-                NormalizedSample sample = parseJsonObject(json, file.getName(), linesCount);
+                String skippedReason = classifySkippedJson(json);
+                NormalizedSample sample = skippedReason == null
+                        ? parseJsonObject(json, file.getName(), linesCount) : null;
                 if (sample != null) {
                     AdapterSupport.applyCommon(sample, file, "jsonl", "application/x-ndjson", 1.0, "line " + linesCount);
+                    sample.getMetadata().put("sourceLine", (long) linesCount);
                     eu.kalafatic.evolution.forge.data.api.CanonicalSampleMetadata.addTransformation(sample, "jsonl-parse");
+                    if (context != null) context.recordPhysicalSourceLine(sourcePath, linesCount,
+                            "PARSED", null, sample.getId());
                     accepted++;
                     sink.accept(sample);
-                } else if (json.has("text") && json.optString("text", "").contains("<|im_start|>")) {
-                    rejectedConversationCount++;
                 } else {
-                    unsupportedStructureCount++;
+                    String reason = skippedReason != null ? skippedReason : classifyUnsupportedJson(json);
+                    String outcome;
+                    if ("INVALID_METADATA".equals(reason)) { outcome = "INVALID_METADATA"; invalidMetadataCount++; }
+                    else if ("MISSING_REQUIRED_FIELD".equals(reason)) { outcome = "MISSING_REQUIRED_FIELD"; missingFieldCount++; }
+                    else if ("NULL_TEXT".equals(reason)) { outcome = "MISSING_REQUIRED_FIELD"; missingFieldCount++; }
+                    else { outcome = "UNSUPPORTED_RECORD"; unsupportedStructureCount++; }
+                    if (json.has("text") && json.optString("text", "").contains("<|im_start|>")) {
+                        rejectedConversationCount++;
+                    }
+                    if (context != null) context.recordPhysicalSourceLine(sourcePath, linesCount,
+                            outcome, reason, json.has("id") && !json.isNull("id") ? json.optString("id", null) : null);
                 }
             }
         }
         if (context != null) {
             context.log(String.format(
-                "[forge.dataset] JSONL Read lines: %d (empty: %d), Valid JSON: %d, Invalid JSON: %d, Invalid conversations: %d, Unsupported structures: %d, Accepted samples: %d",
-                linesCount, emptyLinesCount, validJsonCount, invalidJsonCount, rejectedConversationCount, unsupportedStructureCount, accepted));
+                "[forge.dataset] JSONL Read lines: %d (empty: %d), Valid JSON: %d, Invalid JSON: %d, Invalid encoding: %d, Invalid metadata: %d, Missing/null fields: %d, Invalid conversations: %d, Unsupported structures: %d, Accepted samples: %d, Physical lines accounted: %d",
+                linesCount, emptyLinesCount, validJsonCount, invalidJsonCount, invalidEncodingCount,
+                invalidMetadataCount, missingFieldCount, rejectedConversationCount, unsupportedStructureCount,
+                accepted, linesCount));
         }
+    }
+
+    /** Classifies a JSON object that cannot be converted into a usable training record. */
+    private static String classifySkippedJson(JSONObject json) {
+        if (json == null) return "MISSING_REQUIRED_FIELD";
+        if (json.has("metadata") && !json.isNull("metadata") && !(json.get("metadata") instanceof JSONObject)) {
+            return "INVALID_METADATA";
+        }
+        if (json.has("type") && !json.isNull("type") && !(json.get("type") instanceof String)) {
+            return "INVALID_METADATA";
+        }
+        if (json.has("qualityScore") && !json.isNull("qualityScore") && !(json.get("qualityScore") instanceof Number)) {
+            return "INVALID_METADATA";
+        }
+        if (json.has("language") && !json.isNull("language") && !(json.get("language") instanceof String)) {
+            return "INVALID_METADATA";
+        }
+        if (json.has("id") && !json.isNull("id") && !(json.get("id") instanceof String)) {
+            return "INVALID_METADATA";
+        }
+        if (json.has("type") && !json.isNull("type")) {
+            String rawType = json.optString("type", "").trim();
+            if (!rawType.isEmpty()) {
+                boolean known = false;
+                for (TrainingSampleType t : TrainingSampleType.values()) {
+                    if (t.name().equalsIgnoreCase(rawType)) { known = true; break; }
+                }
+                if (!known) return "UNSUPPORTED_RECORD_TYPE";
+            }
+        }
+        if ((json.has("text") && json.isNull("text"))) return "NULL_TEXT";
+        if ((json.has("instruction") && json.isNull("instruction"))
+                || (json.has("response") && json.isNull("response"))) return "MISSING_REQUIRED_FIELD";
+        return null;
+    }
+
+    private static String classifyUnsupportedJson(JSONObject json) {
+        if (json == null) return "MISSING_REQUIRED_FIELD";
+        boolean hasText = json.has("text") && !json.isNull("text") && !json.optString("text", "").trim().isEmpty();
+        boolean hasInstr = (json.has("instruction") || json.has("prompt")) && !json.isNull("instruction") && !json.isNull("prompt");
+        boolean hasResp = (json.has("response") || json.has("answer") || json.has("output")) && !json.isNull("response") && !json.isNull("answer") && !json.isNull("output");
+        boolean hasMessages = json.has("messages") || json.has("conversationMessages") || json.has("conversations") || json.has("dialog");
+        if (!hasText && !hasInstr && !hasResp && !hasMessages) return "MISSING_REQUIRED_FIELD";
+        return "UNSUPPORTED_RECORD_OR_CONVERSATION";
     }
 
     public static NormalizedSample parseJsonObject(JSONObject json, String sourceName) {
@@ -318,7 +395,9 @@ public class JSONLAdapter implements StreamingDatasetSourceAdapter {
     }
 
     private static boolean isMetadataKey(String key) {
-        return key.equals("url") || key.equals("etag") || key.equals("sha1") || key.equals("sha256") ||
+        return key.equals("id") || key.equals("type") || key.equals("category") || key.equals("language") ||
+               key.equals("qualityscore") || key.equals("conversationid") || key.equals("source") ||
+               key.equals("url") || key.equals("etag") || key.equals("sha1") || key.equals("sha256") ||
                key.equals("md5") || key.equals("hash") || key.equals("checksum") || key.equals("download_url") ||
                key.equals("dataset_name") || key.equals("config") || key.equals("split") || key.equals("revision") ||
                key.equals("num_bytes") || key.equals("created_at") || key.equals("modified_at") || key.equals("status") ||

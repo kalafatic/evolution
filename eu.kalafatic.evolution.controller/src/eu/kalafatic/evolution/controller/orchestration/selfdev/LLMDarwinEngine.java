@@ -60,14 +60,21 @@ import eu.kalafatic.evolution.forge.trainer.impl.llm.EvoLlmTrainer;
 import eu.kalafatic.evolution.forge.trainer.device.GpuTrainingAdapter;
 import eu.kalafatic.evolution.forge.trainer.device.ForgeDeviceSelector;
 import eu.kalafatic.evolution.forge.trainer.device.TrainingDevice;
+import eu.kalafatic.evolution.forge.controller.service.gpu.GpuAdmissionBlockedException;
 import eu.kalafatic.evolution.forge.controller.service.gpu.GpuAdmissionGate;
 import eu.kalafatic.evolution.forge.controller.service.gpu.GpuAdmissionLease;
 import eu.kalafatic.evolution.forge.controller.service.gpu.GpuAdmissionResult;
 import eu.kalafatic.evolution.forge.controller.service.gpu.GpuAdmissionService;
+import eu.kalafatic.evolution.forge.controller.service.gpu.GpuAdmissionState;
+import eu.kalafatic.evolution.forge.controller.service.gpu.GpuMemoryDiagnostics;
+import eu.kalafatic.evolution.forge.controller.service.gpu.GpuVramInspector;
 import eu.kalafatic.evolution.forge.controller.service.gpu.GpuVramMonitor;
+import eu.kalafatic.evolution.forge.controller.service.gpu.GpuVramSnapshot;
 import eu.kalafatic.evolution.forge.controller.service.gpu.NvidiaSmiGpuVramInspector;
 import eu.kalafatic.evolution.forge.controller.service.gpu.CudaDeviceGpuVramInspector;
 import eu.kalafatic.evolution.forge.controller.service.gpu.FallbackGpuVramInspector;
+import eu.kalafatic.evolution.forge.controller.service.gpu.TrainingFailureClass;
+import eu.kalafatic.evolution.forge.controller.service.gpu.TrainingFailureClassifier;
 import eu.kalafatic.evolution.forge.controller.service.gpu.TrainingMemoryRequest;
 import eu.kalafatic.evolution.forge.controller.service.impl.ForgeAutoConfigurator;
 import eu.kalafatic.evolution.forge.controller.service.memory.MemoryAdmissionService;
@@ -213,9 +220,19 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		public boolean failed;
 		public String failureReason;
 		public List<float[]> trainedWeights;
+		public TrainingFailureClass failureClass;
+		public boolean started;
 
 		public CandidateResult(String name, LlmConfig config, double loss, long paramCount, long durationMs,
 				double fitness, boolean failed, String failureReason, List<float[]> trainedWeights) {
+			this(name, config, loss, paramCount, durationMs, fitness, failed, failureReason,
+					trainedWeights, failed ? TrainingFailureClass.TRAINING_FAILED : TrainingFailureClass.SUCCESS,
+					!failed);
+		}
+
+		public CandidateResult(String name, LlmConfig config, double loss, long paramCount, long durationMs,
+				double fitness, boolean failed, String failureReason, List<float[]> trainedWeights,
+				TrainingFailureClass failureClass, boolean started) {
 			this.name = name;
 			this.config = copyConfig(config);
 			this.loss = loss;
@@ -225,6 +242,9 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			this.failed = failed;
 			this.failureReason = failureReason;
 			this.trainedWeights = trainedWeights;
+			this.failureClass = failureClass != null ? failureClass
+					: (failed ? TrainingFailureClass.TRAINING_FAILED : TrainingFailureClass.SUCCESS);
+			this.started = started;
 		}
 
 		public CandidateResult(String name, LlmConfig config, double loss, long paramCount, long durationMs,
@@ -687,12 +707,22 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		// of the run so a prior run's abort/pressure state can never leak into this run.
 		forgeOomAborted.set(false);
 		memoryAdmission.resetPressure();
+		lastAutoSizingBudgetBytes = -1L;
+		lastAutoSizingFailureClass = null;
+		lastAutoSizingFailureMessage = null;
+		lastSearchFailureClass = null;
+		lastSearchFailureMessage = null;
+		lastSearchCandidatesJson = null;
+		lastLegacyFailureClass = null;
+		lastLegacyFailureMessage = null;
+		lastLegacyStarted = false;
 		long overallForgingStartTime = System.currentTimeMillis();
 		context.setStartTime(Instant.now());
 		OrchestrationState state = context.getOrchestrationState();
 		iterationManager.transition(SystemState.INIT, context);
 
 		context.log("[FORGE] Darwin LLM Evolution Instance Started.");
+		logGpuLifecycle("run", "start");
 
 		// Unify the session identity: the ONE global EVO session (UUID) is authoritative.
 		// The task context may carry the legacy chat id; map it to the global UUID and bind
@@ -1028,6 +1058,13 @@ public class LLMDarwinEngine extends ADarwinEngine {
 								cleanCorpusChars, autoConfig.vocabSize);
 						if (refined != null) {
 							autoConfig = refined;
+							lastAutoSizingFailureClass = null;
+							lastAutoSizingFailureMessage = null;
+						} else {
+							context.log("[FORGE][AUTO] Refined sizing found no candidate; retaining preliminary "
+									+ "resource-feasible configuration " + autoConfig);
+							lastAutoSizingFailureClass = null;
+							lastAutoSizingFailureMessage = null;
 						}
 						context.log("[FORGE][AUTO] Token count refined: preparation-estimate=" + estimatedTokens
 								+ ", measured-sample-tokens=" + measuredSampleTokens
@@ -1040,6 +1077,21 @@ public class LLMDarwinEngine extends ADarwinEngine {
 							+ measuredEx.getMessage() + "); keeping preparation token estimate="
 							+ estimatedTokens);
 				}
+			}
+			if (autoConfig == null) {
+				JSONObject autoDetails = new JSONObject();
+				autoDetails.put("architectureSource", "AUTO");
+				autoDetails.put("autoSizingTokens", autoSizingTokens);
+				autoDetails.put("tokenCountMethod", tokenCountMethod);
+				autoDetails.put("vramBudgetBytes", lastAutoSizingBudgetBytes);
+				autoDetails.put("vramFreeBytes", memoryAdmission.snapshot().vramFree);
+				autoDetails.put("failureClass", lastAutoSizingFailureClass != null
+						? lastAutoSizingFailureClass.name() : TrainingFailureClass.RESOURCE_UNAVAILABLE.name());
+				return abortForgeBeforeTraining(sid, iterationManager, "auto-sizing",
+						lastAutoSizingFailureClass != null ? lastAutoSizingFailureClass
+								: TrainingFailureClass.RESOURCE_UNAVAILABLE,
+						lastAutoSizingFailureMessage != null ? lastAutoSizingFailureMessage
+								: "No feasible AUTO configuration", autoDetails);
 			}
 			context.log("[FORGE][AUTO] Autonomous configuration derived from dataset (tokens=" + autoSizingTokens
 					+ ", method=" + tokenCountMethod + "): " + autoConfig.rationale);
@@ -1094,35 +1146,26 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			}
 		}
 
-		int pEpochs = defaultProfileEpochs;
-		boolean userEpochOverride = false;
-		// An explicitly user-set epoch count always wins. The Settings UI presents the epoch
-		// count as a user-controlled hyperparameter ("Model-Auto controls the architecture
-		// only"); silently ignoring it made the monitor show "EPOCH 1 / 1" for a 10-epoch
-		// configuration. AUTO still derives epochs when the user did not override it.
-		int resolvedEpochs = resolveEffectiveEpochs(defaultProfileEpochs, autoConfig != null, uiState);
-		if (resolvedEpochs != pEpochs) {
-			pEpochs = resolvedEpochs;
-			userEpochOverride = true;
-		}
-		// Propagate an explicit user epoch override into the AUTO configuration. Previously
-		// pEpochs (and the log line) showed the override, while candidate generation and the
-		// final refinement still used autoConfig.epochs, silently ignoring the user's budget.
+		EpochDecision epochDecision = resolveEpochDecision(defaultProfileEpochs, autoConfig != null, uiState);
+		int pEpochs = epochDecision.effectiveEpochs;
+		boolean userEpochOverride = epochDecision.overrideApplied;
+		String epochOverrideSource = epochDecision.source;
+		// Propagate an explicit user epoch override into the AUTO configuration with its
+		// exact provenance (never a fabricated hardcoded source).
 		if (autoConfig != null && userEpochOverride && autoConfig.epochs != pEpochs) {
 			int autoEpochsBefore = autoConfig.autoEpochs > 0 ? autoConfig.autoEpochs : autoConfig.epochs;
-			autoConfig = applyEpochOverride(autoConfig, true, pEpochs, "uiState.epochs(epochsExplicitlySet=true)");
+			autoConfig = applyEpochOverride(autoConfig, true, pEpochs, epochOverrideSource);
+			epochOverrideSource = autoConfig.epochOverrideSource;
 			context.log("[FORGE][AUTO] Explicit epoch override applied: " + autoEpochsBefore
 					+ " -> " + autoConfig.epochs + " epoch(s) (AUTO-selected=" + autoEpochsBefore
+					+ ", requested=" + epochDecision.requestedEpochs
 					+ ", effective=" + autoConfig.epochs + ", source=" + autoConfig.epochOverrideSource + ")");
-		}
-		if (autoConfig == null && uiState.has("epochs") && uiState.optInt("epochs", -1) > 0
-				&& !userEpochOverride) {
-			// Legacy non-AUTO behavior: 64 is the "unconfigured" sentinel.
-			int configuredEpochs = uiState.optInt("epochs");
-			if (configuredEpochs != 64) {
-				pEpochs = configuredEpochs;
-				userEpochOverride = true;
-			}
+		} else if (autoConfig != null) {
+			context.log("[FORGE][AUTO] Epoch resolution: AUTO-selected=" + epochDecision.derivedEpochs
+					+ ", requested=" + epochDecision.requestedEpochs
+					+ ", effective=" + pEpochs
+					+ ", overrideApplied=" + userEpochOverride
+					+ ", source=" + epochOverrideSource);
 		}
 
 		if (autoConfig == null && taskRequest != null && taskRequest.getPrompt() != null) {
@@ -1131,6 +1174,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				try {
 					pEpochs = Integer.parseInt(m.group(1));
 					userEpochOverride = true;
+					epochOverrideSource = "prompt.epochs";
 				} catch (Exception ignored) {}
 			}
 		}
@@ -1151,8 +1195,9 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				"[FORGE] Model configuration: %s -> Vocab: %d, Embed: %d, Layers: %d, Heads: %d, DFF: %d, MaxSeqLen: %d | Effective Epochs: %d (Override: %b%s)",
 				(autoConfig != null ? "AUTO (derived from dataset)" : selectedPreset.name() + " (" + selectedPreset.getDisplayName() + ")"),
 				pVocabSize, pEmbedSize, pLayers, pHeads, pDff, pMaxSeqLen, pEpochs, userEpochOverride,
-				autoConfig != null ? ", AUTO-selected epochs=" + autoConfig.autoEpochs
-						+ ", overrideSource=" + autoConfig.epochOverrideSource : ""));
+				", source=" + epochOverrideSource
+						+ (autoConfig != null ? ", AUTO-selected epochs=" + autoConfig.autoEpochs
+								+ ", overrideSource=" + autoConfig.epochOverrideSource : "")));
 
 		// Publish the resolved (initial) architecture so the live monitor never shows a
 		// preset default for a Model-Auto run. Updated again with the exact winner model.
@@ -1315,7 +1360,8 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		boolean autoSearchDone = false;
 		if (autoConfig != null && !forceSolution) {
 			context.log("[FORGE-PIPELINE] AUTO mode: invoking autonomous multi-candidate search.");
-			CandidateResult searchWinner = runAutonomousCandidateSearch(cleanCorpus, normSamples, autoConfig, modelSource);
+			CandidateResult searchWinner = runAutonomousCandidateSearch(cleanCorpus, normSamples, autoConfig,
+					modelSource, autoSizingTokens, cleanCorpusChars);
 			if (searchWinner != null) {
 				overallWinner = searchWinner;
 				autoSearchDone = true;
@@ -1325,7 +1371,25 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				// final refinement streams from the .evodata archive, not from this list.
 				normSamples = null;
 			} else {
-				context.log("[FORGE][SEARCH] Autonomous search produced no usable candidate; falling back to single-candidate flow.");
+				// Non-repeating, resource-aware fallback already ran inside the search; if it
+				// still produced no usable candidate, terminate cleanly instead of repeating
+				// the same unadmitted configuration in the single-candidate flow.
+				TrainingFailureClass cls = lastSearchFailureClass != null
+						? lastSearchFailureClass : TrainingFailureClass.TRAINING_FAILED;
+				String reason = lastSearchFailureMessage != null
+						? lastSearchFailureMessage
+						: "autonomous candidate search produced no usable candidate";
+				JSONObject details = new JSONObject();
+				details.put("architectureSource", "AUTO");
+				details.put("vramBudgetBytes", lastAutoSizingBudgetBytes);
+				details.put("searchFailureClassification", cls.name());
+				if (lastSearchCandidatesJson != null) {
+					try {
+						details.put("candidates", new JSONArray(lastSearchCandidatesJson));
+					} catch (Exception ignored) {
+					}
+				}
+				return abortForgeBeforeTraining(sid, iterationManager, "candidate-search", cls, reason, details);
 			}
 		}
 
@@ -1434,6 +1498,8 @@ public class LLMDarwinEngine extends ADarwinEngine {
 					double ollamaReferenceScore = 0.0;
 					boolean candFailed = false;
 					String candFailureReason = null;
+					TrainingFailureClass candFailureClass = null;
+					boolean candStarted = false;
 
 					// Path A: EVERY candidate is trained and evaluated using its own native
 					// EvoLlmModel.
@@ -1446,6 +1512,8 @@ public class LLMDarwinEngine extends ADarwinEngine {
 						nativeFitness = trainingResult.fitness;
 						candTrainedWeights = trainingResult.trainedWeights;
 						nativeSuccess = true;
+						candStarted = true;
+						candFailureClass = TrainingFailureClass.SUCCESS;
 					} catch (Exception e) {
 						// OOM containment: an abort during candidate screening stops the whole
 						// search, not just this candidate (otherwise we would keep training new
@@ -1454,7 +1522,14 @@ public class LLMDarwinEngine extends ADarwinEngine {
 							throw new IllegalStateException(
 									"[FORGE-OOM-CONTAINMENT] Aborting evolution due to CRITICAL heap pressure during candidate screening.", e);
 						}
+						candFailureClass = TrainingFailureClassifier.forThrowable(e, false);
+						candStarted = e instanceof GpuAdmissionBlockedException ? false
+								: !(e.getMessage() != null && e.getMessage().contains("Training has NOT started"));
+						lastLegacyFailureClass = candFailureClass;
+						lastLegacyFailureMessage = e.getMessage();
+						lastLegacyStarted = candStarted;
 						context.log("[FORGE] Candidate training FAILED for " + candidateName
+								+ " classification=" + candFailureClass + " started=" + candStarted
 								+ " (trainingStatus=FAILED, validationStatus=NOT_EXECUTED): " + e.getMessage());
 						nativeLoss = Double.NaN;
 						nativeFitness = Double.NaN;
@@ -1462,6 +1537,8 @@ public class LLMDarwinEngine extends ADarwinEngine {
 						candFailed = true;
 						candFailureReason = e.getMessage();
 					}
+					logCandidateReport(config.toString(), "legacy-candidate", candFailed ? "FAILED" : "COMPLETED",
+							candFailureClass, candStarted, 0, nativeLoss, Double.NaN, candFailureReason, 0L);
 
 					long durationMs = System.currentTimeMillis() - startTime;
 
@@ -1557,8 +1634,14 @@ public class LLMDarwinEngine extends ADarwinEngine {
 					context.log("[DARWIN_BRANCHES] " + scoringBranchesJson.toString());
 
 					results.add(new CandidateResult(candidateName, config, nativeLoss, paramCount, durationMs,
-							candidateFitness, candFailed, candFailureReason, candTrainedWeights));
+							candidateFitness, candFailed, candFailureReason, candTrainedWeights,
+							candFailureClass, candStarted));
 					candIndex++;
+					if (candFailureClass != null && candFailureClass.isResourceBlocked()) {
+						context.log("[FORGE] Candidate " + candidateName + " blocked by "
+								+ candFailureClass + "; not repeating identical resource-blocked candidate in this generation.");
+						break;
+					}
 				}
 			}
 
@@ -1764,6 +1847,15 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		// must never be exported or registered.
 		if (overallWinner == null || overallWinner.failed
 				|| overallWinner.trainedWeights == null || overallWinner.trainedWeights.isEmpty()) {
+			if (lastLegacyFailureClass != null && lastLegacyFailureClass.isResourceBlocked()) {
+				JSONObject details = new JSONObject();
+				details.put("architectureSource", "EXPLICIT_PRESET");
+				details.put("state", lastLegacyStarted ? "FAILED" : "NOT_STARTED");
+				details.put("trainingStarted", lastLegacyStarted);
+				details.put("failureClass", lastLegacyFailureClass.name());
+				return abortForgeBeforeTraining(sid, iterationManager, "candidate-screening",
+						lastLegacyFailureClass, lastLegacyFailureMessage, details);
+			}
 			String why = (overallWinner == null) ? "no candidate was selected"
 					: (overallWinner.failed ? "the winning candidate did not successfully train"
 							: "the winning candidate has no trained weights");
@@ -1935,9 +2027,10 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		long refineEstTotalSteps = (long) refineEstStepsPerEpoch * finalEpochs;
 
 		context.log(String.format(
-				"[FORGE-WORKLOAD-REPORT] Final Refinement Phase -> Streaming (Train tokens: %d, Windows: %d, Val samples: %d) | SeqLen: %d | Epochs: %d | BatchSize: %d | EstStepsPerEpoch: %d | EstTotalSteps: %d | EstTokenPositions: %d",
+				"[FORGE-WORKLOAD-REPORT] Final Refinement Phase -> Streaming (Train tokens: %d, Windows: %d, Val samples: %d) | SeqLen: %d | Epochs: %d | MicroBatch: %d | Accumulation: %d | EffectiveBatch: %d | EstStepsPerEpoch: %d | EstTotalSteps: %d | EstTokenPositions: %d",
 				refineTrainTokens, refineTrainCount, refineValCount,
-				finalSeqLen, finalEpochs, effectiveBatch, refineEstStepsPerEpoch, refineEstTotalSteps, finalEstimatedTokens));
+				finalSeqLen, finalEpochs, microBatchSize, accumulationSteps, effectiveBatch,
+				refineEstStepsPerEpoch, refineEstTotalSteps, finalEstimatedTokens));
 
 		// Build final model and save configuration & tokenizer
 		int dff = overallWinner.config.dff;
@@ -2041,11 +2134,31 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		// preserve the last checkpoint and mark the run FAILED instead of a false PASS.
 		// (The latch itself is reset at the start of orchestrateEvolution.)
 
-		TrainingDevice refineDevice = admitTrainingDevice("final-refinement",
-				actualVocabSize, overallWinner.config.embeddingSize, overallWinner.config.layers,
-				overallWinner.config.heads, dff, finalSeqLen, effectiveBatch);
+		String refinementWorkload = "final-refinement trainWindows=" + refineTrainCount
+				+ " valSamples=" + refineValCount + " seqLen=" + finalSeqLen
+				+ " epochs=" + finalEpochs + " microBatch=" + microBatchSize
+				+ " accumulation=" + accumulationSteps + " effectiveBatch=" + effectiveBatch;
+		TrainingDevice refineDevice;
+		try {
+			refineDevice = admitTrainingDevice("final-refinement",
+					actualVocabSize, overallWinner.config.embeddingSize, overallWinner.config.layers,
+					overallWinner.config.heads, dff, finalSeqLen, microBatchSize, accumulationSteps,
+					refinementWorkload);
+		} catch (GpuAdmissionBlockedException blocked) {
+			JSONObject details = new JSONObject();
+			details.put("architectureSource", "AUTO");
+			details.put("autoConfiguration", autoConfig != null ? autoConfig.toJson() : JSONObject.NULL);
+			details.put("searchFailureClassification", blocked.failureClass().name());
+			details.put("admissionState", blocked.admissionState().name());
+			details.put("admission", blocked.admissionResult() != null
+					? GpuMemoryDiagnostics.admissionJson(blocked.admissionResult()) : JSONObject.NULL);
+			return abortForgeBeforeTraining(sid, iterationManager, "final-refinement",
+					blocked.failureClass(), blocked.getMessage(), details);
+		}
 		List<Double> lossHist = null;
 		boolean cudaCompleted = false;
+		RuntimeException refinementFailure = null;
+		TrainingFailureClass refinementFailureClass = null;
 		// Refinement telemetry (actual values, never estimates). The previous report wrote
 		// durationMs from the SCREENING candidate record (0 ms for a 19-hour refinement) and
 		// omitted optimizer-step and learning-rate accounting entirely.
@@ -2214,11 +2327,26 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				lossHist = gpu.getLossHistory();
 				cudaCompleted = true;
 			} catch (RuntimeException gpuEx) {
+				refinementFailure = gpuEx;
+				refinementFailureClass = TrainingFailureClassifier.forThrowable(gpuEx, false);
 				context.log("[FORGE] CUDA refinement training failed: " + gpuEx.getMessage()
-						+ " — falling back to CPU trainer.");
+						+ " classification=" + refinementFailureClass + " — no CPU fallback.");
 			}
 		}
-		if (!cudaCompleted) {
+		if (refinementFailure != null) {
+			JSONObject details = new JSONObject();
+			details.put("state", "FAILED");
+			details.put("trainingStarted", true);
+			details.put("checkpointCreated", Files.exists(refinementChkDir.resolve("latest-checkpoint.chk")));
+			details.put("exportCreated", false);
+			details.put("failureClass", refinementFailureClass != null
+					? refinementFailureClass.name() : TrainingFailureClass.TRAINING_FAILED.name());
+			return abortForgeBeforeTraining(sid, iterationManager, "final-refinement",
+					refinementFailureClass != null ? refinementFailureClass
+							: TrainingFailureClass.TRAINING_FAILED,
+					refinementFailure.getMessage(), details);
+		}
+		if (refineDevice == TrainingDevice.CPU) {
 			EvoLlmTrainer trainer = new EvoLlmTrainer(winningModel);
 			// Align the CPU trainer's micro-batch/accumulation and validation split with the workload plan.
 			trainer.setMicroBatchSize(microBatchSize);
@@ -2327,9 +2455,11 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			}
 		}
 
-		// Release the refinement heap reservation now that training has completed (whether
-		// normally or via an OOM stop): subsequent phases (validation, export, registration)
-		// must admit against the remaining budget, not against a stale reservation.
+		// Release the refinement GPU lease and heap reservation now that training has
+		// completed (whether normally or via an OOM stop): subsequent phases (validation,
+		// export, registration) must not hold the GPU admission lease or a stale reservation.
+		releaseGpuAdmissionLease();
+		logGpuLifecycle("final-refinement", "training-complete");
 		memoryAdmission.release("final-refinement");
 
 		// OOM containment: if the runtime heap-pressure gate stopped the refinement loop,
@@ -2940,6 +3070,11 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			reportJson.put("microBatchSize", microBatchSize);
 			reportJson.put("accumulationSteps", accumulationSteps);
 			reportJson.put("effectiveBatchSize", effectiveBatch);
+			reportJson.put("epochsRequested", epochDecision.requestedEpochs);
+			reportJson.put("epochsDerived", epochDecision.derivedEpochs);
+			reportJson.put("epochsOverrideApplied", userEpochOverride);
+			reportJson.put("epochsOverrideSource", epochOverrideSource);
+			reportJson.put("autoSizingBudgetBytes", lastAutoSizingBudgetBytes);
 			if (autoConfig != null) {
 				reportJson.put("architectureSource", "AUTO");
 				reportJson.put("autoConfiguration", autoConfig.toJson());
@@ -2953,7 +3088,7 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			} else {
 				reportJson.put("architectureSource", "EXPLICIT_PRESET");
 				reportJson.put("epochOverrideApplied", userEpochOverride);
-				reportJson.put("epochOverrideSource", userEpochOverride ? "uiState.epochs/prompt" : "profile-default");
+				reportJson.put("epochOverrideSource", epochOverrideSource);
 			}
 
 			// Learning-rate trajectory (bounded sample of the ACTUAL LR used). The D1 defect
@@ -3351,15 +3486,75 @@ public class LLMDarwinEngine extends ADarwinEngine {
 	// independently passing admission against the same free VRAM.
 	private static final GpuAdmissionLease GPU_ADMISSION_LEASE = new GpuAdmissionLease();
 
+	// Single GPU VRAM inspection seam reused by admission, pressure monitoring and
+	// lifecycle diagnostics (no duplicate VRAM accounting).
+	private final GpuVramInspector gpuVramInspector =
+			new FallbackGpuVramInspector(new NvidiaSmiGpuVramInspector(), new CudaDeviceGpuVramInspector());
+
 	// Continuous GPU memory-pressure monitor (warning 512 MiB free, critical 128 MiB free).
 	private final GpuVramMonitor gpuVramMonitor =
-			new GpuVramMonitor(new FallbackGpuVramInspector(new NvidiaSmiGpuVramInspector(), new CudaDeviceGpuVramInspector()),
-					512L * 1024 * 1024, 128L * 1024 * 1024);
+			new GpuVramMonitor(gpuVramInspector, 512L * 1024 * 1024, 128L * 1024 * 1024);
 
 	// Central memory admission authority (single source of truth for heap / native / system
 	// RAM / VRAM). Reuses the existing GPU VRAM inspection seam — no second VRAM accounting.
-	private final MemoryAdmissionService memoryAdmission = new MemoryAdmissionService(
-			new FallbackGpuVramInspector(new NvidiaSmiGpuVramInspector(), new CudaDeviceGpuVramInspector()));
+	private final MemoryAdmissionService memoryAdmission = new MemoryAdmissionService(gpuVramInspector);
+
+	// AUTO sizing/search resource provenance for the active run.
+	private volatile long lastAutoSizingBudgetBytes = -1L;
+	private volatile TrainingFailureClass lastAutoSizingFailureClass = null;
+	private volatile String lastAutoSizingFailureMessage = null;
+	private volatile TrainingFailureClass lastSearchFailureClass = null;
+	private volatile String lastSearchFailureMessage = null;
+	private volatile String lastSearchCandidatesJson = null;
+	private volatile TrainingFailureClass lastLegacyFailureClass = null;
+	private volatile String lastLegacyFailureMessage = null;
+	private volatile boolean lastLegacyStarted = false;
+
+	/** Logs GPU occupancy/lifecycle state including lease and ENR shared-runtime counters. */
+	private void logGpuLifecycle(String phase, String event) {
+		try {
+			GpuVramSnapshot snap = gpuVramInspector.inspect();
+			context.log("[FORGE-GPU-LIFECYCLE] "
+					+ GpuMemoryDiagnostics.lifecycleSummary(phase, event, snap, GPU_ADMISSION_LEASE));
+		} catch (Exception ex) {
+			context.log("[FORGE-GPU-LIFECYCLE] phase=" + phase + " event=" + event
+					+ " diagnostics unavailable: " + ex.getMessage());
+		}
+	}
+
+	/**
+	 * Clean pre-training termination. Records the classified outcome (NOT_STARTED), does
+	 * not create any model checkpoint/export, and never falls back to CPU silently.
+	 */
+	private OrchestratorResponse abortForgeBeforeTraining(String sid, IterationManager iterationManager,
+			String stage, TrainingFailureClass classification, String reason, JSONObject details) {
+		TrainingFailureClass cls = classification == null
+				? TrainingFailureClass.RESOURCE_UNAVAILABLE : classification;
+		JSONObject outcome = details != null ? new JSONObject(details.toString()) : new JSONObject();
+		outcome.put("stage", stage);
+		if (!outcome.has("state")) outcome.put("state", "NOT_STARTED");
+		outcome.put("classification", cls.name());
+		if (!outcome.has("trainingStarted")) outcome.put("trainingStarted", false);
+		if (!outcome.has("checkpointCreated")) outcome.put("checkpointCreated", false);
+		if (!outcome.has("exportCreated")) outcome.put("exportCreated", false);
+		outcome.put("reason", reason == null ? "" : reason);
+		context.log("[FORGE-RUN-OUTCOME] " + outcome);
+		try {
+			eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager.getInstance()
+					.updateUiState(sid, "forgeRunOutcome", outcome.toString());
+			eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager.getInstance()
+					.updateSessionTerminalStatus(sid, "FAILED");
+		} catch (Exception ignored) {
+		}
+		iterationManager.transition(SystemState.FAILED, context);
+		OrchestratorResponse fail = new OrchestratorResponse();
+		fail.setResultType(ResultType.CHAT);
+		fail.setSummary("FORGE blocked before training: " + cls.name());
+		fail.setContent("FORGE aborted before training (stage=" + stage + ", classification=" + cls.name()
+				+ "): " + (reason == null ? "" : reason)
+				+ ". Training has NOT started; no checkpoint or model was exported or registered in Ollama.");
+		return fail;
+	}
 
 	// OOM-containment latch for the current evolution run. Set by the refinement
 	// heap-pressure gate when it stops training; read by the outer finally block so the
@@ -3371,6 +3566,9 @@ public class LLMDarwinEngine extends ADarwinEngine {
 
 	/** Releases the GPU admission lease (idempotent; called from the phase finally blocks). */
 	private void releaseGpuAdmissionLease() {
+		if (GPU_ADMISSION_LEASE.isHeld()) {
+			context.log("[FORGE-GPU-LIFECYCLE] lease released (holder=" + GPU_ADMISSION_LEASE.getHolder() + ")");
+		}
 		GPU_ADMISSION_LEASE.release();
 	}
 
@@ -3432,56 +3630,70 @@ public class LLMDarwinEngine extends ADarwinEngine {
 
 	private TrainingDevice admitTrainingDevice(String phase, int vocabSize, int hiddenSize, int layers,
 			int heads, int dff, int seqLen, int batchSize) {
+		return admitTrainingDevice(phase, vocabSize, hiddenSize, layers, heads, dff, seqLen,
+				batchSize, 1, phase);
+	}
+
+	private TrainingDevice admitTrainingDevice(String phase, int vocabSize, int hiddenSize, int layers,
+			int heads, int dff, int seqLen, int microBatchSize, int accumulationSteps, String workload) {
 		ForgeDeviceSelector.Policy policy = ForgeDeviceSelector.resolvePolicy();
 		if (policy == ForgeDeviceSelector.Policy.CPU) {
-			context.log("[FORGE-GPU-ADMISSION] phase=" + phase + " policy=CPU (explicit) — admitted to CPU.");
+			context.log("[FORGE-GPU-ADMISSION] phase=" + phase + " policy=CPU (explicit) — admitted to CPU."
+					+ " workload=" + workload);
 			return TrainingDevice.CPU;
 		}
 
-		GpuAdmissionService service = new GpuAdmissionService(
-				new FallbackGpuVramInspector(new NvidiaSmiGpuVramInspector(), new CudaDeviceGpuVramInspector()));
+		GpuAdmissionService service = new GpuAdmissionService(gpuVramInspector);
 		GpuAdmissionGate gate = new GpuAdmissionGate(service, policy);
-		GpuAdmissionGate.GateResult gateResult = gate.gate(new TrainingMemoryRequest(
-				vocabSize, hiddenSize, layers, heads, dff, seqLen, batchSize, 1));
+		TrainingMemoryRequest request = new TrainingMemoryRequest(
+				vocabSize, hiddenSize, layers, heads, dff, seqLen, microBatchSize,
+				accumulationSteps, workload);
+		GpuAdmissionGate.GateResult gateResult = gate.gate(request);
 
 		if (gateResult.admitted()) {
 			if (!GPU_ADMISSION_LEASE.tryAcquire(context.getSessionId())) {
-				throw new IllegalStateException("GPU admission blocked: another Forge training job ("
-						+ GPU_ADMISSION_LEASE.getHolder() + ") already holds the GPU admission lease.");
+				String msg = "GPU admission blocked: another Forge training job ("
+						+ GPU_ADMISSION_LEASE.getHolder() + ") already holds the GPU admission lease.";
+				context.log("[FORGE-GPU-ADMISSION] phase=" + phase + " state=ADMISSION_FAILED classification="
+						+ TrainingFailureClass.RESOURCE_UNAVAILABLE + " — " + msg);
+				throw new GpuAdmissionBlockedException(msg, GpuAdmissionState.ADMISSION_FAILED, null);
 			}
-			context.log("[FORGE-GPU-ADMISSION] phase=" + phase + " policy=" + policy + " state=READY_GPU — admitted to GPU (lease acquired).");
+			GpuAdmissionResult admitted = gateResult.admission;
+			context.log("[FORGE-GPU-ADMISSION] phase=" + phase + " policy=" + policy
+					+ " state=READY_GPU classification=SUCCESS — admitted to GPU (lease acquired). "
+					+ GpuMemoryDiagnostics.admissionSummary(admitted));
+			persistGpuAdmission(phase, admitted);
 			return gateResult.admittedDevice;
 		}
 
 		GpuAdmissionResult a = gateResult.admission;
 		String stateName = a != null ? a.state.name() : "UNKNOWN";
+		TrainingFailureClass classification = a != null ? a.failureClass()
+				: TrainingFailureClass.RESOURCE_UNAVAILABLE;
 		String detail = a != null ? a.message : "admission blocked";
-		context.log("[FORGE-GPU-ADMISSION] phase=" + phase + " state=" + stateName + " — " + detail);
+		context.log("[FORGE-GPU-ADMISSION] phase=" + phase + " state=" + stateName
+				+ " classification=" + classification + " — " + detail);
 		persistGpuAdmission(phase, a);
-		throw new IllegalStateException("GPU admission failed (" + stateName + "): " + detail
-				+ " Training has NOT started. Release VRAM (unload inference models), reduce batch/seq length, or select CPU mode.");
+		throw new GpuAdmissionBlockedException("GPU admission failed (" + stateName + "): " + detail
+				+ " Training has NOT started. Release VRAM (unload inference models), reduce batch/seq length, or select CPU mode.",
+				a != null ? a.state : GpuAdmissionState.ADMISSION_FAILED, a);
 	}
 
-	/** Persists the admission result into the forge session state for the UI / AI Commander. */
+	/** Persists the admission result plus occupancy/lifecycle diagnostics for UI/reports. */
 	private void persistGpuAdmission(String phase, GpuAdmissionResult a) {
 		try {
-			org.json.JSONObject json = new org.json.JSONObject();
+			org.json.JSONObject json = GpuMemoryDiagnostics.admissionJson(a);
 			json.put("phase", phase);
-			json.put("state", a != null ? a.state.name() : "UNKNOWN");
-			json.put("message", a != null ? a.message : "");
-			if (a != null && a.snapshot != null) {
-				json.put("gpu", a.snapshot.deviceName);
-				json.put("totalBytes", a.snapshot.totalBytes);
-				json.put("freeBytes", a.snapshot.freeBytes);
-				json.put("usedBytes", a.snapshot.usedBytes);
-			}
-			if (a != null && a.estimate != null) {
-				json.put("requiredBytes", a.estimate.requiredBytes);
-				json.put("deficitBytes", a.deficitBytes);
-				json.put("safetyMarginBytes", a.safetyMarginBytes);
-			}
+			json.put("leaseHeld", GPU_ADMISSION_LEASE.isHeld());
+			json.put("leaseHolder", GPU_ADMISSION_LEASE.getHolder() != null ? GPU_ADMISSION_LEASE.getHolder() : JSONObject.NULL);
+			json.put("enrRuntime", GpuMemoryDiagnostics.enrRuntimeJson());
 			eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager.getInstance()
 					.updateUiState(context.getSessionId(), "gpuAdmission", json.toString());
+			if (a != null) {
+				context.log("[FORGE-GPU-ADMISSION-DIAG] phase=" + phase + " " + a.diagnosticSummary()
+						+ " leaseHeld=" + GPU_ADMISSION_LEASE.isHeld()
+						+ " enr=" + GpuMemoryDiagnostics.enrRuntimeJson());
+			}
 		} catch (Exception ex) {
 			context.log("[FORGE-GPU-ADMISSION] WARNING: failed to persist admission state: " + ex.getMessage());
 		}
@@ -3566,17 +3778,54 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				state.optString("datasetAllowedWarningCategories", ""), "LLMDarwinEngine");
 	}
 
-	public static int resolveEffectiveEpochs(int derivedEpochs, boolean autoConfigured, org.json.JSONObject uiState) {
+	/** Result of epoch resolution including explicit/default provenance. */
+	public static final class EpochDecision {
+		public final int effectiveEpochs;
+		public final int derivedEpochs;
+		public final int requestedEpochs; // -1 when absent
+		public final boolean overrideApplied;
+		public final String source;
+
+		EpochDecision(int effectiveEpochs, int derivedEpochs, int requestedEpochs,
+				boolean overrideApplied, String source) {
+			this.effectiveEpochs = effectiveEpochs;
+			this.derivedEpochs = derivedEpochs;
+			this.requestedEpochs = requestedEpochs;
+			this.overrideApplied = overrideApplied;
+			this.source = source == null ? "unknown" : source;
+		}
+	}
+
+	/**
+	 * Resolves the effective epoch count and its exact provenance. Only an explicitly
+	 * marked user setting overrides AUTO; a persisted/default UI value is reported as
+	 * "ui-restored"/"ui-default" and is never silently promoted to an override.
+	 */
+	public static EpochDecision resolveEpochDecision(int derivedEpochs, boolean autoConfigured,
+			org.json.JSONObject uiState) {
 		int base = clampEpochs(derivedEpochs);
-		if (uiState == null) return base;
+		if (uiState == null) {
+			return new EpochDecision(base, base, -1, false,
+					autoConfigured ? "auto-derived" : "profile-default");
+		}
 		int uiEpochs = uiState.optInt("epochs", -1);
+		String declaredSource = uiState.optString("epochsSource", "").trim();
 		if (uiState.optBoolean("epochsExplicitlySet", false) && uiEpochs > 0) {
-			return clampEpochs(uiEpochs);
+			String source = declaredSource.isEmpty()
+					? "uiState.epochs(legacy-explicit)" : declaredSource;
+			return new EpochDecision(clampEpochs(uiEpochs), base, uiEpochs, true, source);
 		}
 		if (!autoConfigured && uiState.has("epochs") && uiEpochs > 0 && uiEpochs != 64) {
-			return clampEpochs(uiEpochs);
+			String source = declaredSource.isEmpty()
+					? "uiState.epochs(non-auto)" : declaredSource;
+			return new EpochDecision(clampEpochs(uiEpochs), base, uiEpochs, true, source);
 		}
-		return base;
+		return new EpochDecision(base, base, uiEpochs, false,
+				autoConfigured ? "auto-derived" : "profile-default");
+	}
+
+	public static int resolveEffectiveEpochs(int derivedEpochs, boolean autoConfigured, org.json.JSONObject uiState) {
+		return resolveEpochDecision(derivedEpochs, autoConfigured, uiState).effectiveEpochs;
 	}
 
 	private static int clampEpochs(int epochs) {
@@ -3593,16 +3842,36 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		try {
 			DatasetProfile profile = DatasetProfiler.profileCorpus(
 					cleanCorpus, estimatedTokens, 0L, cleanCorpusChars, 200_000);
+			// Always take a FRESH live snapshot: resources can recover between stages/runs,
+			// and a stale rejection (or a total-VRAM-sized budget) must never be reused.
 			MemoryAdmissionService.Snapshot snap = memoryAdmission.snapshot();
-			boolean gpu = snap.vramAvailable;
-			long vram = snap.vramTotal > 0 ? snap.vramTotal : (gpu ? 16L << 30 : 0);
+			ForgeDeviceSelector.Policy devicePolicy = ForgeDeviceSelector.resolvePolicy();
+			boolean gpu = devicePolicy != ForgeDeviceSelector.Policy.CPU
+					&& snap.vramAvailable && snap.vramFree >= 0;
+			if (devicePolicy != ForgeDeviceSelector.Policy.CPU && !gpu) {
+				lastAutoSizingFailureClass = TrainingFailureClass.RESOURCE_UNAVAILABLE;
+				lastAutoSizingFailureMessage = "GPU inspection/memory unavailable for AUTO sizing: policy="
+						+ devicePolicy + ", vramAvailable=" + snap.vramAvailable
+						+ ", vramFree=" + snap.vramFree + ", vramTotal=" + snap.vramTotal;
+				context.log("[FORGE][AUTO] " + lastAutoSizingFailureMessage
+						+ " classification=" + lastAutoSizingFailureClass);
+				return null;
+			}
+			long vramTotal = snap.vramTotal > 0 ? snap.vramTotal : snap.vramFree;
+			long vramBudget = 0L;
+			long vramReserve = 0L;
+			if (gpu) {
+				vramBudget = GpuAdmissionService.usableBudgetBytes(vramTotal, snap.vramFree);
+				vramReserve = Math.max(0L, snap.vramFree - vramBudget);
+			}
+			lastAutoSizingBudgetBytes = vramBudget;
 			long systemRam = snap.systemRamTotal > 0 ? snap.systemRamTotal : memoryBudgetBytes;
 			// AUTO must respect both physical RAM and the JVM heap actually available to this
 			// process; using only system RAM can select an architecture that cannot be held
 			// in the confined JVM heap.
 			long ram = memoryBudgetBytes > 0 ? Math.min(systemRam, memoryBudgetBytes) : systemRam;
 			double throughput = gpu ? 3000.0 : 2000.0;
-			HardwareProfile hw = new HardwareProfile(gpu, vram, ram, throughput, 0);
+			HardwareProfile hw = new HardwareProfile(gpu, vramBudget, ram, throughput, 0);
 			TrainingConfiguration tc = AutoSizingService.selectBest(profile, hw, fixedVocabSize);
 			if (tc != null) {
 				String sizingPhase = fixedVocabSize < 0
@@ -3613,14 +3882,34 @@ public class LLMDarwinEngine extends ADarwinEngine {
 						+ " effectiveTokens=" + profile.effectiveTokens
 						+ " tokensPerParam=" + String.format(java.util.Locale.ROOT, "%.2f",
 						(double) profile.effectiveTokens / Math.max(1, tc.paramCount))
-						+ " jvmHeapBudget=" + memoryBudgetBytes + " hardwareRamBudget=" + ram);
+						+ " vramTotalBytes=" + snap.vramTotal + " vramFreeBytes=" + snap.vramFree
+						+ " vramReserveBytes=" + vramReserve + " vramBudgetBytes=" + vramBudget
+						+ " neededVramBytes=" + tc.estimatedVramBytes
+						+ " jvmHeapBudget=" + memoryBudgetBytes + " hardwareRamBudget=" + ram
+						+ " classification=SUCCESS");
+				lastAutoSizingFailureClass = null;
+				lastAutoSizingFailureMessage = null;
 				return ForgeAutoConfigurator.Config.fromTrainingConfiguration(tc);
 			}
-			context.log("[FORGE][AUTO] Intelligent sizing found no feasible candidate; falling back to legacy formula.");
+			lastAutoSizingFailureClass = TrainingFailureClass.RESOURCE_UNAVAILABLE;
+			lastAutoSizingFailureMessage = "No feasible AUTO configuration under live resources: "
+					+ "gpu=" + gpu + ", vramTotalBytes=" + snap.vramTotal
+					+ ", vramFreeBytes=" + snap.vramFree + ", vramReserveBytes=" + vramReserve
+					+ ", vramBudgetBytes=" + vramBudget + ", effectiveTokens=" + profile.effectiveTokens
+					+ ", jvmHeapBudget=" + memoryBudgetBytes + ", hardwareRamBudget=" + ram;
+			context.log("[FORGE][AUTO] No feasible configuration; clean termination before training requested. "
+					+ lastAutoSizingFailureMessage + " classification=" + lastAutoSizingFailureClass);
+			GpuVramSnapshot live = gpuVramInspector.inspect();
+			context.log("[FORGE-GPU-LIFECYCLE] phase=auto-sizing event=no-feasible "
+					+ GpuMemoryDiagnostics.lifecycleSummary("auto-sizing", "no-feasible", live, GPU_ADMISSION_LEASE));
 		} catch (Exception ex) {
-			context.log("[FORGE][AUTO] Intelligent sizing failed (" + ex.getMessage() + "); falling back to legacy formula.");
+			lastAutoSizingFailureClass = TrainingFailureClass.RESOURCE_UNAVAILABLE;
+			lastAutoSizingFailureMessage = "AUTO sizing failed: " + ex.getClass().getSimpleName()
+					+ ": " + ex.getMessage();
+			context.log("[FORGE][AUTO] " + lastAutoSizingFailureMessage
+					+ " classification=" + lastAutoSizingFailureClass);
 		}
-		return ForgeAutoConfigurator.suggest(estimatedTokens, memoryBudgetBytes);
+		return null;
 	}
 
 	/** Formats a loss metric, rendering non-finite or non-measured (<= 0) values as "N/A" (never "NaN" or "0.0000"). */
@@ -3827,16 +4116,21 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			long candEstTokens = (long) trainSamples.size() * seqLen * screeningEpochs;
 
 			context.log(String.format(
-					"[FORGE-WORKLOAD-REPORT] Candidate Screening Phase -> Samples (Train/Val/Total): %d/%d/%d | SeqLen: %d | Epochs: %d | Steps/Epoch: %d | TotalSteps: %d | EstTokenPositions: %d",
+					"[FORGE-WORKLOAD-REPORT] Candidate Screening Phase -> Samples (Train/Val/Total): %d/%d/%d | SeqLen: %d | Epochs: %d | MicroBatch: %d | Accumulation: %d | EffectiveBatch: %d | Steps/Epoch: %d | TotalSteps: %d | EstTokenPositions: %d",
 					trainSamples.size(), valSamples.size(), totalCount, seqLen, screeningEpochs,
+					candMicroBatch, candAccumulation, candMicroBatch * candAccumulation,
 					candPlan.optimizerStepsPerEpoch, candPlan.totalOptimizerSteps, candEstTokens));
 
 			context.log(String.format("[FORGE-CANDIDATE-METRICS] VocabSize: %d | Params: %d | Samples (Train/Val/Total): %d/%d/%d | Tokens (Train/Val): %d/%d | TokPrep: %d ms | DataPrep: %d ms",
 					actualVocabSize, paramCount, trainSamples.size(), valSamples.size(), totalCount, totalTrainTokens, totalValTokens, tTokDuration, tDataDuration));
 
+			String screeningWorkload = "candidate-screening samples=" + totalCount
+					+ " train=" + trainSamples.size() + " val=" + valSamples.size()
+					+ " seqLen=" + seqLen + " epochs=" + screeningEpochs
+					+ " microBatch=" + candMicroBatch + " accumulation=" + candAccumulation;
 			TrainingDevice device = admitTrainingDevice("candidate-screening",
 					actualVocabSize, config.embeddingSize, config.layers, config.heads,
-					config.dff, seqLen, candMicroBatch * candAccumulation);
+					config.dff, seqLen, candMicroBatch, candAccumulation, screeningWorkload);
 			double trainLoss = Double.NaN;
 			double valLoss = Double.NaN;
 			List<Double> candLossHist = null;
@@ -3900,11 +4194,13 @@ public class LLMDarwinEngine extends ADarwinEngine {
 					valLoss = !valSamples.isEmpty() ? gpu.evaluateValidation(valSamples) : Double.NaN;
 					cudaCompleted = true;
 				} catch (RuntimeException gpuEx) {
+					TrainingFailureClass cls = TrainingFailureClassifier.forThrowable(gpuEx, false);
 					context.log("[FORGE] CUDA candidate training failed: " + gpuEx.getMessage()
-							+ " — falling back to CPU trainer.");
+							+ " classification=" + cls + " — no silent CPU fallback.");
+					throw gpuEx;
 				}
 			}
-			if (!cudaCompleted) {
+			if (device == TrainingDevice.CPU) {
 				trainer = new EvoLlmTrainer(model);
 				// Candidate screening already split 80/20 above; disable the trainer's
 				// internal re-split and align micro-batch/accumulation with the workload plan.
@@ -4017,36 +4313,188 @@ public class LLMDarwinEngine extends ADarwinEngine {
 	}
 
 	/**
-	 * Production AUTO multi-candidate search: generates candidate configurations from the
-	 * AUTO-derived base, screens them, promotes the strongest, refines them, and selects the
-	 * best by validation quality. Each candidate executes real training via the existing GPU
-	 * adapter (CPU fallback), so screening is measured, not simulated.
-	 *
-	 * <p>Returns the winning candidate's trained weights and configuration, or {@code null}
-	 * when no candidate produced a usable result.</p>
+	 * Resource-aware fallback candidate generation. Uses the authoritative
+	 * {@link AutoSizingService} with the live budget and excludes already-attempted
+	 * signatures unless resources actually changed and allowRetryOfAttempted is true.
+	 * Pure/static so it is deterministically testable.
+	 */
+	public static List<CandidateConfig> buildResourceAwareFallbackCandidates(
+			DatasetProfile profile, HardwareProfile hw, ForgeAutoConfigurator.Config autoConfig,
+			boolean allowRetryOfAttempted, java.util.Set<String> attemptedSignatures) {
+		List<CandidateConfig> out = new ArrayList<>();
+		if (profile == null || hw == null || autoConfig == null) {
+			return out;
+		}
+		List<TrainingConfiguration> tcs = AutoSizingService.generateCandidates(
+				profile, hw, 6, autoConfig.vocabSize);
+		java.util.Set<String> seen = new java.util.HashSet<>();
+		if (!allowRetryOfAttempted && attemptedSignatures != null) {
+			seen.addAll(attemptedSignatures);
+		}
+		for (TrainingConfiguration tc : tcs) {
+			ForgeAutoConfigurator.Config base = ForgeAutoConfigurator.Config.fromTrainingConfiguration(tc);
+			if (autoConfig.epochOverrideApplied && base.epochs != autoConfig.epochs) {
+				base = applyEpochOverride(base, true, autoConfig.epochs, autoConfig.epochOverrideSource);
+			}
+			CandidateConfig c = new CandidateConfig(tc.vocabSize, tc.dModel, tc.numHeads,
+					tc.numBlocks, tc.dff, tc.maxSeqLen, base.epochs, tc.learningRate,
+					tc.batchSize, tc.accumulationSteps, 0.01f, 4.0f,
+					"resource-fallback " + tc.configurationId() + " " + tc.rationale);
+			if (seen.add(c.signature())) {
+				out.add(c);
+			}
+		}
+		return out;
+	}
+
+	private List<CandidateConfig> resourceAwareFallbackCandidates(String cleanCorpus,
+			long autoSizingTokens, long cleanCorpusChars, ForgeAutoConfigurator.Config autoConfig,
+			java.util.Set<String> attemptedSignatures) {
+		MemoryAdmissionService.Snapshot snap = memoryAdmission.snapshot();
+		DatasetProfile profile = DatasetProfiler.profileCorpus(
+				cleanCorpus, autoSizingTokens, 0L, cleanCorpusChars, 200_000);
+		long memoryBudgetBytes = Runtime.getRuntime().maxMemory();
+		long systemRam = snap.systemRamTotal > 0 ? snap.systemRamTotal : memoryBudgetBytes;
+		long ram = memoryBudgetBytes > 0 ? Math.min(systemRam, memoryBudgetBytes) : systemRam;
+		ForgeDeviceSelector.Policy policy = ForgeDeviceSelector.resolvePolicy();
+		HardwareProfile hw;
+		long freshBudget;
+		if (policy == ForgeDeviceSelector.Policy.CPU) {
+			freshBudget = ram;
+			hw = HardwareProfile.cpuOnly(ram);
+		} else {
+			boolean gpu = snap.vramAvailable && snap.vramFree >= 0;
+			if (!gpu) {
+				context.log("[FORGE][SEARCH] Resource-aware fallback cannot size GPU workload: "
+						+ "vramAvailable=" + snap.vramAvailable + " vramFree=" + snap.vramFree);
+				return new ArrayList<>();
+			}
+			long total = snap.vramTotal > 0 ? snap.vramTotal : snap.vramFree;
+			freshBudget = GpuAdmissionService.usableBudgetBytes(total, snap.vramFree);
+			hw = new HardwareProfile(true, freshBudget, ram, 3000.0, 0);
+		}
+		long previousBudget = lastAutoSizingBudgetBytes;
+		boolean resourcesChanged = previousBudget < 0 || freshBudget > previousBudget;
+		if (freshBudget > previousBudget) {
+			lastAutoSizingBudgetBytes = freshBudget;
+		}
+		context.log("[FORGE][SEARCH] Resource-aware fallback sizing: vramTotalBytes=" + snap.vramTotal
+				+ " vramFreeBytes=" + snap.vramFree + " freshBudgetBytes=" + freshBudget
+				+ " previousBudgetBytes=" + previousBudget
+				+ " resourcesChanged=" + resourcesChanged
+				+ " attemptedCandidates=" + (attemptedSignatures == null ? 0 : attemptedSignatures.size()));
+		return buildResourceAwareFallbackCandidates(profile, hw, autoConfig,
+				resourcesChanged, attemptedSignatures);
+	}
+
+	private void logStageReport(String stage, JSONObject details) {
+		JSONObject json = details != null ? details : new JSONObject();
+		json.put("stage", stage);
+		json.put("timestampMs", System.currentTimeMillis());
+		context.log("[FORGE-STAGE-REPORT] " + json);
+	}
+
+	private String buildCandidateReportsJson(SuccessiveHalvingSearch.SearchResult result) {
+		JSONArray arr = new JSONArray();
+		if (result == null) return arr.toString();
+		for (Map.Entry<String, TrainingFailureClass> e : result.classifications.entrySet()) {
+			JSONObject c = new JSONObject();
+			c.put("candidate", e.getKey());
+			c.put("classification", e.getValue() != null ? e.getValue().name() : "UNKNOWN");
+			boolean notStarted = e.getValue() != null && e.getValue().isResourceBlocked()
+					&& result.notStarted;
+			c.put("state", notStarted ? "NOT_STARTED" : "COMPLETED");
+			c.put("started", !notStarted);
+			arr.put(c);
+		}
+		return arr.toString();
+	}
+
+	private CandidateResult candidateResultFromSearch(SuccessiveHalvingSearch.SearchResult result,
+			Map<String, List<float[]>> weightSnapshots) {
+		if (result == null || result.winner == null) {
+			return null;
+		}
+		List<float[]> winnerWeights = weightSnapshots.get(result.winner.signature());
+		context.log("[FORGE][SEARCH] Selected candidate " + result.winner.signature()
+				+ " (" + result.winner + ") with validation criterion "
+				+ String.format("%.4f", result.winnerMetrics.criterion()) + " — " + result.reason);
+		return new CandidateResult("auto-search-winner",
+				new LlmConfig(result.winner.vocabSize, result.winner.dModel, result.winner.numBlocks,
+						result.winner.numHeads, result.winner.dff, result.winner.maxSeqLen, result.winner.epochs),
+				result.winnerMetrics.criterion(),
+				ForgeAutoConfigurator.countParameters(result.winner.vocabSize, result.winner.dModel,
+						result.winner.numHeads, result.winner.numBlocks, result.winner.dff),
+				result.winnerMetrics.durationMs, result.winnerMetrics.criterion(), false, null,
+				winnerWeights, TrainingFailureClass.SUCCESS, true);
+	}
+
+	/**
+	 * Overwrites the durable experiment metadata with the FINAL gate verdict and the
+	 * actual publication outcome. The search-completion placeholder is never a quality
+	 * approval.
+	 */
+	private void recordFinalQualityGate(String experimentId,
+			eu.kalafatic.evolution.controller.quality.ForgeQualityGate gate, boolean published) {
+		if (experimentId == null || gate == null) {
+			return;
+		}
+		try {
+			ForgeExperimentStore store = new ForgeExperimentStore(resolveForgeExperimentsRoot());
+			store.markFinalQualityGate(experimentId, gate.getVerdict().name(),
+					published ? "PUBLISHED" : "NOT_PUBLISHED");
+			context.log("[FORGE][GATE] Experiment " + experimentId + " metadata updated: verdict="
+					+ gate.getVerdict().name() + " publicationState="
+					+ (published ? "PUBLISHED" : "NOT_PUBLISHED"));
+		} catch (Exception ex) {
+			context.log("[FORGE][GATE] Warning updating experiment metadata: " + ex.getMessage());
+		}
+	}
+
+	/** Resolves the durable experiments root under the workspace forge-output directory. */
+	private Path resolveForgeExperimentsRoot() {
+		File workspaceDir;
+		String workspacePathStr = ProjectModelManager.getWorkspacePath();
+		if (workspacePathStr != null && !workspacePathStr.isEmpty()) {
+			workspaceDir = new File(workspacePathStr);
+		} else {
+			workspaceDir = context.getProjectRoot();
+		}
+		return workspaceDir.toPath().resolve("forge-output").resolve("experiments");
+	}
+
+	/**
+	 * Production AUTO multi-candidate search with resource-aware classification and a
+	 * bounded, non-repeating fallback. Every candidate executes real training via the
+	 * existing GPU/CPU runner (never silently falling back CUDA→CPU after GPU admission).
 	 */
 	private CandidateResult runAutonomousCandidateSearch(String cleanCorpus,
 			List<eu.kalafatic.evolution.forge.data.api.NormalizedSample> normSamples,
-			ForgeAutoConfigurator.Config autoConfig, ForgeModelSource modelSource) {
+			ForgeAutoConfigurator.Config autoConfig, ForgeModelSource modelSource,
+			long autoSizingTokens, long cleanCorpusChars) {
+		lastSearchFailureClass = null;
+		lastSearchFailureMessage = null;
+		lastSearchCandidatesJson = null;
 		List<CandidateConfig> configs = CandidateConfig.generate(autoConfig, 4);
+		JSONObject generationReport = new JSONObject();
+		generationReport.put("architectureSource", "AUTO");
+		generationReport.put("baseConfig", autoConfig.toJson());
+		generationReport.put("candidateCount", configs.size());
+		JSONArray initialSignatures = new JSONArray();
+		for (CandidateConfig c : configs) initialSignatures.put(c.signature());
+		generationReport.put("candidates", initialSignatures);
+		logStageReport("candidate-search-generate", generationReport);
 		context.log("[FORGE][SEARCH] Generated " + configs.size() + " candidate configurations for autonomous search.");
 
 		final Map<String, List<float[]>> weightSnapshots = new java.util.concurrent.ConcurrentHashMap<>();
-		// Per-candidate durable training state: screening captures a checkpoint; promotion
-		// resumes from it, so refinement continues the candidate's trajectory rather than
-		// restarting from a fresh random model. The map is a run-local cache over the
-		// durable ForgeExperimentStore (checkpoints survive application restart).
 		final Map<String, TrainingCheckpoint> candidateCheckpoints = new java.util.concurrent.ConcurrentHashMap<>();
 
-		// Durable per-experiment storage rooted under the workspace forge-output directory.
-		// Use the canonical content-derived fingerprint (from .evodata metadata), not the
-		// corpus String hash, so experiment/checkpoint identity is deterministic and
-		// independent of how the corpus is materialized.
 		final String datasetFingerprint = activeDatasetFingerprint != null ? activeDatasetFingerprint
 				: Integer.toHexString(cleanCorpus.hashCode());
-		final ForgeExperimentStore store = new ForgeExperimentStore(resolveForgeExperimentsRoot());
-		final String experimentId;
+		ForgeExperimentStore store = null;
+		String experimentId = null;
 		try {
+			store = new ForgeExperimentStore(resolveForgeExperimentsRoot());
 			JSONObject baseConfigJson = new JSONObject();
 			baseConfigJson.put("vocabSize", autoConfig.vocabSize);
 			baseConfigJson.put("dModel", autoConfig.dModel);
@@ -4072,109 +4520,113 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		} catch (Exception e) {
 			context.log("[FORGE][SEARCH] Durable experiment store unavailable (" + e.getMessage()
 					+ "); continuing with in-memory checkpoints only.");
-			SuccessiveHalvingSearch.CandidateRunner fallbackRunner = new SuccessiveHalvingSearch.CandidateRunner() {
-				@Override
-				public SuccessiveHalvingSearch.CandidateMetrics run(CandidateConfig config, int epochs) {
-					return trainCandidateForSearch(config, epochs, cleanCorpus, normSamples, modelSource,
-							weightSnapshots, candidateCheckpoints, null, null);
-				}
-			};
-			return finishAutonomousSearch(configs, fallbackRunner, weightSnapshots);
+			store = null;
+			experimentId = null;
 		}
 
+		final ForgeExperimentStore storeRef = store;
 		final String expId = experimentId;
 		SuccessiveHalvingSearch.CandidateRunner runner = new SuccessiveHalvingSearch.CandidateRunner() {
 			@Override
 			public SuccessiveHalvingSearch.CandidateMetrics run(CandidateConfig config, int epochs) {
 				return trainCandidateForSearch(config, epochs, cleanCorpus, normSamples, modelSource,
-						weightSnapshots, candidateCheckpoints, store, expId);
+						weightSnapshots, candidateCheckpoints, storeRef, expId);
 			}
 		};
 
-		CandidateResult winner = finishAutonomousSearch(configs, runner, weightSnapshots);
-		try {
-			if (winner != null) {
-				// Search completion is NOT a quality approval. The placeholder is overwritten
-				// by recordFinalQualityGate(...) with the authoritative gate verdict and the
-				// actual publication state after final validation/export.
-				store.markExperimentComplete(expId, winner.config != null ? winner.config.toString() : null,
-						"PENDING_FINAL_VALIDATION", "NOT_PUBLISHED");
-			} else {
-				store.markExperimentFailed(expId, "no usable candidate produced by autonomous search");
+		SuccessiveHalvingSearch search = new SuccessiveHalvingSearch(1, 2, 2);
+		SuccessiveHalvingSearch.SearchResult result = search.search(configs, runner);
+		JSONObject searchReport = new JSONObject();
+		searchReport.put("pass", "initial");
+		searchReport.put("winner", result.winner != null ? result.winner.signature() : JSONObject.NULL);
+		searchReport.put("classificationSummary", result.classificationSummary());
+		searchReport.put("allResourceBlocked", result.allResourceBlocked());
+		searchReport.put("notStarted", result.notStarted);
+		searchReport.put("reason", result.reason);
+		logStageReport("candidate-search", searchReport);
+
+		java.util.Set<String> attempted = new java.util.HashSet<>();
+		for (CandidateConfig c : configs) attempted.add(c.signature());
+		if (result.winner == null) {
+			lastSearchFailureClass = result.dominantFailureClass();
+			lastSearchFailureMessage = result.reason;
+			lastSearchCandidatesJson = buildCandidateReportsJson(result);
+			if (result.allResourceBlocked()) {
+				List<CandidateConfig> fallbackConfigs = resourceAwareFallbackCandidates(
+						cleanCorpus, autoSizingTokens, cleanCorpusChars, autoConfig, attempted);
+				JSONObject fallbackReport = new JSONObject();
+				fallbackReport.put("pass", "resource-fallback");
+				fallbackReport.put("candidateCount", fallbackConfigs.size());
+				JSONArray fallbackSigs = new JSONArray();
+				for (CandidateConfig c : fallbackConfigs) fallbackSigs.put(c.signature());
+				fallbackReport.put("candidates", fallbackSigs);
+				logStageReport("candidate-search-fallback", fallbackReport);
+				if (!fallbackConfigs.isEmpty()) {
+					for (CandidateConfig c : fallbackConfigs) attempted.add(c.signature());
+					SuccessiveHalvingSearch.SearchResult fallbackResult = search.search(fallbackConfigs, runner);
+					JSONObject fallbackOutcome = new JSONObject();
+					fallbackOutcome.put("pass", "resource-fallback");
+					fallbackOutcome.put("winner", fallbackResult.winner != null
+							? fallbackResult.winner.signature() : JSONObject.NULL);
+					fallbackOutcome.put("classificationSummary", fallbackResult.classificationSummary());
+					fallbackOutcome.put("reason", fallbackResult.reason);
+					logStageReport("candidate-search", fallbackOutcome);
+					if (fallbackResult.winner != null) {
+						result = fallbackResult;
+						lastSearchFailureClass = null;
+						lastSearchFailureMessage = null;
+						lastSearchCandidatesJson = buildCandidateReportsJson(fallbackResult);
+					} else {
+						lastSearchFailureClass = fallbackResult.dominantFailureClass();
+						lastSearchFailureMessage = result.reason + "; resource-fallback: "
+								+ fallbackResult.reason;
+						lastSearchCandidatesJson = buildCandidateReportsJson(fallbackResult);
+					}
+				} else {
+					lastSearchFailureClass = TrainingFailureClass.RESOURCE_UNAVAILABLE;
+					lastSearchFailureMessage = result.reason
+							+ "; no new resource-feasible fallback candidates under fresh resource inspection";
+				}
 			}
-		} catch (Exception e) {
-			context.log("[FORGE][SEARCH] Failed to finalize durable experiment metadata: " + e.getMessage());
+		}
+
+		CandidateResult winner = candidateResultFromSearch(result, weightSnapshots);
+		if (store != null && experimentId != null) {
+			try {
+				if (winner != null) {
+					store.markExperimentComplete(experimentId,
+							winner.config != null ? winner.config.toString() : null,
+							"PENDING_FINAL_VALIDATION", "NOT_PUBLISHED");
+				} else {
+					store.markExperimentFailed(experimentId,
+							"no usable candidate produced by autonomous search: classification="
+									+ (lastSearchFailureClass != null ? lastSearchFailureClass : TrainingFailureClass.TRAINING_FAILED)
+									+ "; " + (lastSearchFailureMessage == null ? "" : lastSearchFailureMessage));
+				}
+			} catch (Exception e) {
+				context.log("[FORGE][SEARCH] Failed to finalize durable experiment metadata: " + e.getMessage());
+			}
 		}
 		return winner;
 	}
 
-	/**
-	 * Runs the search and builds the winning {@link CandidateResult} from the runner's
-	 * reported metrics and the captured weight snapshots.
-	 */
-	private CandidateResult finishAutonomousSearch(List<CandidateConfig> configs,
-			SuccessiveHalvingSearch.CandidateRunner runner,
-			Map<String, List<float[]>> weightSnapshots) {
-		SuccessiveHalvingSearch search = new SuccessiveHalvingSearch(1, 2, 2);
-		SuccessiveHalvingSearch.SearchResult result = search.search(configs, runner);
-		if (result.winner == null) {
-			context.log("[FORGE][SEARCH] Autonomous search produced no usable candidate: " + result.reason);
-			return null;
-		}
-
-		List<float[]> winnerWeights = weightSnapshots.get(result.winner.signature());
-		context.log("[FORGE][SEARCH] Selected candidate " + result.winner.signature()
-				+ " (" + result.winner + ") with validation criterion "
-				+ String.format("%.4f", result.winnerMetrics.criterion()) + " — " + result.reason);
-
-		// LlmConfig arg order is (vocab, embed, layers, heads, dff, seqLen, epochs):
-		// map CandidateConfig.numBlocks -> layers and numHeads -> heads (do not swap them).
-		return new CandidateResult("auto-search-winner",
-				new LlmConfig(result.winner.vocabSize, result.winner.dModel, result.winner.numBlocks,
-						result.winner.numHeads, result.winner.dff, result.winner.maxSeqLen, result.winner.epochs),
-				result.winnerMetrics.criterion(),
-				ForgeAutoConfigurator.countParameters(result.winner.vocabSize, result.winner.dModel,
-						result.winner.numHeads, result.winner.numBlocks, result.winner.dff),
-				result.winnerMetrics.durationMs, result.winnerMetrics.criterion(), false, null, winnerWeights);
+	private void logCandidateReport(String candidateId, String stage, String state,
+			TrainingFailureClass cls, boolean started, long steps, double trainLoss, double valLoss,
+			String stopReason, long durationMs) {
+		JSONObject json = new JSONObject();
+		json.put("candidate", candidateId);
+		json.put("stage", stage);
+		json.put("state", state);
+		json.put("classification", cls != null ? cls.name() : "UNKNOWN");
+		json.put("started", started);
+		json.put("steps", steps);
+		json.put("trainLoss", Double.isFinite(trainLoss) ? trainLoss : JSONObject.NULL);
+		json.put("valLoss", Double.isFinite(valLoss) ? valLoss : JSONObject.NULL);
+		json.put("stopReason", stopReason != null ? stopReason : JSONObject.NULL);
+		json.put("durationMs", durationMs);
+		context.log("[FORGE-CANDIDATE-REPORT] " + json);
 	}
 
-	/** Resolves the durable experiments root under the workspace forge-output directory. */
-	/**
-	 * Overwrites the durable experiment metadata with the FINAL gate verdict and the actual
-	 * publication outcome. The search-completion placeholder is never a quality approval.
-	 */
-	private void recordFinalQualityGate(String experimentId,
-			eu.kalafatic.evolution.controller.quality.ForgeQualityGate gate, boolean published) {
-		if (experimentId == null || gate == null) {
-			return;
-		}
-		try {
-			ForgeExperimentStore store = new ForgeExperimentStore(resolveForgeExperimentsRoot());
-			store.markFinalQualityGate(experimentId, gate.getVerdict().name(),
-					published ? "PUBLISHED" : "NOT_PUBLISHED");
-			context.log("[FORGE][GATE] Experiment " + experimentId + " metadata updated: verdict="
-					+ gate.getVerdict().name() + " publicationState="
-					+ (published ? "PUBLISHED" : "NOT_PUBLISHED"));
-		} catch (Exception ex) {
-			context.log("[FORGE][GATE] Warning updating experiment metadata: " + ex.getMessage());
-		}
-	}
-
-	private Path resolveForgeExperimentsRoot() {
-		File workspaceDir;
-		String workspacePathStr = ProjectModelManager.getWorkspacePath();
-		if (workspacePathStr != null && !workspacePathStr.isEmpty()) {
-			workspaceDir = new File(workspacePathStr);
-		} else {
-			workspaceDir = context.getProjectRoot();
-		}
-		return workspaceDir.toPath().resolve("forge-output").resolve("experiments");
-	}
-
-	/**
-	 * Trains a single candidate for the given epoch budget using the existing GPU adapter
-	 * (with CPU fallback), capturing the trained weights for later promotion/selection.
-	 */
 	private SuccessiveHalvingSearch.CandidateMetrics trainCandidateForSearch(CandidateConfig config, int epochs,
 			String cleanCorpus, List<eu.kalafatic.evolution.forge.data.api.NormalizedSample> normSamples,
 			ForgeModelSource modelSource, Map<String, List<float[]>> weightSnapshots,
@@ -4214,7 +4666,13 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		}
 
 		if (samples == null || samples.isEmpty()) {
-			return new SuccessiveHalvingSearch.CandidateMetrics(Double.NaN, Double.NaN, epochs, 0, 0, true, false, "no samples");
+			long duration = Math.max(0L, System.currentTimeMillis() - candidateStartMs);
+			String reason = "no samples";
+			logCandidateReport(config.signature(), "candidate-screening", "NOT_STARTED",
+					TrainingFailureClass.TRAINING_FAILED, false, 0, Double.NaN, Double.NaN,
+					reason, duration);
+			return new SuccessiveHalvingSearch.CandidateMetrics(Double.NaN, Double.NaN, epochs, 0, 0,
+					true, false, reason, duration, TrainingFailureClass.TRAINING_FAILED, false);
 		}
 
 		int total = samples.size();
@@ -4226,13 +4684,9 @@ public class LLMDarwinEngine extends ADarwinEngine {
 				new ArrayList<>(samples.subList(trainCount, total));
 
 		int actualVocabSize = tokenizer.compactToRealVocabulary();
-		EvoLlmModel model = new EvoLlmModel(actualVocabSize, config.dModel, config.numHeads, config.numBlocks, config.dff, seqLen);
+		EvoLlmModel model = new EvoLlmModel(actualVocabSize, config.dModel, config.numHeads,
+				config.numBlocks, config.dff, seqLen);
 
-		// Genuine promotion/resume: screening starts fresh; refinement restores the
-		// candidate's complete training state (weights + AdamW moments + step + LR +
-		// TrainingController state) from its own screening checkpoint instead of
-		// re-initialising a random model. The checkpoint is read from the run-local cache,
-		// falling back to the durable experiment store so a restart can resume.
 		final String datasetFingerprint = activeDatasetFingerprint != null ? activeDatasetFingerprint
 				: Integer.toHexString(cleanCorpus.hashCode());
 		final String candidateId = config.signature();
@@ -4253,28 +4707,54 @@ public class LLMDarwinEngine extends ADarwinEngine {
 			}
 		}
 
-		// Refinement continues the candidate's trajectory: the epoch budget is ADDITIVE on
-		// top of the screening-completed epochs, so a promoted candidate trains
-		// (completed + budget) total epochs rather than restarting at budget epochs.
 		final int totalEpochTarget = resuming
 				? prior.getCompletedEpochs() + Math.max(1, epochs)
 				: Math.max(1, epochs);
+		final int micro = Math.max(1, config.effectiveBatch / Math.max(1, config.accumulationSteps));
+		final String stageLabel = resuming ? "candidate-refinement" : "candidate-screening";
+		TrainingWorkloadPlan stagePlan = TrainingWorkloadPlanner.plan(
+				trainSamples, valSamples, micro, config.accumulationSteps, totalEpochTarget);
+		context.log(String.format(
+				"[FORGE-WORKLOAD-REPORT] %s Phase -> Candidate: %s | Samples (Train/Val/Total): %d/%d/%d | SeqLen: %d | Epochs: %d | MicroBatch: %d | Accumulation: %d | EffectiveBatch: %d | Steps/Epoch: %d | TotalSteps: %d | ValidTokens: %d",
+				stageLabel, candidateId, trainSamples.size(), valSamples.size(), total, seqLen,
+				totalEpochTarget, micro, config.accumulationSteps, micro * config.accumulationSteps,
+				stagePlan.optimizerStepsPerEpoch, stagePlan.totalOptimizerSteps, stagePlan.totalValidTokens));
+		String workloadDescription = stageLabel + " candidate=" + candidateId
+				+ " samples=" + total + " train=" + trainSamples.size() + " val=" + valSamples.size()
+				+ " seqLen=" + seqLen + " epochs=" + totalEpochTarget + " microBatch=" + micro
+				+ " accumulation=" + config.accumulationSteps + " effectiveBatch=" + config.effectiveBatch;
 
 		double trainLoss = Double.NaN, valLoss = Double.NaN;
 		boolean diverged = false, overfit = false;
 		String stopReason = null;
 		long steps = 0, tokens = 0;
 		boolean trained = false;
-		// Heap-pressure log throttle for the autonomous-search candidate training loops.
+		TrainingFailureClass failureClass = null;
+		boolean started = false;
+		TrainingDevice device = null;
 		final long[] searchPressureLogMillis = { 0L };
+
 		try {
-			TrainingDevice device = admitTrainingDevice("candidate-" + config.signature(), config.vocabSize,
-					config.dModel, config.numBlocks, config.numHeads, config.dff, seqLen, config.effectiveBatch);
+			device = admitTrainingDevice(stageLabel + "-" + candidateId, actualVocabSize,
+					config.dModel, config.numBlocks, config.numHeads, config.dff, seqLen,
+					micro, config.accumulationSteps, workloadDescription);
+		} catch (GpuAdmissionBlockedException blocked) {
+			long duration = Math.max(0L, System.currentTimeMillis() - candidateStartMs);
+			failureClass = blocked.failureClass();
+			stopReason = blocked.getMessage();
+			logCandidateReport(candidateId, stageLabel, "NOT_STARTED", failureClass, false,
+					0, Double.NaN, Double.NaN, stopReason, duration);
+			for (eu.kalafatic.evolution.forge.data.api.TrainingSample s : trainSamples) tokens += s.inputIds.length;
+			return new SuccessiveHalvingSearch.CandidateMetrics(Double.NaN, Double.NaN, epochs,
+					0, tokens, false, false, stopReason, duration, failureClass, false);
+		}
+
+		started = true;
+		try {
 			eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager fsm =
 					eu.kalafatic.evolution.controller.orchestration.ForgeSessionManager.getInstance();
 			if (device == TrainingDevice.CUDA) {
 				GpuTrainingAdapter gpu = new GpuTrainingAdapter(model);
-				int micro = Math.max(1, config.effectiveBatch / config.accumulationSteps);
 				gpu.setMicroBatchSize(micro);
 				gpu.setAccumulationSteps(config.accumulationSteps);
 				gpu.setValidationSplitRatio(0.0f); // already split above
@@ -4312,22 +4792,23 @@ public class LLMDarwinEngine extends ADarwinEngine {
 					throw new IllegalStateException(
 							"[FORGE-OOM-CONTAINMENT] Candidate search (GPU) aborted due to CRITICAL heap pressure.");
 				}
-				if (gpu.getLossHistory().isEmpty()) {
-					return new SuccessiveHalvingSearch.CandidateMetrics(Double.NaN, Double.NaN, epochs, 0, 0, true, false, "no loss history");
-				}
-				trainLoss = gpu.getLossHistory().get(gpu.getLossHistory().size() - 1);
-				valLoss = !valSamples.isEmpty() ? gpu.evaluateValidation(valSamples) : Double.NaN;
 				steps = gpu.getOptimizerStepsExecuted();
-				overfit = gpu.isOverfitDetected();
-				stopReason = gpu.getEarlyStopReason();
-				trained = true;
-				// Capture the candidate's complete checkpoint for promotion/resume.
-				if (!diverged && Double.isFinite(trainLoss)) {
-					TrainingCheckpoint cp = gpu.captureCheckpoint(candidateId, "auto-search",
-							gpu.getEpochsTrained(), (float) trainLoss, (float) valLoss,
-							datasetFingerprint, tokenizer.getVocab());
-					candidateCheckpoints.put(candidateId, cp);
-					persistCandidateCheckpoint(store, experimentId, candidateId, resuming, cp, config);
+				if (gpu.getLossHistory().isEmpty()) {
+					failureClass = TrainingFailureClass.TRAINING_FAILED;
+					stopReason = "no loss history";
+				} else {
+					trainLoss = gpu.getLossHistory().get(gpu.getLossHistory().size() - 1);
+					valLoss = !valSamples.isEmpty() ? gpu.evaluateValidation(valSamples) : Double.NaN;
+					overfit = gpu.isOverfitDetected();
+					stopReason = gpu.getEarlyStopReason();
+					trained = true;
+					if (!diverged && Double.isFinite(trainLoss)) {
+						TrainingCheckpoint cp = gpu.captureCheckpoint(candidateId, "auto-search",
+								gpu.getEpochsTrained(), (float) trainLoss, (float) valLoss,
+								datasetFingerprint, tokenizer.getVocab());
+						candidateCheckpoints.put(candidateId, cp);
+						persistCandidateCheckpoint(store, experimentId, candidateId, resuming, cp, config);
+					}
 				}
 			} else {
 				EvoLlmTrainer trainer = new EvoLlmTrainer(model);
@@ -4360,42 +4841,60 @@ public class LLMDarwinEngine extends ADarwinEngine {
 					throw new IllegalStateException(
 							"[FORGE-OOM-CONTAINMENT] Candidate search (CPU) aborted due to CRITICAL heap pressure.");
 				}
+				TrainingResult tr = trainer.getLastTrainingResult();
+				steps = tr != null ? tr.getCompletedSteps() : 0;
 				if (trainer.getLossHistory().isEmpty()) {
-					return new SuccessiveHalvingSearch.CandidateMetrics(Double.NaN, Double.NaN, epochs, 0, 0, true, false, "no loss history");
-				}
-				trainLoss = trainer.getLossHistory().get(trainer.getLossHistory().size() - 1);
-				valLoss = !valSamples.isEmpty() ? trainer.evaluateValidation(valSamples) : Double.NaN;
-				trained = true;
-				if (!diverged && Double.isFinite(trainLoss)) {
-					TrainingResult tr = trainer.getLastTrainingResult();
-					TrainingCheckpoint cp = trainer.captureCheckpoint(candidateId, "auto-search",
-							tr != null ? tr.getCompletedEpochs() : epochs, (float) trainLoss, (float) valLoss,
-							datasetFingerprint, tokenizer.getVocab());
-					candidateCheckpoints.put(candidateId, cp);
-					persistCandidateCheckpoint(store, experimentId, candidateId, resuming, cp, config);
+					failureClass = TrainingFailureClass.TRAINING_FAILED;
+					stopReason = "no loss history";
+				} else {
+					trainLoss = trainer.getLossHistory().get(trainer.getLossHistory().size() - 1);
+					valLoss = !valSamples.isEmpty() ? trainer.evaluateValidation(valSamples) : Double.NaN;
+					trained = true;
+					if (!diverged && Double.isFinite(trainLoss)) {
+						TrainingCheckpoint cp = trainer.captureCheckpoint(candidateId, "auto-search",
+								tr != null ? tr.getCompletedEpochs() : epochs, (float) trainLoss,
+								(float) valLoss, datasetFingerprint, tokenizer.getVocab());
+						candidateCheckpoints.put(candidateId, cp);
+						persistCandidateCheckpoint(store, experimentId, candidateId, resuming, cp, config);
+					}
 				}
 			}
 
 			if (!Double.isFinite(trainLoss)) {
-				diverged = true;
-				stopReason = "non-finite training loss";
-			} else if (!Double.isFinite(valLoss) && !valSamples.isEmpty()) {
-				diverged = true;
+				if (failureClass == null) {
+					failureClass = TrainingFailureClass.NUMERICAL_DIVERGENCE;
+					diverged = true;
+					stopReason = "non-finite training loss";
+				}
+			} else if (!valSamples.isEmpty() && !Double.isFinite(valLoss)) {
+				failureClass = TrainingFailureClass.VALIDATION_FAILED;
 				stopReason = "non-finite validation loss";
+			} else if (failureClass == null) {
+				failureClass = TrainingFailureClass.SUCCESS;
 			}
 		} catch (RuntimeException ex) {
-			// OOM containment must not be swallowed as a "diverged" candidate and let the
-			// search continue into a saturated heap.
 			if (forgeOomAborted.get()) {
 				throw ex;
 			}
-			diverged = true;
+			failureClass = TrainingFailureClassifier.forThrowable(ex, false);
+			diverged = failureClass == TrainingFailureClass.NUMERICAL_DIVERGENCE;
 			stopReason = ex.getMessage();
 		} finally {
 			releaseGpuAdmissionLease();
 		}
 
-		if (trained && !diverged) {
+		if (failureClass == null) {
+			failureClass = trained && Double.isFinite(trainLoss)
+					&& (valSamples.isEmpty() || Double.isFinite(valLoss))
+					? TrainingFailureClass.SUCCESS
+					: TrainingFailureClassifier.forStopReason(stopReason, diverged, started, false);
+		}
+		started = started && (trained || steps > 0);
+		if (failureClass == TrainingFailureClass.SUCCESS && !trained) {
+			failureClass = TrainingFailureClass.TRAINING_FAILED;
+		}
+
+		if (trained && !diverged && failureClass == TrainingFailureClass.SUCCESS) {
 			List<float[]> snap = new ArrayList<>();
 			for (Tensor p : model.parameters()) {
 				float[] d = p.getData();
@@ -4407,8 +4906,13 @@ public class LLMDarwinEngine extends ADarwinEngine {
 		}
 
 		for (eu.kalafatic.evolution.forge.data.api.TrainingSample s : trainSamples) tokens += s.inputIds.length;
+		long durationMs = Math.max(0L, System.currentTimeMillis() - candidateStartMs);
+		String state = failureClass == TrainingFailureClass.SUCCESS ? "COMPLETED"
+				: (started ? "FAILED" : "NOT_STARTED");
+		logCandidateReport(candidateId, stageLabel, state, failureClass, started, steps,
+				trainLoss, valLoss, stopReason, durationMs);
 		return new SuccessiveHalvingSearch.CandidateMetrics(trainLoss, valLoss, epochs, steps, tokens,
-				diverged, overfit, stopReason, Math.max(0L, System.currentTimeMillis() - candidateStartMs));
+				diverged, overfit, stopReason, durationMs, failureClass, started);
 	}
 
 	/**

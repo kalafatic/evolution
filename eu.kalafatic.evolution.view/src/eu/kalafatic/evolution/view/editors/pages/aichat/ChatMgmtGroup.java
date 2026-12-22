@@ -701,6 +701,8 @@ public class ChatMgmtGroup extends AEvoGroup {
         double currentDesiredLoss = -1.0;
         double[] lossHistory = null;
         String datasetsJson = null;
+        boolean persistedEpochsExplicit = false;
+        String persistedEpochsSource = null;
 
         // 1. Try RuntimeProjection config
         if (config != null) {
@@ -708,6 +710,10 @@ public class ChatMgmtGroup extends AEvoGroup {
             if (config.get("epochs") != null) {
                 try { currentEpochs = Integer.parseInt(String.valueOf(config.get("epochs"))); } catch (Exception e) {}
             }
+            Object expObj = config.get("epochsExplicitlySet");
+            if (expObj != null) persistedEpochsExplicit = Boolean.parseBoolean(String.valueOf(expObj));
+            Object srcObj = config.get("epochsSource");
+            if (srcObj != null && !String.valueOf(srcObj).isBlank()) persistedEpochsSource = String.valueOf(srcObj);
             if (config.get("lossThreshold") != null) currentLossThresh = String.valueOf(config.get("lossThreshold"));
             if (config.get("desiredLossThreshold") != null) {
                 try { currentDesiredLoss = Double.parseDouble(String.valueOf(config.get("desiredLossThreshold"))); } catch (Exception e) {}
@@ -736,6 +742,12 @@ public class ChatMgmtGroup extends AEvoGroup {
             if (uiState != null) {
                 if ((currentSize == null || currentSize.isEmpty()) && uiState.has("modelSize")) currentSize = uiState.getString("modelSize");
                 if (currentEpochs <= 0 && uiState.has("epochs")) currentEpochs = uiState.getInt("epochs");
+                if (uiState.has("epochsExplicitlySet")) {
+                    persistedEpochsExplicit = uiState.optBoolean("epochsExplicitlySet", false);
+                }
+                if (uiState.has("epochsSource") && !uiState.optString("epochsSource", "").isBlank()) {
+                    persistedEpochsSource = uiState.optString("epochsSource", "");
+                }
                 if ((currentLossThresh == null || currentLossThresh.isEmpty()) && uiState.has("lossThreshold")) currentLossThresh = uiState.getString("lossThreshold");
                 if (currentDesiredLoss <= 0.0 && uiState.has("desiredLossThreshold")) currentDesiredLoss = uiState.getDouble("desiredLossThreshold");
                 if ((datasetsJson == null || datasetsJson.isEmpty()) && uiState.has("datasets")) datasetsJson = uiState.get("datasets").toString();
@@ -760,6 +772,12 @@ public class ChatMgmtGroup extends AEvoGroup {
                             org.json.JSONObject hpJson = new org.json.JSONObject(hpStr);
                             if ((currentSize == null || currentSize.isEmpty()) && hpJson.has("modelSize")) currentSize = hpJson.getString("modelSize");
                             if (currentEpochs <= 0 && hpJson.has("epochs")) currentEpochs = hpJson.getInt("epochs");
+                            if (hpJson.has("epochsExplicitlySet")) {
+                                persistedEpochsExplicit = hpJson.optBoolean("epochsExplicitlySet", false);
+                            }
+                            if (hpJson.has("epochsSource") && !hpJson.optString("epochsSource", "").isBlank()) {
+                                persistedEpochsSource = hpJson.optString("epochsSource", "");
+                            }
                             if ((currentLossThresh == null || currentLossThresh.isEmpty()) && hpJson.has("lossThreshold")) currentLossThresh = hpJson.getString("lossThreshold");
                             if (currentDesiredLoss <= 0.0 && hpJson.has("desiredLossThreshold")) currentDesiredLoss = hpJson.getDouble("desiredLossThreshold");
                             if ((datasetsJson == null || datasetsJson.isEmpty()) && hpJson.has("datasets")) datasetsJson = hpJson.get("datasets").toString();
@@ -780,6 +798,13 @@ public class ChatMgmtGroup extends AEvoGroup {
                     if (currentEpochs <= 0 && section.get("epochs") != null) {
                         try { currentEpochs = Integer.parseInt(section.get("epochs")); } catch (Exception e) {}
                     }
+                    if (section.get("epochsExplicitlySet") != null) {
+                        persistedEpochsExplicit = Boolean.parseBoolean(section.get("epochsExplicitlySet"));
+                    }
+                    if (persistedEpochsSource == null && section.get("epochsSource") != null
+                            && !section.get("epochsSource").isBlank()) {
+                        persistedEpochsSource = section.get("epochsSource");
+                    }
                     if ((currentLossThresh == null || currentLossThresh.isEmpty()) && section.get("lossThreshold") != null) currentLossThresh = section.get("lossThreshold");
                     if (currentDesiredLoss <= 0.0 && section.get("desiredLossThreshold") != null) {
                         try { currentDesiredLoss = Double.parseDouble(section.get("desiredLossThreshold")); } catch (Exception e) {}
@@ -798,6 +823,9 @@ public class ChatMgmtGroup extends AEvoGroup {
         if (currentDesiredLoss <= 0.0) currentDesiredLoss = 1.0;
 
         ForgeSettingsDialog dlg = new ForgeSettingsDialog(page.getShell(), currentSize, currentEpochs, currentLossThresh, currentDesiredLoss, lossHistory);
+        if (persistedEpochsExplicit || persistedEpochsSource != null) {
+            dlg.setEpochProvenance(persistedEpochsExplicit, persistedEpochsSource);
+        }
         if (datasetsJson != null && !datasetsJson.isEmpty()) {
             dlg.setDatasetsFromJson(datasetsJson);
         }

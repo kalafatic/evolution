@@ -318,6 +318,13 @@ public class ForgeSettingsDialog extends Dialog {
     // dataset, but an explicit choice must win; otherwise the Settings UI shows N epochs
     // while the run uses a derived value (the "10 configured, 1/1 shown" defect).
     private boolean epochsExplicitlySet = false;
+    // Provenance of the current epoch value: ui-default / ui-restored / ui-user-edit /
+    // quick-preset:<name> / smart-scaling. Persisted with the settings so the engine can
+    // report an exact override source and never invent one.
+    private String epochsSource = "ui-default";
+    private final int epochsDefault = 4;
+    private boolean updatingEpochControl = false;
+    private Label epochProvenanceLabel;
     private int selectedBatchSize = 16;
     private double selectedLearningRate = 0.01;
     private int selectedGenerations = 1;
@@ -417,6 +424,9 @@ public class ForgeSettingsDialog extends Dialog {
         }
         if (epochs > 0) {
             this.selectedEpochs = epochs;
+            if (epochs != epochsDefault) {
+                this.epochsSource = "ui-restored";
+            }
         }
         if (lossThreshold != null && !lossThreshold.isEmpty()) {
             this.selectedLossThreshold = lossThreshold;
@@ -923,6 +933,7 @@ public class ForgeSettingsDialog extends Dialog {
             selectedModelSize = "NANO";
             selectedEpochs = 1;
             epochsExplicitlySet = true;
+            epochsSource = "quick-preset:" + PRESET_QUICK_TEST;
             selectedBatchSize = 16;
             selectedLearningRate = 0.01;
             selectedGenerations = 1;
@@ -931,6 +942,7 @@ public class ForgeSettingsDialog extends Dialog {
             selectedModelSize = "SMALL";
             selectedEpochs = 16;
             epochsExplicitlySet = true;
+            epochsSource = "quick-preset:" + PRESET_SMALL_CHAT;
             selectedBatchSize = 16;
             selectedLearningRate = 0.001;
             selectedGenerations = 1;
@@ -940,6 +952,7 @@ public class ForgeSettingsDialog extends Dialog {
             // hyperparameters stay user-controlled.
             selectedModelSize = "AUTO";
         }
+        updateEpochProvenanceLabel();
     }
 
     /**
@@ -1099,9 +1112,23 @@ public class ForgeSettingsDialog extends Dialog {
         epochCombo.addSelectionListener(autoRefreshSelectionAdapter);
         epochCombo.addModifyListener(autoRefreshModifyAdapter);
         epochCombo.addModifyListener(e -> markQuickPresetOnManualEdit());
-        Label epochHint = GUIFactory.INSTANCE.createLabel(settingsGroup,
+        epochCombo.addModifyListener(e -> {
+            if (applyingPreset || updatingEpochControl) return;
+            try {
+                int parsed = Integer.parseInt(epochCombo.getText().trim());
+                if (parsed > 0) {
+                    selectedEpochs = parsed;
+                    epochsExplicitlySet = true;
+                    epochsSource = "ui-user-edit";
+                    updateEpochProvenanceLabel();
+                }
+            } catch (Exception ignored) {
+            }
+        });
+        epochProvenanceLabel = GUIFactory.INSTANCE.createLabel(settingsGroup,
                 "Model-Auto derives epochs from the dataset; editing this value overrides it.");
-        epochHint.setLayoutData(new GridData(SWT.FILL, SWT.CENTER, true, false, 2, 1));
+        epochProvenanceLabel.setLayoutData(new GridData(SWT.FILL, SWT.CENTER, true, false, 2, 1));
+        updateEpochProvenanceLabel();
 
         GUIFactory.INSTANCE.createLabel(settingsGroup, "Batch Size:");
         batchSizeCombo = new Combo(settingsGroup, SWT.DROP_DOWN);
@@ -2040,8 +2067,15 @@ public class ForgeSettingsDialog extends Dialog {
             }
         }
         if (epochCombo != null && !epochCombo.isDisposed()) {
-            epochCombo.setText(String.valueOf(selectedEpochs));
+            boolean prevUpdating = updatingEpochControl;
+            updatingEpochControl = true;
+            try {
+                epochCombo.setText(String.valueOf(selectedEpochs));
+            } finally {
+                updatingEpochControl = prevUpdating;
+            }
         }
+        updateEpochProvenanceLabel();
         if (batchSizeCombo != null && !batchSizeCombo.isDisposed()) {
             batchSizeCombo.setText(String.valueOf(selectedBatchSize));
         }
@@ -3454,9 +3488,18 @@ public class ForgeSettingsDialog extends Dialog {
 
         if (result.isSuccess()) {
             selectedEpochs = result.getUpdatedEpochs();
+            epochsExplicitlySet = true;
+            epochsSource = "smart-scaling";
             if (epochCombo != null && !epochCombo.isDisposed()) {
-                epochCombo.setText(String.valueOf(selectedEpochs));
+                boolean prevUpdating = updatingEpochControl;
+                updatingEpochControl = true;
+                try {
+                    epochCombo.setText(String.valueOf(selectedEpochs));
+                } finally {
+                    updatingEpochControl = prevUpdating;
+                }
             }
+            updateEpochProvenanceLabel();
             refreshDatasetsTable();
             updateHardwareAndTimeInfo();
             scheduleGraphUpdate();
@@ -3837,14 +3880,56 @@ public class ForgeSettingsDialog extends Dialog {
         return arr.toString();
     }
 
+    /**
+     * Applies persisted epoch provenance (called when the dialog is opened from stored
+     * session settings). Legacy persisted values with no recognized source are treated as
+     * restored, not explicit, so an unexplained epoch change is not silently resurrected.
+     */
+    public void setEpochProvenance(boolean explicit, String source) {
+        boolean recognizedExplicit = explicit && source != null
+                && (source.startsWith("ui-user-edit")
+                        || source.startsWith("web-ui-user-edit")
+                        || source.startsWith("quick-preset")
+                        || source.startsWith("smart-scaling")
+                        || source.startsWith("prompt."));
+        this.epochsExplicitlySet = recognizedExplicit;
+        if (source != null && !source.isBlank()) {
+            this.epochsSource = source;
+        } else if (recognizedExplicit) {
+            this.epochsSource = "ui-user-edit";
+        } else if (!"ui-default".equals(this.epochsSource)) {
+            this.epochsSource = "ui-restored";
+        }
+        updateEpochProvenanceLabel();
+    }
+
+    public boolean isEpochsExplicitlySet() {
+        return epochsExplicitlySet;
+    }
+
+    public String getEpochsSource() {
+        return epochsSource;
+    }
+
+    private void updateEpochProvenanceLabel() {
+        if (epochProvenanceLabel == null || epochProvenanceLabel.isDisposed()) {
+            return;
+        }
+        epochProvenanceLabel.setText("Model-Auto derives epochs from the dataset; editing this value overrides it."
+                + " | source=" + epochsSource
+                + (epochsExplicitlySet ? " (explicit override)" : " (not explicit; AUTO derives)"));
+    }
+
     public JSONObject getUiStateJson() {
         JSONObject json = new JSONObject();
         json.put("modelSize", selectedModelSize);
         json.put("quickPreset", selectedQuickPreset != null ? selectedQuickPreset : PRESET_MODEL_AUTO);
         json.put("epochs", selectedEpochs);
-        // An explicit epoch choice (anything other than the dialog default of 4) must be
-        // forwarded so AUTO cannot silently override it.
-        json.put("epochsExplicitlySet", epochsExplicitlySet || selectedEpochs != 4);
+        // Only a real user/preset/smart-scaling choice is explicit. A persisted value
+        // (e.g. 10 restored from older settings) is NOT silently reclassified as explicit.
+        json.put("epochsExplicitlySet", epochsExplicitlySet);
+        json.put("epochsSource", epochsSource);
+        json.put("epochsDefault", epochsDefault);
         json.put("batchSize", selectedBatchSize);
         json.put("learningRate", selectedLearningRate);
         json.put("generations", selectedGenerations);

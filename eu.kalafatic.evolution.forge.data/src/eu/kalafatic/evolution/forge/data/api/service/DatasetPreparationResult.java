@@ -46,6 +46,7 @@ public class DatasetPreparationResult {
     private String diagnosticLog = "";
     private List<String> warnings = new ArrayList<>();
     private List<String> errors = new ArrayList<>();
+    private org.json.JSONObject sourceAccounting = new org.json.JSONObject();
 
     public DatasetPreparationResult() {}
 
@@ -155,4 +156,10 @@ public class DatasetPreparationResult {
 
     public List<String> getErrors() { return errors; }
     public void setErrors(List<String> errors) { this.errors = errors; }
+
+    /** Auditable per-source physical line accounting (outcome/reason per source line). */
+    public org.json.JSONObject getSourceAccounting() { return sourceAccounting; }
+    public void setSourceAccounting(org.json.JSONObject sourceAccounting) {
+        this.sourceAccounting = sourceAccounting != null ? sourceAccounting : new org.json.JSONObject();
+    }
 }

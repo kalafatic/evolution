@@ -48,4 +48,9 @@ public final class GpuVramSnapshot {
     public boolean isMeasured() {
         return status == GpuInspectionStatus.GPU_AVAILABLE && totalBytes > 0 && freeBytes >= 0;
     }
+
+    /** Observable device/process occupancy summary (no values fabricated). */
+    public String occupancySummary() {
+        return GpuMemoryDiagnostics.occupancySummary(this);
+    }
 }
