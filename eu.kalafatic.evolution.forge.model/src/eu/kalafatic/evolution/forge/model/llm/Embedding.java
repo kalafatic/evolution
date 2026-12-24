@@ -49,7 +49,7 @@ public class Embedding {
     public Tensor forward(int[] tokenIds) {
         this.lastTokenIds = tokenIds.clone();
         int seqLen = tokenIds.length;
-        Tensor result = new SimpleTensor(seqLen, embeddingDim);
+        Tensor result = SimpleTensor.dataOnly(seqLen, embeddingDim);
         float[] resData = result.getData();
         float[] wData = weights.getData();
         

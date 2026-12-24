@@ -31,7 +31,7 @@ public class RMSNorm {
         int rows = (int) shape[0];
         int dim = (int) shape[1];
         
-        Tensor output = new SimpleTensor(shape);
+        Tensor output = SimpleTensor.dataOnly(shape);
         float[] outData = output.getData();
         float[] weightData = weight.getData();
         
@@ -60,7 +60,7 @@ public class RMSNorm {
         int rows = (int) shape[0];
         int dim = (int) shape[1];
         
-        Tensor dX = new SimpleTensor(shape);
+        Tensor dX = SimpleTensor.dataOnly(shape);
         float[] dXData = dX.getData();
         float[] weightData = weight.getData();
         float[] weightGrad = weight.getGrad();

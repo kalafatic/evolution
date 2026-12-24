@@ -188,6 +188,37 @@ public class StructuredConversationAndOasstTest {
     }
 
     @Test
+    public void testOasstConverterDropsIncompleteUserFinalConversation() {
+        JSONObject root = new JSONObject();
+        root.put("message_id", "u_root");
+        root.put("role", "prompter");
+        root.put("text", "Explain gravity briefly.");
+        JSONArray replies = new JSONArray();
+        JSONObject completeAnswer = new JSONObject();
+        completeAnswer.put("message_id", "a1");
+        completeAnswer.put("role", "assistant");
+        completeAnswer.put("text", "Gravity is the attraction between masses.");
+        completeAnswer.put("replies", new JSONArray());
+        replies.put(completeAnswer);
+        JSONObject answer = new JSONObject();
+        answer.put("message_id", "a2");
+        answer.put("role", "assistant");
+        answer.put("text", "It is described by general relativity.");
+        JSONObject followUp = new JSONObject();
+        followUp.put("message_id", "u2");
+        followUp.put("role", "prompter");
+        followUp.put("text", "Can you give an equation?");
+        answer.put("replies", new JSONArray().put(followUp));
+        replies.put(answer);
+        root.put("replies", replies);
+        List<NormalizedSample> samples = OasstConverter.convertTreeObject(root, "OASST1_TREE_INCOMPLETE");
+        assertEquals("user-final incomplete branch must not become a supervised sample",
+                1, samples.size());
+        List<NormalizedMessage> msgs = samples.get(0).getConversationMessages();
+        assertEquals("assistant", msgs.get(msgs.size() - 1).getRole());
+    }
+
+    @Test
     public void testOasstConverterNestedTreeAndUnknownRoleRejection() {
         JSONObject root = new JSONObject();
         root.put("message_id", "root_node");

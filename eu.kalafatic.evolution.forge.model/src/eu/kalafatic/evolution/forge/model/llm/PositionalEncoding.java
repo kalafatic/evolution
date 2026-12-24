@@ -31,7 +31,7 @@ public class PositionalEncoding {
     public Tensor forward(Tensor input) {
         int seqLen = (int) input.getShape()[0];
         validateSeqLen(seqLen, 0);
-        Tensor posPart = new SimpleTensor(seqLen, dModel);
+        Tensor posPart = SimpleTensor.dataOnly(seqLen, dModel);
         System.arraycopy(encoding.getData(), 0, posPart.getData(), 0, seqLen * dModel);
         return input.add(posPart);
     }
@@ -46,7 +46,7 @@ public class PositionalEncoding {
         }
         int seqLen = (int) input.getShape()[0];
         validateSeqLen(seqLen, startPos);
-        Tensor posPart = new SimpleTensor(seqLen, dModel);
+        Tensor posPart = SimpleTensor.dataOnly(seqLen, dModel);
         System.arraycopy(encoding.getData(), startPos * dModel, posPart.getData(), 0, seqLen * dModel);
         return input.add(posPart);
     }

@@ -481,7 +481,7 @@ public class ForgeOrchestratorImpl implements ForgeOrchestrator {
                             String chkBaseName = String.format("model_%s_epoch_%d_%s", chkJobId, epoch, ts);
 
                             // 1. Save atomic .chk resumption container
-                            TrainingCheckpoint chk = trainer.captureCheckpoint(
+                            TrainingCheckpoint chkMetadata = trainer.captureCheckpointMetadata(
                                     chkJobId,
                                     chkBaseName,
                                     epoch,
@@ -490,7 +490,9 @@ public class ForgeOrchestratorImpl implements ForgeOrchestrator {
                                     datasetFingerprint,
                                     chkTokenizer.getVocab()
                             );
-                            chk.saveAtomic(chkStoreFolder.resolve(String.format("checkpoint_%s_%s_epoch_%04d.chk", chkJobId, checkpointFpPrefix, epoch)));
+                            chkMetadata.saveAtomic(
+                                    chkStoreFolder.resolve(String.format("checkpoint_%s_%s_epoch_%04d.chk", chkJobId, checkpointFpPrefix, epoch)),
+                                    trainer.capturePayloadSource());
 
                             // 2. Save .evo portable model artifact
                             EvoModelArtifact chkArtifact = new EvoModelArtifact();
@@ -644,7 +646,7 @@ public class ForgeOrchestratorImpl implements ForgeOrchestrator {
                 Path chkDir = runFolder.resolve("checkpoints");
                 Files.createDirectories(chkDir);
                 String chkBaseName = String.format("checkpoint_%s_%s_epoch_%04d.chk", job.getJobId(), checkpointFpPrefix, trainResult.getCompletedEpochs());
-                TrainingCheckpoint pausedChk = trainer.captureCheckpoint(
+                TrainingCheckpoint pausedChkMetadata = trainer.captureCheckpointMetadata(
                         job.getJobId(),
                         "checkpoint_" + job.getJobId(),
                         trainResult.getCompletedEpochs(),
@@ -653,7 +655,7 @@ public class ForgeOrchestratorImpl implements ForgeOrchestrator {
                         datasetFingerprint,
                         tokenizer.getVocab()
                 );
-                pausedChk.saveAtomic(chkDir.resolve(chkBaseName));
+                pausedChkMetadata.saveAtomic(chkDir.resolve(chkBaseName), trainer.capturePayloadSource());
                 logToFile(logFile, String.format("[FORGE][RUN=%s] Training paused at epoch %d. Checkpoint saved: %s",
                         job.getJobId(), trainResult.getCompletedEpochs(), chkBaseName));
                 job.setState(JobState.PAUSED);
@@ -672,7 +674,7 @@ public class ForgeOrchestratorImpl implements ForgeOrchestrator {
                     Path chkDir = runFolder.resolve("checkpoints");
                     Files.createDirectories(chkDir);
                     String chkBaseName = String.format("checkpoint_%s_%s_epoch_%04d.chk", job.getJobId(), checkpointFpPrefix, trainResult.getCompletedEpochs());
-                    TrainingCheckpoint interruptedChk = trainer.captureCheckpoint(
+                    TrainingCheckpoint interruptedChkMetadata = trainer.captureCheckpointMetadata(
                             job.getJobId(),
                             "checkpoint_" + job.getJobId(),
                             trainResult.getCompletedEpochs(),
@@ -681,7 +683,7 @@ public class ForgeOrchestratorImpl implements ForgeOrchestrator {
                             datasetFingerprint,
                             tokenizer.getVocab()
                     );
-                    interruptedChk.saveAtomic(chkDir.resolve(chkBaseName));
+                    interruptedChkMetadata.saveAtomic(chkDir.resolve(chkBaseName), trainer.capturePayloadSource());
                     logToFile(logFile, String.format("[FORGE][RUN=%s] Training interrupted at epoch %d. Resume checkpoint saved: %s",
                             job.getJobId(), trainResult.getCompletedEpochs(), chkBaseName));
                 } catch (Exception chkEx) {

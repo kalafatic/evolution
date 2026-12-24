@@ -75,7 +75,7 @@ public final class StreamingTrainingData implements Iterable<TrainingSample> {
                         records++;
                         try {
                             NormalizedSample s = parseLine(line, archiveFile.getName());
-                            tokens += tokenizeDocument(s).tokens.size();
+                            tokens += tokenizeDocument(s).tokens.length;
                         } catch (Exception ignored) {
                             // malformed line is counted as a record but contributes no tokens
                         }
@@ -90,10 +90,10 @@ public final class StreamingTrainingData implements Iterable<TrainingSample> {
 
     /** Tokenized document with the first loss-eligible predictor position (INSTRUCTION masking). */
     private static final class TokenizedDocument {
-        final List<Integer> tokens;
+        final int[] tokens;
         final boolean instruction;
         final int firstLossPosition;
-        TokenizedDocument(List<Integer> tokens, boolean instruction, int firstLossPosition) {
+        TokenizedDocument(int[] tokens, boolean instruction, int firstLossPosition) {
             this.tokens = tokens;
             this.instruction = instruction;
             this.firstLossPosition = firstLossPosition;
@@ -112,22 +112,23 @@ public final class StreamingTrainingData implements Iterable<TrainingSample> {
             String prompt = doc.getInstruction() != null ? doc.getInstruction().trim() : "";
             String response = doc.getResponse() != null ? doc.getResponse().trim() : "";
             String promptText = "### Instruction:\n" + prompt + "\n\n### Response:\n";
-            List<Integer> promptIds = tokenizer.encode(promptText);
-            List<Integer> responseIds = tokenizer.encode(response);
-            List<Integer> all = new ArrayList<>(promptIds.size() + responseIds.size() + 1);
-            all.addAll(promptIds);
-            all.addAll(responseIds);
-            all.add(eosTokenId);
-            int firstLoss = Math.max(0, promptIds.size() - 1);
+            int[] promptIds = tokenizer.encodeToIntArray(promptText);
+            int[] responseIds = tokenizer.encodeToIntArray(response);
+            int[] all = new int[promptIds.length + responseIds.length + 1];
+            System.arraycopy(promptIds, 0, all, 0, promptIds.length);
+            System.arraycopy(responseIds, 0, all, promptIds.length, responseIds.length);
+            all[all.length - 1] = eosTokenId;
+            int firstLoss = Math.max(0, promptIds.length - 1);
             return new TokenizedDocument(all, true, firstLoss);
         }
         String text = doc.toFullText();
         if (text == null || text.trim().isEmpty()) {
-            return new TokenizedDocument(new ArrayList<>(), false, 0);
+            return new TokenizedDocument(new int[0], false, 0);
         }
-        List<Integer> ids = new ArrayList<>(tokenizer.encode(text));
-        if (ids.isEmpty()) return new TokenizedDocument(ids, false, 0);
-        ids.add(eosTokenId);
+        int[] base = tokenizer.encodeToIntArray(text);
+        if (base.length == 0) return new TokenizedDocument(base, false, 0);
+        int[] ids = java.util.Arrays.copyOf(base, base.length + 1);
+        ids[ids.length - 1] = eosTokenId;
         return new TokenizedDocument(ids, false, 0);
     }
 
@@ -152,8 +153,8 @@ public final class StreamingTrainingData implements Iterable<TrainingSample> {
                         try {
                             NormalizedSample s = parseLine(line, archiveFile.getName());
                             TokenizedDocument td = tokenizeDocument(s);
-                            if (!td.tokens.isEmpty()) {
-                                total += windowTokensForDocument(td.tokens.size());
+                            if (td.tokens.length > 0) {
+                                total += windowTokensForDocument(td.tokens.length);
                             }
                         } catch (Exception ignored) {
                             // malformed line contributes no tokens
@@ -204,8 +205,8 @@ public final class StreamingTrainingData implements Iterable<TrainingSample> {
                         try {
                             NormalizedSample s = parseLine(line, archiveFile.getName());
                             TokenizedDocument td = tokenizeDocument(s);
-                            if (!td.tokens.isEmpty()) {
-                                total += windowCountForDocument(td.tokens.size());
+                            if (td.tokens.length > 0) {
+                                total += windowCountForDocument(td.tokens.length);
                             }
                         } catch (Exception ignored) {
                             // malformed line contributes no windows
@@ -312,32 +313,30 @@ public final class StreamingTrainingData implements Iterable<TrainingSample> {
 
         /** Tokenizes one document and generates its sliding windows (document-local). */
         private final class ArrayDequeLike {
-            private final List<Integer> tokens = new ArrayList<>();
+            private int[] tokens = new int[0];
             private int pos = 0;
             private boolean instructionMasked = false;
             private int firstLossPosition = 0;
 
             void loadDocument(NormalizedSample doc) {
-                tokens.clear();
                 pos = 0;
                 instructionMasked = false;
                 firstLossPosition = 0;
                 TokenizedDocument td = tokenizeDocument(doc);
-                if (td.tokens.isEmpty()) return;
-                tokens.addAll(td.tokens);
+                tokens = td.tokens;
                 instructionMasked = td.instruction;
                 firstLossPosition = td.firstLossPosition;
             }
 
             boolean hasRemaining() {
-                return pos < tokens.size();
+                return pos < tokens.length;
             }
 
             TrainingSample nextWindow() {
-                int end = Math.min(pos + seqLen, tokens.size());
+                int end = Math.min(pos + seqLen, tokens.length);
                 int len = end - pos;
                 if (len < 2) {
-                    pos = tokens.size(); // exhausted
+                    pos = tokens.length; // exhausted
                     return null;
                 }
                 int[] inputIds = new int[len];
@@ -346,16 +345,14 @@ public final class StreamingTrainingData implements Iterable<TrainingSample> {
                 float[] attMask = new float[len];
                 for (int j = 0; j < len; j++) {
                     int globalPos = pos + j;
-                    inputIds[j] = tokens.get(globalPos);
-                    labels[j] = (globalPos + 1 < tokens.size()) ? tokens.get(globalPos + 1) : eosTokenId;
-                    if (instructionMasked) {
-                        // Prompt/header tokens are context-only; supervision starts at the
-                        // last prompt token (predicting first response token) and excludes
-                        // the final EOS-input self-target position.
-                        lossMask[j] = globalPos >= firstLossPosition && globalPos < tokens.size() - 1;
-                    } else {
-                        lossMask[j] = true;
-                    }
+                    inputIds[j] = tokens[globalPos];
+                    labels[j] = (globalPos + 1 < tokens.length) ? tokens[globalPos + 1] : eosTokenId;
+                    // The final EOS-input position has no real following token; its
+                    // placeholder label (EOS again) must not be supervised. For INSTRUCTION
+                    // documents the prompt/header tokens before firstLossPosition are also
+                    // context-only; the last prompt token stays supervised because it
+                    // predicts the first response token.
+                    lossMask[j] = globalPos >= firstLossPosition && globalPos < tokens.length - 1;
                     attMask[j] = 1.0f;
                 }
                 // Advance by half the window (overlap), but ensure progress.

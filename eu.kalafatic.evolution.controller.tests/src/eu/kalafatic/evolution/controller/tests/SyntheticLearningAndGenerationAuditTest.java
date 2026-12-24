@@ -335,7 +335,11 @@ public class SyntheticLearningAndGenerationAuditTest {
         double finalLoss = loss.get(loss.size() - 1);
         for (double l : loss) assertTrue("loss must be finite and > 0: " + l, Double.isFinite(l) && l > 0.0);
         long positionsPerEpoch = 0;
-        for (String d : DOCS) positionsPerEpoch += docTokensWithEos(tok, d).size();
+        for (String d : DOCS) {
+            // StreamingTrainingData tokenizes each document as text tokens + EOS and
+            // excludes the final EOS-input self-target position from supervision.
+            positionsPerEpoch += docTokensWithEos(tok, d).size() - 1;
+        }
         System.out.println("loss: initial=" + String.format("%.6f", initial)
                 + " @50=" + String.format("%.6f", loss.get(49))
                 + " @100=" + String.format("%.6f", loss.get(99))
@@ -343,7 +347,7 @@ public class SyntheticLearningAndGenerationAuditTest {
                 + " final=" + String.format("%.6f", finalLoss));
         assertEquals("optimizer steps = epochs * windowsPerEpoch",
                 (long) epochs * DOCS.length, trainer.getOptimizerStepsExecuted());
-        assertEquals("processed tokens = epochs * positions",
+        assertEquals("processed tokens = epochs * supervised positions (terminal EOS self-target masked)",
                 positionsPerEpoch * epochs, trainer.getLastProcessedTokens());
         assertTrue("four-document training must reduce the loss substantially "
                         + "(initial=" + initial + " final=" + finalLoss + ")",

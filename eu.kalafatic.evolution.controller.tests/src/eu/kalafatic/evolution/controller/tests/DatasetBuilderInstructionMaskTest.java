@@ -55,9 +55,11 @@ public class DatasetBuilderInstructionMaskTest {
         Assert.assertEquals("Label at last prompt position must be the first response token",
                 firstResponseToken, ts.labels[promptLen - 1]);
 
-        // Response body positions remain in the loss.
+        // Response body positions remain in the loss; the terminal EOS-input
+        // self-target position is masked consistently with StreamingTrainingData.
         Assert.assertTrue(ts.lossMask[promptLen]);
-        Assert.assertTrue(ts.lossMask[ts.inputIds.length - 1]);
+        Assert.assertTrue(ts.lossMask[ts.inputIds.length - 2]);
+        Assert.assertFalse(ts.lossMask[ts.inputIds.length - 1]);
     }
 
     @Test
@@ -69,8 +71,10 @@ public class DatasetBuilderInstructionMaskTest {
         List<TrainingSample> samples = builder.buildTrainingSamples(Arrays.asList(sample), tokenizer, 256);
         Assert.assertEquals(1, samples.size());
         TrainingSample ts = samples.get(0);
-        for (int i = 0; i < ts.inputIds.length; i++) {
-            Assert.assertTrue("Continuous text positions must all be in the loss", ts.lossMask[i]);
+        for (int i = 0; i < ts.inputIds.length - 1; i++) {
+            Assert.assertTrue("Continuous text positions must be in the loss", ts.lossMask[i]);
         }
+        Assert.assertFalse("Terminal EOS-input position must be masked",
+                ts.lossMask[ts.inputIds.length - 1]);
     }
 }

@@ -29,4 +29,38 @@ public class OllamaModel {
     public String getModifiedAt() {
         return modifiedAt;
     }
+
+    /**
+     * Parses the Ollama {@code modified_at} timestamp into epoch millis; returns
+     * {@code 0} when the value is missing or unparseable.
+     */
+    public long getModifiedAtMillis() {
+        if (modifiedAt == null || modifiedAt.isBlank()) {
+            return 0L;
+        }
+        String value = modifiedAt.trim();
+        try {
+            return java.time.OffsetDateTime.parse(value).toInstant().toEpochMilli();
+        } catch (Exception ignored) {
+            // Try the remaining supported forms below.
+        }
+        try {
+            return java.time.Instant.parse(value).toEpochMilli();
+        } catch (Exception ignored) {
+            // Fall through to the lenient local date-time parser.
+        }
+        try {
+            String cleaned = value;
+            if (cleaned.contains(".")) {
+                cleaned = cleaned.substring(0, cleaned.indexOf('.'));
+            }
+            if (cleaned.endsWith("Z")) {
+                cleaned = cleaned.substring(0, cleaned.length() - 1);
+            }
+            return java.time.LocalDateTime.parse(cleaned.replace(' ', 'T'))
+                    .atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli();
+        } catch (Exception ignored) {
+            return 0L;
+        }
+    }
 }

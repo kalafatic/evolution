@@ -23,6 +23,7 @@ import org.eclipse.ui.forms.widgets.FormToolkit;
 
 import eu.kalafatic.evolution.controller.manager.LlamaService;
 import eu.kalafatic.evolution.controller.manager.ModelSizePreset;
+import eu.kalafatic.evolution.controller.manager.ModelStateStore;
 import eu.kalafatic.evolution.controller.manager.ProjectModelManager;
 import eu.kalafatic.evolution.controller.orchestration.llm.LlmRouter;
 import eu.kalafatic.evolution.controller.orchestration.llm.LocalModelDescriptor;
@@ -60,9 +61,15 @@ public class ChatMgmtGroup extends AEvoGroup {
     /**
      * Discovered models parallel to the {@link #localModelCombo} items: the combo
      * displays the origin-prefixed labels while this list keeps the actual
-     * inference identifiers and origins.
+     * inference identifiers and origins. Separator rows have a {@code null} entry.
      */
     private volatile List<LocalModelDescriptor> currentModelDescriptors = new ArrayList<>();
+
+    /** Combo rows (models plus separator) parallel to the combo items. */
+    private volatile List<ProviderModelSelectionSupport.ComboEntry> currentComboEntries = new ArrayList<>();
+
+    /** Last valid selected model identifier; preserved when a separator row is clicked. */
+    private volatile String currentSelectedModelId = "";
 
     /**
      * Monotonic token for model-combo renders. A render (or its asynchronous cache
@@ -110,6 +117,12 @@ public class ChatMgmtGroup extends AEvoGroup {
                 page.switchSession(sessionCombo.getText());
             }
         });
+        org.eclipse.jface.action.MenuManager sessionMenuMgr =
+                new org.eclipse.jface.action.MenuManager("#SessionCleanMenu");
+        sessionMenuMgr.add(eu.kalafatic.evolution.view.menu.CleanContextSupport.action(
+                "CLEAN Sessions…",
+                eu.kalafatic.evolution.controller.clean.CleanScope.SESSIONS_CHATS));
+        sessionCombo.setMenu(sessionMenuMgr.createContextMenu(sessionCombo));
 
         addRowButton(sessionsComp, "New Session", new SelectionAdapter() {
             @Override
@@ -413,29 +426,50 @@ public class ChatMgmtGroup extends AEvoGroup {
         // selection listener
         combo.addListener(SWT.Selection, e -> {
             int index = combo.getSelectionIndex();
-            if (index >= 0) {
-                Map<String, Object> settings = new HashMap<>();
-                LocalModelDescriptor descriptor = index < currentModelDescriptors.size()
-                        ? currentModelDescriptors.get(index) : null;
-                if (descriptor != null) {
-                    // Store the actual inference identifier (provider-prefixed for
-                    // ENR); the display label only carries the origin.
-                    settings.put("localModel", descriptor.id());
-                    Log.log("[AI-CMD][MODEL] Model selected: " + descriptor.id()
-                            + " (origin=" + descriptor.origin() + ", engine=" + descriptor.engine()
-                            + ", available=" + descriptor.available() + ")");
-                } else {
-                    settings.put("localModel", combo.getText());
-                    Log.log("[AI-CMD][MODEL] Model selected (no descriptor): " + combo.getText());
-                }
-
-                page.updateConfiguration(settings);
-                page.saveLastUsedSettings();
-                page.updateModeDisplay();
-                page.updateStatusInfo();
+            if (index < 0) {
+                return;
             }
+            LocalModelDescriptor descriptor = index < currentModelDescriptors.size()
+                    ? currentModelDescriptors.get(index) : null;
+            if (descriptor == null) {
+                // Separator row is not selectable: restore the last valid model
+                // instead of treating the separator text as a model identifier.
+                restoreValidModelSelection(combo);
+                return;
+            }
+            currentSelectedModelId = descriptor.id();
+            Map<String, Object> settings = new HashMap<>();
+            // Store the actual inference identifier (provider-prefixed for
+            // ENR); the display label only carries the origin.
+            settings.put("localModel", descriptor.id());
+            Log.log("[AI-CMD][MODEL] Model selected: " + descriptor.id()
+                    + " (origin=" + descriptor.origin() + ", engine=" + descriptor.engine()
+                    + ", available=" + descriptor.available() + ")");
+
+            page.updateConfiguration(settings);
+            page.saveLastUsedSettings();
+            page.updateModeDisplay();
+            page.updateStatusInfo();
         });
         return combo;
+    }
+
+    /**
+     * Restores the combo selection to the last valid model after the user clicks a
+     * non-selectable separator row.
+     */
+    private void restoreValidModelSelection(Combo combo) {
+        if (combo == null || combo.isDisposed()) {
+            return;
+        }
+        int restore = ProviderModelSelectionSupport.resolveComboSelectionIndex(
+                currentComboEntries, currentSelectedModelId);
+        if (restore < 0) {
+            restore = ProviderModelSelectionSupport.firstSelectableIndex(currentComboEntries);
+        }
+        if (restore >= 0) {
+            combo.select(restore);
+        }
     }
 
     /**
@@ -570,26 +604,47 @@ public class ChatMgmtGroup extends AEvoGroup {
         String key = ProviderModelSelectionSupport.providerKey(providerLabel);
         List<LocalModelDescriptor> models = ProviderModelSelectionSupport.dedupeById(
                 LlmRouter.getInstance().getProviderModels(key));
-        currentModelDescriptors = models;
 
-        String[] items = new String[models.size()];
-        for (int i = 0; i < models.size(); i++) {
-            items[i] = ProviderModelSelectionSupport.displayLabel(models.get(i));
+        // Persisted usage drives the leading most-used section.
+        Map<String, ProviderModelSelectionSupport.ModelUsage> usageByKey = new HashMap<>();
+        Map<String, ModelStateStore.Metadata> persisted = ModelStateStore.getInstance().snapshot();
+        for (LocalModelDescriptor model : models) {
+            String usageKey = LocalModelDescriptor.usageKey(model.id(), model.origin());
+            ModelStateStore.Metadata metadata = persisted.get(usageKey);
+            if (metadata != null) {
+                usageByKey.put(usageKey, new ProviderModelSelectionSupport.ModelUsage(
+                        metadata.getUsageCount(), metadata.getLastUsedAt()));
+            }
         }
+
+        List<ProviderModelSelectionSupport.ComboEntry> entries =
+                ProviderModelSelectionSupport.buildComboEntries(models, usageByKey);
+        currentComboEntries = entries;
+        List<LocalModelDescriptor> descriptors = new ArrayList<>(entries.size());
+        String[] items = new String[entries.size()];
+        for (int i = 0; i < entries.size(); i++) {
+            ProviderModelSelectionSupport.ComboEntry entry = entries.get(i);
+            items[i] = entry.label();
+            descriptors.add(entry.model());
+        }
+        currentModelDescriptors = descriptors;
         localModelCombo.setItems(items);
 
         String selectedId;
-        int selectedIndex = ProviderModelSelectionSupport.resolveSelectionIndex(models, previousSelection);
+        int selectedIndex = ProviderModelSelectionSupport.resolveComboSelectionIndex(
+                entries, previousSelection);
+        if (selectedIndex < 0) {
+            selectedIndex = ProviderModelSelectionSupport.firstSelectableIndex(entries);
+        }
         if (selectedIndex >= 0) {
             localModelCombo.select(selectedIndex);
-            selectedId = models.get(selectedIndex).id();
-        } else if (!models.isEmpty()) {
-            localModelCombo.select(0);
-            selectedId = models.get(0).id();
+            LocalModelDescriptor selected = entries.get(selectedIndex).model();
+            selectedId = selected != null ? selected.id() : "";
         } else {
             localModelCombo.deselectAll();
             selectedId = "";
         }
+        currentSelectedModelId = selectedId;
 
         if (models.isEmpty()) {
             boolean failed = LlmRouter.getInstance().isProviderFailed(key);
@@ -960,7 +1015,43 @@ public class ChatMgmtGroup extends AEvoGroup {
                 return descriptor.id();
             }
         }
-        return localModelCombo.getText();
+        // A separator row may be selected transiently; never return its text as a
+        // model identifier.
+        if (currentSelectedModelId != null && !currentSelectedModelId.isBlank()) {
+            return currentSelectedModelId;
+        }
+        String text = localModelCombo.getText();
+        return ProviderModelSelectionSupport.MODEL_SEPARATOR.equals(text) ? "" : text;
+    }
+
+    /**
+     * Records one use of the currently selected local model in the persistent model
+     * state store (drives the most-used section of the model combo) and re-renders the
+     * combo so the promoted order is visible immediately.
+     */
+    public void recordSelectedModelUsage() {
+        if (localModelCombo == null || localModelCombo.isDisposed()) {
+            return;
+        }
+        try {
+            int index = localModelCombo.getSelectionIndex();
+            LocalModelDescriptor descriptor = index >= 0 && index < currentModelDescriptors.size()
+                    ? currentModelDescriptors.get(index) : null;
+            if (descriptor == null) {
+                return;
+            }
+            String usageKey = LocalModelDescriptor.usageKey(descriptor.id(), descriptor.origin());
+            int count = ModelStateStore.getInstance().recordUsage(usageKey);
+            Log.log("[AI-CMD][MODEL] Usage recorded: " + descriptor.id()
+                    + " (key=" + usageKey + ", count=" + count + ")");
+            String providerLabel = getInferenceEngine();
+            if (providerLabel != null && !providerLabel.isBlank()) {
+                populateModelCombo(providerLabel, descriptor.id());
+            }
+        } catch (Exception e) {
+            // Usage bookkeeping must never block sending a request.
+            Log.log("[AI-CMD][MODEL] Failed to record model usage: " + e.getMessage());
+        }
     }
 
     public String getRemoteModel() {

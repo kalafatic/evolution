@@ -353,6 +353,7 @@
         <a class="view-btn" href="/develop">Develop</a>
         <a class="view-btn" href="/mutation">Mutation</a>
         <a class="view-btn" href="/admin">Admin</a>
+        <a class="view-btn" href="/clean">CLEAN</a>
       </nav>
       <div class="top-actions">
         <span class="tag" id="global-session-badge">Session: Active</span>
@@ -379,6 +380,7 @@
                     <div class="control-group">
                         <button class="btn btn-primary" onclick="newSession()" data-guidance="Starts a new independent chat session. All previous context is cleared.">New Session</button>
                         <button class="btn" onclick="cleanChat()" style="margin-top:5px;" data-guidance="Clears the chat history from the current view. Local state is preserved.">Clean Chat</button>
+                        <button class="btn" onclick="window.location.href='/clean?scope=SESSIONS_CHATS'" style="margin-top:5px;" data-guidance="Open unified CLEAN for sessions and chats. Preview is read-only and requires explicit confirmation.">CLEAN Sessions</button>
                     </div>
                 </div>
 

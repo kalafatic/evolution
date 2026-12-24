@@ -1536,18 +1536,31 @@ public class ForgeSessionManager {
         // the active map, so the trainer never retains the telemetry reference
         // chain after unregistration.
         java.util.List<eu.kalafatic.evolution.forge.trainer.impl.llm.EvoLlmTrainer.ProgressListener> listeners = trainerListeners.remove(key);
+        java.util.List<eu.kalafatic.evolution.forge.trainer.impl.llm.EvoLlmTrainer.ProgressListener> rawListeners = trainerListeners.remove(sessionId);
+        if (listeners == null) listeners = rawListeners;
+        // Remove BOTH the resolved key and the raw caller key: registration stores the
+        // trainer/adapter under both when the session resolves from a legacy chat id to
+        // the global UUID. Leaving the raw entry retained the completed candidate's
+        // GpuTrainingAdapter (and its full model/moment arrays) in heap.
         eu.kalafatic.evolution.forge.trainer.impl.llm.EvoLlmTrainer trainer = activeTrainers.remove(key);
-        if (trainer == null) trainer = activeTrainers.remove(sessionId);
+        eu.kalafatic.evolution.forge.trainer.impl.llm.EvoLlmTrainer trainerRaw = activeTrainers.remove(sessionId);
+        if (trainer == null) trainer = trainerRaw;
         if (trainer != null && listeners != null) {
             for (eu.kalafatic.evolution.forge.trainer.impl.llm.EvoLlmTrainer.ProgressListener l : listeners) {
                 trainer.removeProgressListener(l);
             }
         }
         eu.kalafatic.evolution.forge.trainer.device.GpuTrainingAdapter gpu = activeGpuTrainers.remove(key);
-        if (gpu == null) gpu = activeGpuTrainers.remove(sessionId);
+        eu.kalafatic.evolution.forge.trainer.device.GpuTrainingAdapter gpuRaw = activeGpuTrainers.remove(sessionId);
+        if (gpu == null) gpu = gpuRaw;
         if (gpu != null && listeners != null) {
             for (eu.kalafatic.evolution.forge.trainer.impl.llm.EvoLlmTrainer.ProgressListener l : listeners) {
                 gpu.removeProgressListener(l);
+            }
+        }
+        if (gpuRaw != null && gpuRaw != gpu && listeners != null) {
+            for (eu.kalafatic.evolution.forge.trainer.impl.llm.EvoLlmTrainer.ProgressListener l : listeners) {
+                gpuRaw.removeProgressListener(l);
             }
         }
         trainerListeners.remove(sessionId);

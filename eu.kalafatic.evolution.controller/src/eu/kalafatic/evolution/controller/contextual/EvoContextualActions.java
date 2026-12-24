@@ -29,6 +29,33 @@ public final class EvoContextualActions {
             ConnectedApplicationRegistry harnessRegistry) {
         registry.registerProvider(new ForgeSessionContextProvider());
         registry.registerProvider(new HarnessContextProvider(harnessRegistry));
+        registry.registerProvider(new CleanContextProvider());
+
+        // ---- unified CLEAN (preview only; deletion requires explicit confirmation) ----
+        registry.registerHandler(handler(ContextualActionIds.CLEAN_SESSIONS,
+                (sel, fb) -> runCleanPreview(
+                        eu.kalafatic.evolution.controller.clean.CleanScope.SESSIONS_CHATS,
+                        "SESSIONS_CHATS", fb)));
+        registry.registerHandler(handler(ContextualActionIds.CLEAN_CHATS,
+                (sel, fb) -> runCleanPreview(
+                        eu.kalafatic.evolution.controller.clean.CleanScope.SESSIONS_CHATS,
+                        "SESSIONS_CHATS", fb)));
+        registry.registerHandler(handler(ContextualActionIds.CLEAN_PROJECTS,
+                (sel, fb) -> runCleanPreview(
+                        eu.kalafatic.evolution.controller.clean.CleanScope.PROJECTS,
+                        "PROJECTS", fb)));
+        registry.registerHandler(handler(ContextualActionIds.CLEAN_REPOSITORIES,
+                (sel, fb) -> runCleanPreview(
+                        eu.kalafatic.evolution.controller.clean.CleanScope.REPOSITORIES,
+                        "REPOSITORIES", fb)));
+        registry.registerHandler(handler(ContextualActionIds.CLEAN_EVO_MODELS,
+                (sel, fb) -> runCleanPreview(
+                        eu.kalafatic.evolution.controller.clean.CleanScope.EVO_MODELS,
+                        "EVO_MODELS", fb)));
+        registry.registerHandler(handler(ContextualActionIds.CLEAN_ALL,
+                (sel, fb) -> runCleanPreview(
+                        eu.kalafatic.evolution.controller.clean.CleanScope.GLOBAL,
+                        "GLOBAL", fb)));
 
         // ---- forge sessions ----
         registry.registerHandler(handler(ContextualActionIds.SESSION_PAUSE, (sel, fb) -> {
@@ -120,6 +147,24 @@ public final class EvoContextualActions {
                     fb.info(adapter.map(a -> "Capabilities: " + a.getCapabilities())
                             .orElse("No adapter registered"));
                 }));
+    }
+
+    private static void runCleanPreview(
+            eu.kalafatic.evolution.controller.clean.CleanScope scope, String scopeLabel,
+            ActionFeedback fb) {
+        try {
+            org.json.JSONObject preview = eu.kalafatic.evolution.controller.clean
+                    .UnifiedCleanService.getInstance().preview(scope);
+            fb.info("CLEAN preview ready for " + scopeLabel + " (operation "
+                    + preview.optString("operationId", "") + ", status "
+                    + preview.optString("status", "") + "). Nothing was deleted. "
+                    + "Open /clean?scope=" + scopeLabel
+                    + " to review exact items and confirm execution.");
+        } catch (Exception e) {
+            fb.error("CLEAN preview failed: "
+                    + (e.getMessage() == null ? e.getClass().getSimpleName()
+                            : e.getMessage()), e);
+        }
     }
 
     private static ContextualActionHandler handler(String actionId, Body body) {
@@ -298,6 +343,62 @@ public final class EvoContextualActions {
                     : ContextualAction.disabled(remove, isDefault
                             ? "The selected harness cannot be removed"
                             : "Not available for multiple selection"));
+            return actions;
+        }
+    }
+
+    private static final class CleanContextProvider implements ContextualActionProvider {
+
+        @Override
+        public List<String> contextTypes() {
+            return List.of("session", "chat", "project", "repository", "model",
+                    "evo-model", "evo_model", "application");
+        }
+
+        @Override
+        public List<ContextualAction> actionsFor(ContextualSelection selection) {
+            String type = selection == null ? "" : selection.objectType();
+            List<ContextualAction> actions = new ArrayList<>();
+            switch (type == null ? "" : type.toLowerCase(java.util.Locale.ROOT)) {
+                case "session" -> actions.add(ContextualAction.enabled(descriptor(
+                        ContextualActionIds.CLEAN_SESSIONS, "CLEAN SESSIONS (preview)…",
+                        ContextualActionDescriptor.GROUP_INSPECTION, "session", "chat")
+                        .withDescription("Preview session/chat cleanup across Evolution, "
+                                + "EVO-Code, EVO-Studio and ENR. Nothing is deleted "
+                                + "until explicitly confirmed.")));
+                case "chat" -> actions.add(ContextualAction.enabled(descriptor(
+                        ContextualActionIds.CLEAN_CHATS, "CLEAN CHATS (preview)…",
+                        ContextualActionDescriptor.GROUP_INSPECTION, "chat", "session")
+                        .withDescription("Preview chat/session cleanup across the EVO family.")));
+                case "project" -> actions.add(ContextualAction.enabled(descriptor(
+                        ContextualActionIds.CLEAN_PROJECTS, "CLEAN PROJECTS (preview)…",
+                        ContextualActionDescriptor.GROUP_INSPECTION, "project")
+                        .withDescription("Preview obsolete project registration/history "
+                                + "cleanup. Working trees and Git data are never deleted.")));
+                case "repository" -> actions.add(ContextualAction.enabled(descriptor(
+                        ContextualActionIds.CLEAN_REPOSITORIES,
+                        "CLEAN REPOSITORIES (preview)…",
+                        ContextualActionDescriptor.GROUP_INSPECTION, "repository")
+                        .withDescription("Preview obsolete repository registration/history "
+                                + "cleanup. Actual Git working trees are never deleted.")));
+                case "model", "evo-model", "evo_model" -> actions.add(
+                        ContextualAction.enabled(descriptor(
+                                ContextualActionIds.CLEAN_EVO_MODELS,
+                                "CLEAN EVO MODELS (preview)…",
+                                ContextualActionDescriptor.GROUP_INSPECTION, "model",
+                                "evo-model", "evo_model")
+                                .withDescription("Preview EVO model cleanup. ENR remains "
+                                        + "authoritative; Ollama/external/third-party "
+                                        + "models are preserved.")));
+                case "application" -> actions.add(ContextualAction.enabled(descriptor(
+                        ContextualActionIds.CLEAN_ALL, "CLEAN ALL (preview)…",
+                        ContextualActionDescriptor.GROUP_INSPECTION, "application")
+                        .withDescription("Preview unified CLEAN across all applications "
+                                + "and Evolution-owned data.")));
+                default -> {
+                    // no CLEAN action for unrelated object types
+                }
+            }
             return actions;
         }
     }

@@ -217,6 +217,18 @@ public class OrchestrationEditorActionProvider extends CommonActionProvider {
                     menu.appendToGroup(ICommonMenuConstants.GROUP_OPEN, compareWithEachOtherAction);
                 }
             }
+            if (firstElement instanceof EvoProject
+                    || firstElement instanceof org.eclipse.core.resources.IProject
+                    || firstElement instanceof IResource) {
+                menu.appendToGroup(ICommonMenuConstants.GROUP_ADDITIONS,
+                        eu.kalafatic.evolution.view.menu.CleanContextSupport.action(
+                                "CLEAN Projects…",
+                                eu.kalafatic.evolution.controller.clean.CleanScope.PROJECTS));
+                menu.appendToGroup(ICommonMenuConstants.GROUP_ADDITIONS,
+                        eu.kalafatic.evolution.view.menu.CleanContextSupport.action(
+                                "CLEAN Repositories…",
+                                eu.kalafatic.evolution.controller.clean.CleanScope.REPOSITORIES));
+            }
         }
         menu.appendToGroup(ICommonMenuConstants.GROUP_EDIT, removeAction);
         menu.appendToGroup(ICommonMenuConstants.GROUP_BUILD, refreshAction);

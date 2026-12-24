@@ -166,7 +166,7 @@ public class EvoLlmModel {
 
         float[] lastRowData = new float[dModel];
         System.arraycopy(lastFinalNormed.getData(), (seqLen - 1) * dModel, lastRowData, 0, dModel);
-        Tensor lastRowTensor = new SimpleTensor(new long[]{1, dModel}, lastRowData);
+        Tensor lastRowTensor = SimpleTensor.dataOnly(new long[]{1, dModel}, lastRowData);
 
         return lastRowTensor.matmul(lmHead);
     }
@@ -200,7 +200,7 @@ public class EvoLlmModel {
             int dModel = architecture.getDModel();
             float[] lastRowData = new float[dModel];
             System.arraycopy(lastFinalNormed.getData(), (seqLen - 1) * dModel, lastRowData, 0, dModel);
-            Tensor lastRowTensor = new SimpleTensor(new long[]{1, dModel}, lastRowData);
+            Tensor lastRowTensor = SimpleTensor.dataOnly(new long[]{1, dModel}, lastRowData);
             return lastRowTensor.matmul(lmHead);
         }
     }
@@ -246,7 +246,7 @@ public class EvoLlmModel {
         int t = batchInput[0].length;
         int v = getVocabSize();
 
-        Tensor logits = new SimpleTensor(new long[]{b, t, v});
+        Tensor logits = SimpleTensor.dataOnly(new long[]{b, t, v});
         float[] logitsData = logits.getData();
 
         for (int i = 0; i < b; i++) {
@@ -269,7 +269,7 @@ public class EvoLlmModel {
         if (dLogits == null) return;
 
         if (lastFinalNormed != null) {
-            Tensor dLmHead = lastFinalNormed.transpose().matmul(dLogits);
+            Tensor dLmHead = lastFinalNormed.transposeMatmul(dLogits);
             float[] lmGrad = lmHead.getGrad();
             float[] dLmHeadData = dLmHead.getData();
             if (lmGrad != null && dLmHeadData != null) {
@@ -279,7 +279,7 @@ public class EvoLlmModel {
             }
         }
 
-        Tensor dFinalNormed = dLogits.matmul(lmHead.transpose());
+        Tensor dFinalNormed = dLogits.matmulTranspose(lmHead);
         Tensor dx = outputNorm.backward(dFinalNormed);
 
         for (int i = blocks.size() - 1; i >= 0; i--) {

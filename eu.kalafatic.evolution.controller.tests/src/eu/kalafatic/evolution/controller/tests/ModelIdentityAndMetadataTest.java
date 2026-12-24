@@ -207,6 +207,33 @@ public class ModelIdentityAndMetadataTest {
         assertFalse(ModelStateStore.getInstance().isSuppressed(identity.getCanonicalId()));
     }
 
+    @Test
+    public void testUsageCountPersistsAcrossReloadAndMetadataEdits() {
+        ModelStateStore store = ModelStateStore.getInstance();
+        String usageKey = "ollama|usage-model";
+
+        assertEquals(1, store.recordUsage(usageKey));
+        ModelStateStore.Metadata first = store.get(usageKey);
+        assertNotNull(first);
+        assertTrue(first.getLastUsedAt() > 0);
+        assertEquals(2, store.recordUsage(usageKey));
+
+        // Simulate an application restart: the usage counter must survive reload.
+        ModelStateStore.setStateFileForTesting(tempDir.resolve("model-state.json"));
+        ModelStateStore.Metadata reloaded = ModelStateStore.getInstance().get(usageKey);
+        assertNotNull(reloaded);
+        assertEquals(2, reloaded.getUsageCount());
+        assertTrue(reloaded.getLastUsedAt() > 0);
+
+        // Metadata edits through the store must preserve usage counters.
+        reloaded.setDisplayName("Usage Model");
+        assertTrue(ModelStateStore.getInstance().put(usageKey, reloaded));
+        ModelStateStore.Metadata afterEdit = ModelStateStore.getInstance().get(usageKey);
+        assertEquals("Usage Model", afterEdit.getDisplayName());
+        assertEquals(2, afterEdit.getUsageCount());
+        assertEquals(reloaded.getLastUsedAt(), afterEdit.getLastUsedAt());
+    }
+
     private AIProvider provider(String name, boolean local, String url, String format) {
         AIProvider provider = OrchestrationFactory.eINSTANCE.createAIProvider();
         provider.setName(name);

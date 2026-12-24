@@ -48,7 +48,7 @@ public class AutoSizingAndEpochProvenanceRegressionTest {
     }
 
     @Test
-    public void autoSelectionPrefersCapacityAcrossCorpusSizes() {
+    public void autoSelectionBalancesMeasuredDataFitAcrossCorpusSizes() {
         long[] sizes = {10_000_000L, 61_476_944L, 200_000_000L};
         long previousParams = 0;
         for (long tokens : sizes) {
@@ -61,14 +61,15 @@ public class AutoSizingAndEpochProvenanceRegressionTest {
                             selected.numHeads, selected.numBlocks, selected.dff), selected.paramCount);
             assertEquals("workload must remain single-epoch tokens * epochs",
                     0.0, selected.estimatedWorkloadTokens - (double) tokens * selected.epochs, 0.1);
+            assertTrue("rationale must expose measured sizing drivers",
+                    selected.rationale.contains("targetParams=")
+                            && selected.rationale.contains("diversity=")
+                            && selected.rationale.contains("fragmentation=")
+                            && selected.rationale.contains("capacityScore="));
+            long maxCandidateParams = 0;
             for (TrainingConfiguration c : candidates) {
+                maxCandidateParams = Math.max(maxCandidateParams, c.paramCount);
                 double ratio = (double) tokens / Math.max(1, c.paramCount);
-                // Sizing prefers CAPACITY: the largest feasible model (lowest tokens/param)
-                // is ranked first, so a small corpus cannot collapse onto a sub-functional
-                // tiny architecture that produces invalid output.
-                assertTrue("selected must be the largest feasible candidate (capacity first): selected="
-                                + selected.paramCount + " other=" + c.paramCount,
-                        selected.paramCount >= c.paramCount);
                 assertTrue("candidate tokens/param must stay within the feasible band: " + ratio,
                         ratio >= 0.5 && ratio <= 500.0);
                 assertTrue("candidate maxSeqLen must be supported by GPU/model pipeline",
@@ -80,6 +81,17 @@ public class AutoSizingAndEpochProvenanceRegressionTest {
                 assertTrue(c.estimatedVramBytes <= GPU.vramBytes);
                 assertTrue(c.estimatedRamBytes <= GPU.ramBytes);
             }
+            // Balanced sizing must not simply pick the largest architecture in the feasible
+            // set: the selected model retains at least one token of training data per
+            // parameter and sits on the measured data-fit target rather than the capacity edge.
+            assertTrue("selected model must not exceed the training-token count (tokens/param>=1): "
+                            + selected.paramCount + " params for " + tokens + " tokens",
+                    selected.paramCount <= tokens);
+            assertTrue("selected must be one of the explored feasible candidates",
+                    candidates.contains(selected));
+            // The candidate set itself must still explore architectures larger than selected.
+            assertTrue("grid must explore candidates larger than the balanced selection",
+                    maxCandidateParams > selected.paramCount);
             assertTrue("selected model must scale monotonically with corpus size (tokens=" + tokens
                     + ", params=" + selected.paramCount + ", previous=" + previousParams + ")",
                     selected.paramCount >= previousParams);

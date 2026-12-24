@@ -1285,6 +1285,12 @@ public class AiCommanderPage extends AEvoPage {
 			if (engine != null && !engine.isBlank()) {
 				taskRequest.getContext().put("inferenceEngine", engine);
 			}
+			// Persist local model usage for the most-used combo section; remote
+			// modes do not use the local model selection.
+			AiMode mode = getSelectedAiMode();
+			if (mode != AiMode.REMOTE) {
+				chatMgmtGroup.recordSelectedModelUsage();
+			}
 		}
 	}
 

@@ -53,10 +53,12 @@ public class ProviderModelDiscoveryTest {
                 JSONObject m1 = new JSONObject();
                 m1.put("name", "llama3.2:3b");
                 m1.put("size", 2019393189L);
+                m1.put("modified_at", "2026-12-01T10:00:00Z");
                 models.put(m1);
                 JSONObject m2 = new JSONObject();
                 m2.put("name", "gemma2:2b");
                 m2.put("size", 1638435864L);
+                m2.put("modified_at", "2026-11-15T08:30:00Z");
                 models.put(m2);
                 resp.put("models", models);
                 byte[] bytes = resp.toString().getBytes();
@@ -96,6 +98,11 @@ public class ProviderModelDiscoveryTest {
                 && LocalModelDescriptor.ORIGIN_OLLAMA.equals(m.origin())));
         assertTrue(models.stream().anyMatch(m -> m.id().equals("gemma2:2b")
                 && "ollama".equals(m.engine()) && m.available()));
+        // Ollama modified_at must be propagated as epoch millis for date ordering.
+        LocalModelDescriptor llama = models.stream()
+                .filter(m -> m.id().equals("llama3.2:3b")).findFirst().orElseThrow();
+        assertEquals(java.time.Instant.parse("2026-12-01T10:00:00Z").toEpochMilli(),
+                llama.modifiedAt());
     }
 
     @Test
@@ -136,6 +143,7 @@ public class ProviderModelDiscoveryTest {
         for (LocalModelDescriptor m : models) {
             assertNotNull("No artifact resolvable for discovered id " + m.id(),
                     LlamaService.resolveEvoModelPath(m.id()));
+            assertTrue("Artifact date must be propagated", m.modifiedAt() > 0);
         }
     }
 
@@ -215,10 +223,12 @@ public class ProviderModelDiscoveryTest {
         assertNotNull(models);
         assertTrue("Fallback must list native .evo artifacts",
                 models.stream().anyMatch(m -> "fallback-model.evo".equals(m.id())
-                        && LocalModelDescriptor.ORIGIN_EVO_NATIVE.equals(m.origin())));
+                        && LocalModelDescriptor.ORIGIN_EVO_NATIVE.equals(m.origin())
+                        && m.modifiedAt() > 0));
         assertTrue("Fallback must list llama.cpp GGUF artifacts",
                 models.stream().anyMatch(m -> "fallback-model".equals(m.id())
-                        && LocalModelDescriptor.ORIGIN_LLAMA_CPP.equals(m.origin())));
+                        && LocalModelDescriptor.ORIGIN_LLAMA_CPP.equals(m.origin())
+                        && m.modifiedAt() > 0));
     }
 
     @Test

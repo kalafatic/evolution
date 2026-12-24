@@ -27,6 +27,7 @@ import eu.kalafatic.evolution.controller.resource.ResourceManager;
  * existing EMF configuration:</p>
  * <ul>
  *   <li>user-defined display name, description, tags and aliases,</li>
+ *   <li>persistent usage counters and last-used timestamps for combo ordering,</li>
  *   <li>explicit "unregistered" markers so discovery cannot silently resurrect
  *       a model that EVO removed.</li>
  * </ul>
@@ -110,6 +111,24 @@ public final class ModelStateStore {
         ensureLoaded();
         Metadata metadata = models.get(key(canonicalId));
         return metadata != null ? metadata.copy() : null;
+    }
+
+    /**
+     * Records one use of a model and persists the updated counter/timestamp.
+     *
+     * @return the incremented usage count ({@code 0} when the key is invalid or
+     *         persistence fails).
+     */
+    public synchronized int recordUsage(String canonicalId) {
+        ensureLoaded();
+        if (canonicalId == null || canonicalId.isBlank()) {
+            return 0;
+        }
+        Metadata metadata = models.computeIfAbsent(key(canonicalId), k -> new Metadata());
+        metadata.usageCount = Math.max(0, metadata.usageCount) + 1;
+        metadata.lastUsedAt = System.currentTimeMillis();
+        save();
+        return metadata.usageCount;
     }
 
     public synchronized boolean isSuppressed(String canonicalId) {
@@ -265,6 +284,8 @@ public final class ModelStateStore {
         private boolean suppressed;
         private String suppressionReason = "";
         private long suppressedAt;
+        private int usageCount;
+        private long lastUsedAt;
 
         public String getDisplayName() {
             return displayName;
@@ -318,6 +339,22 @@ public final class ModelStateStore {
             this.suppressedAt = suppressedAt;
         }
 
+        public int getUsageCount() {
+            return usageCount;
+        }
+
+        public void setUsageCount(int usageCount) {
+            this.usageCount = Math.max(0, usageCount);
+        }
+
+        public long getLastUsedAt() {
+            return lastUsedAt;
+        }
+
+        public void setLastUsedAt(long lastUsedAt) {
+            this.lastUsedAt = Math.max(0L, lastUsedAt);
+        }
+
         public Metadata copy() {
             Metadata copy = new Metadata();
             copy.displayName = displayName;
@@ -328,6 +365,8 @@ public final class ModelStateStore {
             copy.suppressed = suppressed;
             copy.suppressionReason = suppressionReason;
             copy.suppressedAt = suppressedAt;
+            copy.usageCount = usageCount;
+            copy.lastUsedAt = lastUsedAt;
             return copy;
         }
 
@@ -340,7 +379,9 @@ public final class ModelStateStore {
                     .append(suppressedAt).append(FIELD_SEPARATOR)
                     .append(escapeList(tags)).append(FIELD_SEPARATOR)
                     .append(escapeList(aliases)).append(FIELD_SEPARATOR)
-                    .append(escapeParameters(parameters));
+                    .append(escapeParameters(parameters)).append(FIELD_SEPARATOR)
+                    .append(usageCount).append(FIELD_SEPARATOR)
+                    .append(lastUsedAt);
             return builder.toString();
         }
 
@@ -374,6 +415,20 @@ public final class ModelStateStore {
             }
             if (fields.length > 7) {
                 metadata.parameters.putAll(unescapeParameters(fields[7]));
+            }
+            if (fields.length > 8) {
+                try {
+                    metadata.usageCount = Math.max(0, Integer.parseInt(fields[8]));
+                } catch (NumberFormatException ignored) {
+                    metadata.usageCount = 0;
+                }
+            }
+            if (fields.length > 9) {
+                try {
+                    metadata.lastUsedAt = Math.max(0L, Long.parseLong(fields[9]));
+                } catch (NumberFormatException ignored) {
+                    metadata.lastUsedAt = 0L;
+                }
             }
             return metadata;
         }

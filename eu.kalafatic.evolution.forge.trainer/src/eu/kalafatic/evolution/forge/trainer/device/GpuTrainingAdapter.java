@@ -1,8 +1,12 @@
 package eu.kalafatic.evolution.forge.trainer.device;
 
+import java.io.DataOutputStream;
+import java.io.IOException;
+
 import eu.kalafatic.evolution.forge.data.api.TrainingSample;
 import eu.kalafatic.evolution.forge.math.api.Tensor;
 import eu.kalafatic.evolution.forge.model.llm.EvoLlmModel;
+import eu.kalafatic.evolution.forge.trainer.api.StreamingShuffle;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingCalibrationResult;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingCheckpoint;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingController;
@@ -42,7 +46,7 @@ import java.util.Random;
  */
 public class GpuTrainingAdapter {
 
-    private final EvoLlmModel model;
+    private EvoLlmModel model;
     private final GpuTrainingEngine.Config gpuCfg;
     private final List<Double> lossHistory = new ArrayList<>();
     private final long parameterCount;
@@ -53,6 +57,7 @@ public class GpuTrainingAdapter {
     private int microBatchSize = 4;
     private int accumulationSteps = 2;
     private long baseSeed = 42L;
+    private boolean streamingShuffleEnabled = false;
     private float validationSplitRatio = 0.1f;
     private volatile boolean stopRequested = false;
     private final List<EvoLlmTrainer.ProgressListener> progressListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
@@ -81,6 +86,9 @@ public class GpuTrainingAdapter {
 
     // Complete execution-state snapshots (persisted by TrainingCheckpoint resume trailer).
     private long streamingPlannedTokens = 0L;
+    private int streamingHorizonHintSteps = 0;
+    private long streamingHorizonHintTokens = 0L;
+    private int streamingWarmupSteps = 0;
     private int schedulerTotalStepsSnapshot = -1;
     private int schedulerWarmupStepsSnapshot = 0;
     private long plannedTotalTokensSnapshot = -1L;
@@ -121,6 +129,7 @@ public class GpuTrainingAdapter {
     // Generalization-gap / overfitting tracking: a rising validation loss while training
     // loss still falls is the overfitting signature (distinct from stagnation/divergence).
     private double bestValLoss = Double.POSITIVE_INFINITY;
+    private double lastValLoss = Double.NaN;
     private double bestTrainLoss = Double.POSITIVE_INFINITY;
     private double overfitRatio = 0.10;
     private int overfitPatience = 2;
@@ -166,6 +175,21 @@ public class GpuTrainingAdapter {
 
     public void setBaseSeed(long seed) {
         this.baseSeed = seed;
+    }
+
+    /** Enables deterministic bounded per-epoch shuffle of a streaming training source. */
+    public void setStreamingShuffleEnabled(boolean enabled) { this.streamingShuffleEnabled = enabled; }
+    public boolean isStreamingShuffleEnabled() { return streamingShuffleEnabled; }
+
+    /**
+     * Optional up-front horizon for a streaming source. Without it the first epoch runs
+     * at constant initial LR and the cosine schedule can only be calibrated afterwards.
+     * When the caller has an authoritative window/step estimate (e.g. Forge refinement),
+     * providing it enables the same 3% linear warmup + cosine schedule as list training.
+     */
+    public void setStreamingHorizonHint(int plannedTotalSteps, long plannedTotalTokens) {
+        this.streamingHorizonHintSteps = Math.max(0, plannedTotalSteps);
+        this.streamingHorizonHintTokens = Math.max(0L, plannedTotalTokens);
     }
 
     /** Sets the initial learning rate (the cosine/warmup schedule starts from this). */
@@ -225,6 +249,11 @@ public class GpuTrainingAdapter {
      * {@link Double#POSITIVE_INFINITY} when no validation split was measured. */
     public double getBestValLoss() {
         return bestValLoss;
+    }
+
+    /** Validation loss observed at the most recent completed epoch (NaN when unavailable). */
+    public double getLastValLoss() {
+        return lastValLoss;
     }
 
     /** Human-readable reason for early stopping, or {@code null} when not triggered. */
@@ -360,36 +389,107 @@ public class GpuTrainingAdapter {
         // made resume from those checkpoints lose optimizer state.
         refreshCheckpointState();
         List<Tensor> params = model.parameters();
-        Map<String, float[]> mMap = new HashMap<>();
-        Map<String, float[]> vMap = new HashMap<>();
-        int off = 0;
-        for (int i = 0; i < params.size(); i++) {
-            int len = params.get(i).getData().length;
-            if (lastMomentsM != null && off + len <= lastMomentsM.length) {
-                mMap.put("p_" + i, Arrays.copyOfRange(lastMomentsM, off, off + len));
-                vMap.put("p_" + i, Arrays.copyOfRange(lastMomentsV, off, off + len));
-            }
-            off += len;
-        }
-        TrainingCheckpoint chk = TrainingCheckpoint.capture(runId, modelName, model, completedEpochs,
+        int total = 0;
+        for (Tensor p : params) total += p.getData().length;
+        float[] flatM = (lastMomentsM != null && lastMomentsM.length == total) ? lastMomentsM : null;
+        float[] flatV = (lastMomentsV != null && lastMomentsV.length == total) ? lastMomentsV : null;
+        TrainingCheckpoint chk = TrainingCheckpoint.captureFlat(runId, modelName, model, completedEpochs,
                 stepCountSnapshot, lastTrainLoss, lastValLoss, currentLr, baseSeed,
-                datasetFingerprint, mMap, vMap, vocab, lastProcessedTokens);
-        // Persist the shared controller's accumulated decision state for deterministic
-        // continuation (mirrors the CPU trainer's captureCheckpoint).
+                datasetFingerprint, flatM, flatV, vocab, lastProcessedTokens);
+        populateCheckpointResumeMetadata(chk, true);
+        return chk;
+    }
+
+    /** Shared controller/scheduler/partial-epoch metadata for captured checkpoints. */
+    private void populateCheckpointResumeMetadata(TrainingCheckpoint chk, boolean includeBestArray) {
         chk.setControllerState(trainingController);
         int schedTotal = streamingPlannedSteps > 0 ? streamingPlannedSteps : schedulerTotalStepsSnapshot;
-        int schedWarmup = streamingPlannedSteps > 0 ? 0 : schedulerWarmupStepsSnapshot;
+        int schedWarmup = schedulerWarmupStepsSnapshot;
         long plannedTokens = streamingPlannedSteps > 0 ? streamingPlannedTokens : plannedTotalTokensSnapshot;
         if (schedTotal >= 0) chk.setSchedulerState(schedTotal, schedWarmup, plannedTokens);
         chk.setLossHistory(lossHistory);
-        if (bestWeights != null) chk.setBestValidationWeights(bestWeights);
+        if (bestWeights != null) {
+            if (includeBestArray) chk.setBestValidationWeights(bestWeights);
+            else chk.setBestValidationWeightsLength(bestWeights.length);
+        }
         if (liveEpochActive && liveEpochIndex >= 0) {
             chk.setPartialEpochState(liveEpochIndex, liveSamplesConsumedInEpoch, 0,
                     liveEpochValidTokens, liveEpochLossSum);
         } else {
             chk.clearPartialEpochState();
         }
+    }
+
+    /**
+     * Captures only checkpoint metadata/resume state. Pair with {@link #capturePayloadSource()}
+     * and {@link TrainingCheckpoint#saveAtomic(java.nio.file.Path, TrainingCheckpoint.PayloadSource)}
+     * to persist without cloning model/optimizer payload arrays into heap.
+     */
+    public TrainingCheckpoint captureCheckpointMetadata(String runId, String modelName, int completedEpochs,
+                                                        float lastTrainLoss, float lastValLoss,
+                                                        String datasetFingerprint, Map<String, Integer> vocab) {
+        refreshCheckpointState();
+        TrainingCheckpoint chk = TrainingCheckpoint.captureMetadata(runId, modelName, model,
+                completedEpochs, stepCountSnapshot, lastTrainLoss, lastValLoss, currentLr, baseSeed,
+                datasetFingerprint, vocab, lastProcessedTokens);
+        populateCheckpointResumeMetadata(chk, false);
         return chk;
+    }
+
+    /**
+     * Streaming payload source over the adapter's live host model weights and downloaded
+     * flat optimizer moments/best-validation array. No payload array is cloned.
+     */
+    public TrainingCheckpoint.PayloadSource capturePayloadSource() {
+        final List<Tensor> params = model.parameters();
+        int total = 0;
+        for (Tensor p : params) total += p.getData().length;
+        final float[] flatM = (lastMomentsM != null && lastMomentsM.length == total) ? lastMomentsM : null;
+        final float[] flatV = (lastMomentsV != null && lastMomentsV.length == total) ? lastMomentsV : null;
+        final float[] best = bestWeights;
+        return new TrainingCheckpoint.PayloadSource() {
+            @Override
+            public void writeWeights(DataOutputStream out) throws IOException {
+                out.writeInt(params.size());
+                for (Tensor p : params) {
+                    TrainingCheckpoint.writeFloatSlice(out, p.getData(), 0, p.getData().length);
+                }
+            }
+
+            @Override
+            public void writeMoments(DataOutputStream out) throws IOException {
+                out.writeInt(params.size());
+                int offset = 0;
+                for (Tensor p : params) {
+                    int len = p.getData().length;
+                    TrainingCheckpoint.writeFloatSlice(out, flatM, offset, len);
+                    offset += len;
+                }
+            }
+
+            @Override
+            public void writeVariances(DataOutputStream out) throws IOException {
+                out.writeInt(params.size());
+                int offset = 0;
+                for (Tensor p : params) {
+                    int len = p.getData().length;
+                    TrainingCheckpoint.writeFloatSlice(out, flatV, offset, len);
+                    offset += len;
+                }
+            }
+
+            @Override
+            public int bestValidationWeightsLength() {
+                return best != null ? best.length : 0;
+            }
+
+            @Override
+            public void writeBestValidationWeights(DataOutputStream out) throws IOException {
+                if (best != null) {
+                    TrainingCheckpoint.writeRawFloatSlice(out, best, 0, best.length);
+                }
+            }
+        };
     }
 
     private long lastProcessedTokens = 0;
@@ -409,6 +509,7 @@ public class GpuTrainingAdapter {
     private int stepCountSnapshot = 0;
     private float[] lastMomentsM;
     private float[] lastMomentsV;
+    private float[] checkpointWeightsScratch;
     private long processedTokensTotal = 0;
     // The session is alive only while train() runs. Checkpoint capture happens on the
     // training thread, so refreshing from it here is safe and yields current state.
@@ -433,9 +534,11 @@ public class GpuTrainingAdapter {
             activeSession.downloadMoments(lastMomentsM, lastMomentsV);
             // Also mirror the live device weights into the host model so a mid-run
             // checkpoint captures the CURRENT weights, not the pre-training ones.
-            float[] liveFlat = new float[total];
-            activeSession.downloadWeights(liveFlat);
-            restoreWeights(liveFlat);
+            if (checkpointWeightsScratch == null || checkpointWeightsScratch.length != total) {
+                checkpointWeightsScratch = new float[total];
+            }
+            activeSession.downloadWeights(checkpointWeightsScratch);
+            restoreWeights(checkpointWeightsScratch);
             stepCountSnapshot = activeSession.getStepCount();
             lastProcessedTokens = processedTokensTotal;
         } catch (Exception e) {
@@ -510,6 +613,19 @@ public class GpuTrainingAdapter {
     /** Human-readable effective execution configuration (device, kernels, memory, precision). */
     public String getEffectiveExecutionConfiguration() {
         return effectiveExecutionConfiguration;
+    }
+
+    /** Approximate host-heap bytes still referenced by training-only payload arrays. */
+    public long getRetainedPayloadBytes() {
+        long total = 0L;
+        if (model != null) {
+            for (Tensor p : model.parameters()) total += (long) p.getData().length * 4L;
+        }
+        if (lastMomentsM != null) total += (long) lastMomentsM.length * 4L;
+        if (lastMomentsV != null) total += (long) lastMomentsV.length * 4L;
+        if (bestWeights != null) total += (long) bestWeights.length * 4L;
+        if (resumeCheckpoint != null) total += resumeCheckpoint.getRetainedPayloadBytes();
+        return total;
     }
 
     public String getLastFailureReason() {
@@ -720,8 +836,34 @@ public class GpuTrainingAdapter {
                 optimizerStepsExecuted = resumeCheckpoint.getTotalOptimizerSteps();
                 currentLr = resumeCheckpoint.getCurrentLr();
                 if (resumeCheckpoint.hasSchedulerState()) {
-                    streamingTotalSteps = Math.max(0, resumeCheckpoint.getSchedulerTotalSteps());
-                    streamingTotalTokens = Math.max(0L, resumeCheckpoint.getPlannedTotalTokens());
+                    int savedTotalSteps = Math.max(0, resumeCheckpoint.getSchedulerTotalSteps());
+                    long savedTotalTokens = Math.max(0L, resumeCheckpoint.getPlannedTotalTokens());
+                    streamingTotalSteps = savedTotalSteps;
+                    streamingTotalTokens = savedTotalTokens;
+                    schedulerWarmupStepsSnapshot = Math.max(0, resumeCheckpoint.getSchedulerWarmupSteps());
+                    // A resumed stage may extend the epoch horizon (e.g. candidate screening
+                    // trained 1 epoch and its refinement resumes for 2 more). The saved
+                    // scheduler horizon was calibrated for the OLD epoch count; keeping it
+                    // made step > oldTotal immediately clamp cosine progress to 1.0 and
+                    // pinned every refined candidate to minLr. Rescale from the completed
+                    // epoch-boundary checkpoint when no partial epoch is in flight.
+                    int completedEpochsSnap = resumeCheckpoint.getCompletedEpochs();
+                    if (!resumeCheckpoint.hasPartialEpochState() && completedEpochsSnap > 0
+                            && savedTotalSteps > 0) {
+                        long priorSteps = resumeCheckpoint.getTotalOptimizerSteps();
+                        int remainingEpochs = Math.max(0, epochs - completedEpochsSnap);
+                        int stepsPerEpoch = (int) Math.max(1L,
+                                priorSteps / Math.max(1L, completedEpochsSnap));
+                        int recomputed = (int) Math.min(Integer.MAX_VALUE,
+                                priorSteps + (long) stepsPerEpoch * remainingEpochs);
+                        if (recomputed > 0) {
+                            streamingTotalSteps = recomputed;
+                            if (savedTotalTokens > 0) {
+                                streamingTotalTokens = (long) Math.max(1.0,
+                                        (double) savedTotalTokens * recomputed / savedTotalSteps);
+                            }
+                        }
+                    }
                     streamingPlannedSteps = streamingTotalSteps;
                     streamingPlannedTokens = streamingTotalTokens;
                 }
@@ -761,11 +903,29 @@ public class GpuTrainingAdapter {
             if (resumeCheckpoint != null) {
                 resumeCheckpoint.restoreControllerState(controller);
             }
+            // Restored state is now owned by model/session/controller; detach the resume
+            // reference so the adapter does not retain a duplicate checkpoint copy. The
+            // caller retains ownership of the passed checkpoint object.
+            resumeCheckpoint = null;
             this.lrMultiplier = controller.getLrMultiplier();
+
+            if (streamingTotalSteps <= 0 && streamingHorizonHintSteps > 0) {
+                streamingTotalSteps = streamingHorizonHintSteps;
+                streamingTotalTokens = streamingHorizonHintTokens;
+                streamingPlannedSteps = streamingTotalSteps;
+                streamingPlannedTokens = streamingTotalTokens;
+            }
+            streamingWarmupSteps = streamingTotalSteps > 0
+                    ? (schedulerWarmupStepsSnapshot > 0 ? schedulerWarmupStepsSnapshot
+                            : Math.max(1, (int) (streamingTotalSteps * 0.03f)))
+                    : 0;
+            schedulerWarmupStepsSnapshot = streamingWarmupSteps;
 
             for (int epoch = startEpoch; epoch < epochs && !stopRequested; epoch++) {
                 int epochStartStep = optStep;
-                Iterator<TrainingSample> it = source.iterator();
+                Iterator<TrainingSample> it = streamingShuffleEnabled
+                        ? StreamingShuffle.iterator(source, baseSeed, epoch)
+                        : source.iterator();
                 double[] epochAcc = new double[]{0.0, 0.0}; // [0]=valid tokens, [1]=total loss
                 List<TrainingSample> chunk = new ArrayList<>(effectiveBatch);
                 long epochStart = System.nanoTime();
@@ -795,7 +955,7 @@ public class GpuTrainingAdapter {
                     chunk.add(s);
                     if (chunk.size() == effectiveBatch) {
                         optStep = processGpuChunk(chunk, session, timings, optStep, streamingTotalSteps,
-                                streamingTotalTokens, controller, epoch, epochs, epochAcc);
+                                streamingTotalTokens, streamingWarmupSteps, controller, epoch, epochs, epochAcc);
                         liveEpochValidTokens = epochAcc[0];
                         liveEpochLossSum = epochAcc[1];
                         chunk.clear();
@@ -812,7 +972,7 @@ public class GpuTrainingAdapter {
                 boolean epochStoppedEarly = stopRequested && (it.hasNext() || optStep == epochStartStep);
                 if (!epochStoppedEarly && !chunk.isEmpty()) {
                     optStep = processGpuChunk(chunk, session, timings, optStep, streamingTotalSteps,
-                            streamingTotalTokens, controller, epoch, epochs, epochAcc);
+                            streamingTotalTokens, streamingWarmupSteps, controller, epoch, epochs, epochAcc);
                     liveEpochValidTokens = epochAcc[0];
                     liveEpochLossSum = epochAcc[1];
                     chunk.clear();
@@ -858,6 +1018,7 @@ public class GpuTrainingAdapter {
                 if (valSource != null) {
                     valLoss = evaluateValidationOnDevice(session, valSource);
                 }
+                lastValLoss = valLoss;
 
                 TrainingController.Action action = controller.observe(epoch + 1, avgTrainLoss, valLoss);
                 if (Double.isFinite(valLoss)) {
@@ -943,7 +1104,7 @@ public class GpuTrainingAdapter {
      */
     private int processGpuChunk(List<TrainingSample> chunk, GpuTrainingEngine.Session session,
                                 GpuTrainingEngine.Session.Timings timings, int optStep, int streamingTotalSteps,
-                                long streamingTotalTokens,
+                                long streamingTotalTokens, int streamingWarmupSteps,
                                 TrainingController controller, int epoch, int epochs, double[] epochAcc) {
         // Pack all samples in the chunk into one window with block-diagonal attention.
         // Each sequence is separated by the EOS token; positions in different blocks
@@ -957,7 +1118,7 @@ public class GpuTrainingAdapter {
         int maxSeq = session.getMaxSeqLen();
         if (totalTokens > maxSeq) {
             return processGpuChunkUnpacked(chunk, session, timings, optStep, streamingTotalSteps,
-                    streamingTotalTokens, controller, epoch, epochs, epochAcc);
+                    streamingTotalTokens, streamingWarmupSteps, controller, epoch, epochs, epochAcc);
         }
 
         int[] packedTokens = new int[totalTokens];
@@ -1001,7 +1162,7 @@ public class GpuTrainingAdapter {
         }
         optStep++;
         float baseLr = streamingTotalSteps > 0
-                ? computeScheduledLr(optStep, streamingTotalSteps, 0)
+                ? computeScheduledLr(optStep, streamingTotalSteps, streamingWarmupSteps)
                 : initialLr;
         float lr = baseLr * lrMultiplier;
         session.setLearningRate(lr);
@@ -1073,6 +1234,7 @@ public class GpuTrainingAdapter {
     private int processGpuChunkUnpacked(List<TrainingSample> chunk, GpuTrainingEngine.Session session,
                                         GpuTrainingEngine.Session.Timings timings, int optStep,
                                         int streamingTotalSteps, long streamingTotalTokens,
+                                        int streamingWarmupSteps,
                                         TrainingController controller, int epoch, int epochs,
                                         double[] epochAcc) {
         long windowTokens = 0;
@@ -1087,7 +1249,7 @@ public class GpuTrainingAdapter {
         }
         optStep++;
         float baseLr = streamingTotalSteps > 0
-                ? computeScheduledLr(optStep, streamingTotalSteps, 0)
+                ? computeScheduledLr(optStep, streamingTotalSteps, streamingWarmupSteps)
                 : initialLr;
         float lr = baseLr * lrMultiplier;
         session.setLearningRate(lr);
@@ -1188,6 +1350,7 @@ public class GpuTrainingAdapter {
         reducedLrCount = 0;
         recoveryCount = 0;
         bestValLoss = Double.POSITIVE_INFINITY;
+        lastValLoss = Double.NaN;
         bestTrainLoss = Double.POSITIVE_INFINITY;
         lastTrainValGap = Double.NaN;
         overfitDetected = false;
@@ -1317,6 +1480,7 @@ public class GpuTrainingAdapter {
             }
             // Synchronize the adapter's LR multiplier (used on the first refinement epoch
             // before the controller's first observe()) with the restored controller state.
+            resumeCheckpoint = null;
             this.lrMultiplier = controller.getLrMultiplier();
             for (int epoch = startEpoch; epoch < epochs && !stopRequested; epoch++) {
                 List<TrainingSample> epochSamples = new ArrayList<>(canonicalOrder);
@@ -1427,6 +1591,7 @@ public class GpuTrainingAdapter {
                 if (!valSamples.isEmpty()) {
                     valLoss = evaluateValidationOnDevice(session, valSamples);
                 }
+                lastValLoss = valLoss;
 
                 // Shared training-controller decision (identical to the CPU trainer).
                 TrainingController.Action action = controller.observe(epoch + 1, avgTrainLoss, valLoss);

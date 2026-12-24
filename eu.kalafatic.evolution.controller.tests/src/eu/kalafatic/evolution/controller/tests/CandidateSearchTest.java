@@ -56,6 +56,14 @@ public class CandidateSearchTest {
         ForgeAutoConfigurator.Config b = base();
         assertEquals("first candidate must be the baseline dModel", b.dModel, candidates.get(0).dModel);
         assertEquals("first candidate must be the baseline block count", b.numBlocks, candidates.get(0).numBlocks);
+
+        // A four-candidate search must explore width, depth and learning rate instead of
+        // filling the cap with same-width variants only.
+        Set<Float> lrs = new HashSet<>();
+        for (CandidateConfig c : candidates) lrs.add(c.learningRate);
+        assertTrue("candidates must vary width (got dModels=" + dModels + ")", dModels.size() >= 2);
+        assertTrue("candidates must vary depth (got blocks=" + blocks + ")", blocks.size() >= 2);
+        assertTrue("candidates must vary learning rate (got " + lrs + ")", lrs.size() >= 2);
     }
 
     @Test

@@ -1,0 +1,2405 @@
+{
+  "reportId": "FORGE_CONTROLLED_NATURAL_LANGUAGE_EXPERIMENT",
+  "date": "2026-12-22",
+  "repository": "/home/petr/git/evolution-221126",
+  "workspace": "/tmp/opencode/forge-controlled-nl-20261222",
+  "runtime": {
+    "java": "OpenJDK 25.0.5.1",
+    "gpu": "NVIDIA GeForce RTX 5070 Ti 16303 MiB (14525 MiB free at start)",
+    "architecture": "Eclipse RCP/Equinox/OSGi/Tycho/EMF/SWT"
+  },
+  "status": {
+    "implementation": "COMPLETE_FOR_CORRECTED_DEFECTS_AUTO_SIZING_REDESIGN_OPEN",
+    "testVerification": "PASS",
+    "controlledTraining": "COMPLETED",
+    "naturalLanguageQuality": "FAILED",
+    "generalization": "FAILED",
+    "productionReadiness": "NOT_READY",
+    "originalArtifactsModified": false,
+    "experimentalModelsPublished": false,
+    "gitOperations": "NONE",
+    "cudaToCpuFallback": "NONE"
+  },
+  "initialArchitectureAssessment": {
+    "rootCauseReportConsistentWithCurrentCode": true,
+    "streamingShufflePresent": true,
+    "streamingShuffleEnabledInLLMDarwinEngine": {
+      "cpu": true,
+      "gpu": true
+    },
+    "streamingBestCheckpointPresentInCpuTrainer": true,
+    "checkpointBugFound": "TrainingCheckpoint.saveAtomic(Path) legacy in-memory best-validation fallback wrote length twice (writeFloatSlice added another length); fixed to writeRawFloatSlice",
+    "clipMetadataMismatchFound": "CandidateConfig generated clipFactor=4.0 while GpuTrainingAdapter forces maxGradNorm=1.0; corrected to1.0",
+    "cpuGpuRefinementParityFound": "CPU final refinement did not apply AUTO LR or enable shared controller; added configureCpuRefinementTraining",
+    "autoSizingFinding": "AutoSizingService uses MIN_TOKENS_PER_PARAM=0.5 and capacity-first lowest tokens/param ranking; ignores tokenizer fragmentation and uses raw/estimated effectiveTokens from LLMDarwinEngine profileCorpus; selects models far above data-efficient ratio. Not changed with an arbitrary threshold; redesign recommended."
+  },
+  "datasetAnalysis": {
+    "fullRootAwareSplit": {
+      "train": {
+        "roots": 2954,
+        "records": 15870,
+        "chars": 25356667
+      },
+      "val": {
+        "roots": 376,
+        "records": 2065,
+        "chars": 3255855
+      },
+      "test": {
+        "roots": 346,
+        "records": 1858,
+        "chars": 3004030
+      }
+    },
+    "fullSplitSeed": 20261222,
+    "boundedOriginal": {
+      "train": {
+        "roots": 200,
+        "records": 1089,
+        "chars": 1693108,
+        "words": 277026
+      },
+      "val": {
+        "roots": 50,
+        "records": 288,
+        "chars": 407611,
+        "words": 67661
+      },
+      "test": {
+        "roots": 346,
+        "records": 1858,
+        "chars": 3004030,
+        "words": 483953
+      }
+    },
+    "boundedDedup": {
+      "train": {
+        "roots": 189,
+        "records": 470,
+        "chars": 853081,
+        "words": 138772
+      },
+      "val": {
+        "roots": 49,
+        "records": 121,
+        "chars": 201361,
+        "words": 33071
+      },
+      "test": {
+        "roots": 337,
+        "records": 850,
+        "chars": 1572281,
+        "words": 251152
+      }
+    },
+    "boundedSelection": 20261223,
+    "dedupPolicy": "complete user-to-assistant only; within root keep longer branch unless prefix overlap >=0.5 with already kept branch",
+    "leakage": {
+      "rootOverlapTrainVal": 0,
+      "rootOverlapTrainTest": 0,
+      "rootOverlapValTest": 0,
+      "exactNormalizedRecordOverlapTestTrain": 0,
+      "testFirstPromptOverlapTrain": 0,
+      "testMessageOccurrencesInTrain": 23,
+      "testMessageUniqueLen20OverlapTrain": 3,
+      "testSimhashNear3": 0,
+      "testSimhashNear8": 0,
+      "evalPromptsInTrainSubstring": 0
+    },
+    "furtherLeakageMeasurements": {
+      "rootOverlapTrainVal": 0,
+      "rootOverlapTrainTest": 0,
+      "rootOverlapValTest": 0,
+      "exactNormalizedTextOverlapTestTrain": 0,
+      "testFirstPromptOverlapTrain": 0,
+      "testMessageOccurrencesInTrain": 23,
+      "testUniqueMessagesLen20OverlapTrain": 3,
+      "testSimhashMinHammingMean": 19.11,
+      "testSimhashNear3": 0,
+      "testSimhashNear8": 0,
+      "evalSuitePromptInTrainSubstringCount": 0,
+      "evalSuitePromptInValSubstringCount": 0
+    },
+    "topicAndLinguisticStructure": {
+      "train": {
+        "records": 1089,
+        "roots": 200,
+        "chars": 1693108,
+        "words": 277026,
+        "topics": {
+          "other": 428,
+          "technology_ai": 259,
+          "coding_software": 154,
+          "history_society": 65,
+          "cooking_food": 14,
+          "creative_writing": 53,
+          "health_medicine": 12,
+          "general_advice": 61,
+          "business_finance": 19,
+          "science_math": 24
+        }
+      },
+      "val": {
+        "records": 288,
+        "roots": 50,
+        "chars": 407611,
+        "words": 67661,
+        "topics": {
+          "other": 133,
+          "technology_ai": 21,
+          "general_advice": 23,
+          "coding_software": 52,
+          "creative_writing": 17,
+          "science_math": 18,
+          "health_medicine": 5,
+          "history_society": 7,
+          "cooking_food": 7,
+          "business_finance": 5
+        }
+      },
+      "test": {
+        "records": 1858,
+        "roots": 346,
+        "chars": 3004030,
+        "words": 483953,
+        "topics": {
+          "history_society": 170,
+          "coding_software": 284,
+          "general_advice": 144,
+          "technology_ai": 288,
+          "other": 669,
+          "creative_writing": 93,
+          "science_math": 92,
+          "health_medicine": 28,
+          "business_finance": 51,
+          "cooking_food": 39
+        }
+      }
+    }
+  },
+  "datasetFingerprints": {
+    "exp200_original.evodata": {
+      "sha256": "71af2fa1792bd17218544d880a0dd657cbd22fc6b7467a183fcdf19da5f85cc6",
+      "bytes": 795080
+    },
+    "exp200_dedup.evodata": {
+      "sha256": "f61a5012593838f9e6a88c3c957be4493bf57de339af0294cc1496a7434a5a58",
+      "bytes": 493232
+    },
+    "exp200_original_train.jsonl": {
+      "sha256": "890eed0d2f4ddcb915a4263413dd3bb90d1858fe9baa478907b21f5276d34c31",
+      "bytes": 6655017
+    },
+    "exp200_original_val.jsonl": {
+      "sha256": "b16b50d95e0ba6b32ad63199bed83fcd751cd4bdbc98f6a77b9eef15ebc90d9b",
+      "bytes": 1635961
+    },
+    "exp200_original_test.jsonl": {
+      "sha256": "049de2c48642f66bd74c881f8aec6a061b40440216f66695c4d836f1351835f2",
+      "bytes": 11694357
+    },
+    "exp200_dedup_train.jsonl": {
+      "sha256": "8d371eebf66a685126f6c5ee08dacf0240c925bf2b11b722ed8519aca53f2a34",
+      "bytes": 3237669
+    },
+    "exp200_dedup_val.jsonl": {
+      "sha256": "26c31974347349dabad4843872e3a9095ebcc51b339b4c1720a516a66615a288",
+      "bytes": 775860
+    },
+    "exp200_dedup_test.jsonl": {
+      "sha256": "714da0faa9625cc4f017c37af666ce43c4adf864794e492f2b39a8b0978ef849",
+      "bytes": 5928704
+    },
+    "eval_suite.json": {
+      "sha256": "eb6ab878719311d19f4b5c467c11b925f1a82e964fd89b23e6c89cbd7e3a9f0c",
+      "bytes": 25712
+    },
+    "tok_v1664.json": {
+      "sha256": "7c36ca30a311d24804f8c75034ae6dce72ea0d1efe0ea89a67a35789884621f9",
+      "bytes": 37505
+    },
+    "tok_v4096.json": {
+      "sha256": "881d64bb32ddfa33ff332c908a63449e68613dba35824b9a6f67fdf1c26c79d9",
+      "bytes": 99014
+    },
+    "tokenizer_metrics.json": {
+      "sha256": "f9d80e31abd5a40fa940a61481ca2cc0390ba0e9f88c274f056d996cf06ff5e2",
+      "bytes": 7651
+    }
+  },
+  "tokenizerTraining": {
+    "trainingSource": "bounded original train partition (1089 records/200 roots, clean sample 1,681,384 chars; BPE default budget 1,000,707 chars)",
+    "v1664": {
+      "configuredVocab": 1664,
+      "realVocab": 1664,
+      "lastSampledChars": 1000707,
+      "sampleSlices": 8,
+      "trainMs": 17162,
+      "roundTripProbesOk": true
+    },
+    "v4096": {
+      "configuredVocab": 4096,
+      "realVocab": 4096,
+      "lastSampledChars": 1000707,
+      "sampleSlices": 8,
+      "trainMs": 42298,
+      "roundTripProbesOk": true
+    },
+    "metrics": {
+      "totalRecords": 1089,
+      "tokenizerSampleChars": 1681384,
+      "v4096": {
+        "configuredVocab": 4096,
+        "lastSampledChars": 1000707,
+        "streamOrigVal": {
+          "truncationFrequency": 0.5763888888888888,
+          "records": 288,
+          "windowTokenPositions": 210114,
+          "seqLen": 256,
+          "docsLongerThanSeqLen": 166,
+          "windows": 1099,
+          "docsTotal": 288,
+          "rawTokensInclEos": 122440
+        },
+        "roundTripProbesOk": true,
+        "realVocab": 4096,
+        "trainMs": 42298,
+        "sampleSlices": 8,
+        "trainOriginal": {
+          "vocabUsed": 3624,
+          "unkTokens": 0,
+          "over2TokenWordsPct": 17.401976709767315,
+          "tokensInclEos": 480096,
+          "words": 277026,
+          "byteTokenRatePct": 0.019579417449843366,
+          "tokensPerWord": 1.7330358883281713,
+          "unigramEntropyNatsPerToken": 6.892407518678272,
+          "charNatsProxy": 1.9543175664339671,
+          "tokensPerChar": 0.283546432960879,
+          "docs": 1089,
+          "vocabUsedPct": 88.4765625,
+          "multiTokenWordsPct": 36.435930201497335,
+          "singleTokenWordsPct": 63.564069798502665,
+          "chars": 1693183
+        },
+        "path": "/tmp/opencode/forge-controlled-nl-20261222/tokenizers200/tok_v4096.json",
+        "streamOrigTrain": {
+          "truncationFrequency": 0.6271808999081726,
+          "records": 1089,
+          "windowTokenPositions": 829316,
+          "seqLen": 256,
+          "docsLongerThanSeqLen": 683,
+          "windows": 4288,
+          "docsTotal": 1089,
+          "rawTokensInclEos": 481185
+        },
+        "trainDedup": {
+          "vocabUsed": 3562,
+          "unkTokens": 0,
+          "over2TokenWordsPct": 17.69665350358862,
+          "tokensInclEos": 242255,
+          "words": 138772,
+          "byteTokenRatePct": 0.016924315287610164,
+          "tokensPerWord": 1.7457051854841035,
+          "unigramEntropyNatsPerToken": 6.894980838031378,
+          "charNatsProxy": 1.957973858709423,
+          "tokensPerChar": 0.2839708919725518,
+          "docs": 470,
+          "vocabUsedPct": 86.962890625,
+          "multiTokenWordsPct": 36.19894503213905,
+          "singleTokenWordsPct": 63.80105496786095,
+          "chars": 853098
+        },
+        "streamDedupTrain": {
+          "truncationFrequency": 0.7489361702127659,
+          "records": 470,
+          "windowTokenPositions": 427051,
+          "seqLen": 256,
+          "docsLongerThanSeqLen": 352,
+          "windows": 2134,
+          "docsTotal": 470,
+          "rawTokensInclEos": 242725
+        },
+        "valOriginal": {
+          "vocabUsed": 3007,
+          "unkTokens": 0,
+          "over2TokenWordsPct": 20.7475502874625,
+          "tokensInclEos": 122152,
+          "words": 67661,
+          "byteTokenRatePct": 0.4134193463881066,
+          "tokensPerWord": 1.8053531576535966,
+          "unigramEntropyNatsPerToken": 6.732584871153467,
+          "charNatsProxy": 2.0172504303126164,
+          "tokensPerChar": 0.29962495370177317,
+          "docs": 288,
+          "vocabUsedPct": 73.4130859375,
+          "multiTokenWordsPct": 40.55955424838533,
+          "singleTokenWordsPct": 59.44044575161467,
+          "chars": 407683
+        },
+        "valDedup": {
+          "vocabUsed": 2869,
+          "unkTokens": 0,
+          "over2TokenWordsPct": 21.577817423119953,
+          "tokensInclEos": 61065,
+          "words": 33071,
+          "byteTokenRatePct": 0.39957422418734134,
+          "tokensPerWord": 1.846481811859333,
+          "unigramEntropyNatsPerToken": 6.714654936165532,
+          "charNatsProxy": 2.0359209310765163,
+          "tokensPerChar": 0.3032055929055899,
+          "docs": 121,
+          "vocabUsedPct": 70.0439453125,
+          "multiTokenWordsPct": 40.78800157237459,
+          "singleTokenWordsPct": 59.21199842762541,
+          "chars": 201398
+        },
+        "maxSamplingChars": 1000000,
+        "streamDedupVal": {
+          "truncationFrequency": 0.7024793388429752,
+          "records": 121,
+          "windowTokenPositions": 107639,
+          "seqLen": 256,
+          "docsLongerThanSeqLen": 85,
+          "windows": 541,
+          "docsTotal": 121,
+          "rawTokensInclEos": 61186
+        }
+      },
+      "sourceArchive": "/tmp/opencode/forge-controlled-nl-20261222/datasets/exp200_original.evodata",
+      "v1664": {
+        "configuredVocab": 1664,
+        "lastSampledChars": 1000707,
+        "streamOrigVal": {
+          "truncationFrequency": 0.6388888888888888,
+          "records": 288,
+          "windowTokenPositions": 254599,
+          "seqLen": 256,
+          "docsLongerThanSeqLen": 184,
+          "windows": 1268,
+          "docsTotal": 288,
+          "rawTokensInclEos": 144972
+        },
+        "roundTripProbesOk": true,
+        "realVocab": 1664,
+        "trainMs": 17162,
+        "sampleSlices": 8,
+        "trainOriginal": {
+          "vocabUsed": 1410,
+          "unkTokens": 0,
+          "over2TokenWordsPct": 28.991502602643795,
+          "tokensInclEos": 589296,
+          "words": 277026,
+          "byteTokenRatePct": 0.015951236729928594,
+          "tokensPerWord": 2.1272227155573846,
+          "unigramEntropyNatsPerToken": 6.360147120514871,
+          "charNatsProxy": 2.2135878150979145,
+          "tokensPerChar": 0.34804034767653586,
+          "docs": 1089,
+          "vocabUsedPct": 84.73557692307692,
+          "multiTokenWordsPct": 49.61158880393898,
+          "singleTokenWordsPct": 50.38841119606102,
+          "chars": 1693183
+        },
+        "path": "/tmp/opencode/forge-controlled-nl-20261222/tokenizers200/tok_v1664.json",
+        "streamOrigTrain": {
+          "truncationFrequency": 0.7033976124885216,
+          "records": 1089,
+          "windowTokenPositions": 1045436,
+          "seqLen": 256,
+          "docsLongerThanSeqLen": 766,
+          "windows": 5156,
+          "docsTotal": 1089,
+          "rawTokensInclEos": 590385
+        },
+        "trainDedup": {
+          "vocabUsed": 1383,
+          "unkTokens": 0,
+          "over2TokenWordsPct": 29.568644971608105,
+          "tokensInclEos": 298535,
+          "words": 138772,
+          "byteTokenRatePct": 0.013733733063124927,
+          "tokensPerWord": 2.1512625025221226,
+          "unigramEntropyNatsPerToken": 6.358124277254438,
+          "charNatsProxy": 2.2249760650126404,
+          "tokensPerChar": 0.349942210625274,
+          "docs": 470,
+          "vocabUsedPct": 83.11298076923077,
+          "multiTokenWordsPct": 49.57268036779754,
+          "singleTokenWordsPct": 50.42731963220246,
+          "chars": 853098
+        },
+        "streamDedupTrain": {
+          "truncationFrequency": 0.7978723404255319,
+          "records": 470,
+          "windowTokenPositions": 539027,
+          "seqLen": 256,
+          "docsLongerThanSeqLen": 375,
+          "windows": 2570,
+          "docsTotal": 470,
+          "rawTokensInclEos": 299005
+        },
+        "valOriginal": {
+          "vocabUsed": 1337,
+          "unkTokens": 0,
+          "over2TokenWordsPct": 30.961706152732003,
+          "tokensInclEos": 144684,
+          "words": 67661,
+          "byteTokenRatePct": 0.3490365209698377,
+          "tokensPerWord": 2.1383662671258183,
+          "unigramEntropyNatsPerToken": 6.2932566446830025,
+          "charNatsProxy": 2.233435155204695,
+          "tokensPerChar": 0.35489338530181536,
+          "docs": 288,
+          "vocabUsedPct": 80.3485576923077,
+          "multiTokenWordsPct": 51.398885620963334,
+          "singleTokenWordsPct": 48.601114379036666,
+          "chars": 407683
+        },
+        "valDedup": {
+          "vocabUsed": 1321,
+          "unkTokens": 0,
+          "over2TokenWordsPct": 31.64403858365335,
+          "tokensInclEos": 72028,
+          "words": 33071,
+          "byteTokenRatePct": 0.3387571499972233,
+          "tokensPerWord": 2.1779807081733242,
+          "unigramEntropyNatsPerToken": 6.28618872774314,
+          "charNatsProxy": 2.2481931383721925,
+          "tokensPerChar": 0.35764009573084143,
+          "docs": 121,
+          "vocabUsedPct": 79.38701923076923,
+          "multiTokenWordsPct": 51.498291554534184,
+          "singleTokenWordsPct": 48.501708445465816,
+          "chars": 201398
+        },
+        "maxSamplingChars": 1000000,
+        "streamDedupVal": {
+          "truncationFrequency": 0.71900826446281,
+          "records": 121,
+          "windowTokenPositions": 129401,
+          "seqLen": 256,
+          "docsLongerThanSeqLen": 87,
+          "windows": 617,
+          "docsTotal": 121,
+          "rawTokensInclEos": 72149
+        }
+      },
+      "datasetTotalChars": 1693183
+    }
+  },
+  "experimentMatrix": {
+    "fixedParameters": {
+      "dModel": 128,
+      "numHeads": 2,
+      "dff": 512,
+      "maxSeqLen": 256,
+      "learningRate": 0.001,
+      "microBatch": 4,
+      "accumulationSteps": 2,
+      "effectiveBatch": 8,
+      "seed": 42,
+      "tokenBudget": 1100000,
+      "epochs": 1,
+      "milestones": 4
+    },
+    "experiments": {
+      "A0_baseline_unshuffled": {
+        "dataset": "Original",
+        "tokenizer": "v1664 (1664)",
+        "shuffle": false,
+        "blocks": 4,
+        "params": 1475712
+      },
+      "A_v1664_original": {
+        "dataset": "Original",
+        "tokenizer": "v1664 (1664)",
+        "shuffle": true,
+        "blocks": 4,
+        "params": 1475712
+      },
+      "B_v4096_original": {
+        "dataset": "Original",
+        "tokenizer": "v4096 (4096)",
+        "shuffle": true,
+        "blocks": 2,
+        "params": 1573504
+      },
+      "C_v1664_dedup": {
+        "dataset": "Root-aware dedup/diversified",
+        "tokenizer": "v1664 (1664)",
+        "shuffle": true,
+        "blocks": 4,
+        "params": 1475712
+      },
+      "D_v4096_dedup": {
+        "dataset": "Root-aware dedup/diversified",
+        "tokenizer": "v4096 (4096)",
+        "shuffle": true,
+        "blocks": 2,
+        "params": 1573504
+      }
+    },
+    "parameterMatchingNote": "Same dModel/heads/dff/seqLen; total parameter counts matched within 6.2% by depth adjustment (v1664 blocks4=1,475,712; v4096 blocks2=1,573,504). Depth differs due embedding/output vocab size; limitation disclosed.",
+    "capacityProbes": {
+      "E_v1664_blocks2_small": {
+        "blocks": 2,
+        "params": 950912
+      },
+      "A_v1664_original": {
+        "blocks": 4,
+        "params": 1475712
+      },
+      "E_v1664_blocks6_large": {
+        "blocks": 6,
+        "params": 2000512
+      }
+    }
+  },
+  "streamingShuffle": {
+    "deterministicRepeatEpoch0": true,
+    "shuffledEpoch0": {
+      "batches": 644,
+      "meanDuplicateRecordFraction": 0.18633540372670807,
+      "allSameRootBatches": 0,
+      "windows": 5156,
+      "meanDistinctRootsPerBatch": 6.509316770186335,
+      "maxRootRun": 4
+    },
+    "permutationEpoch0": true,
+    "resumeSuffixMatches": true,
+    "shuffledEpoch1": {
+      "batches": 644,
+      "meanDuplicateRecordFraction": 0.18808229813664595,
+      "allSameRootBatches": 0,
+      "windows": 5156,
+      "meanDistinctRootsPerBatch": 6.495341614906832,
+      "maxRootRun": 4
+    },
+    "validationWindows": 1268,
+    "epoch0DiffersFromEpoch1": true,
+    "bufferCapacity": 256,
+    "emittedEpoch0": 5156,
+    "archive": "/tmp/opencode/forge-controlled-nl-20261222/datasets/exp200_original.evodata",
+    "baseSamples": 5156,
+    "tokenizer": "/tmp/opencode/forge-controlled-nl-20261222/tokenizers200/tok_v1664.json",
+    "validationDeterministicUnshuffled": true,
+    "seqLen": 256,
+    "batchSize": 8,
+    "base": {
+      "batches": 644,
+      "meanDuplicateRecordFraction": 0.842391304347826,
+      "allSameRootBatches": 479,
+      "windows": 5156,
+      "meanDistinctRootsPerBatch": 1.2608695652173914,
+      "maxRootRun": 108
+    }
+  },
+  "autoSizing": {
+    "summary": [
+      {
+        "scenario": "scenario8",
+        "vocab": 1664,
+        "effectiveTokens": 590385,
+        "candidateCount": 1,
+        "selected": {
+          "estimatedDurationSeconds": 3935.9,
+          "vocabSize": 1664,
+          "seed": 42,
+          "dff": 512,
+          "algorithmVersion": "auto-sizing-v3",
+          "precision": "F32",
+          "estimatedVramBytes": 390557491,
+          "clipFactor": 1,
+          "numHeads": 2,
+          "rationale": "effectiveTokens=590385 params=950912 tokens/param=0.6 batch=32 acc=4 vramBase=325464576 vramRequiredWithMargin=390557491",
+          "learningRate": 0.0010000000474974513,
+          "dModel": 128,
+          "hardwareProfileId": "HardwareProfile{gpu=true vram=14525MB ram=94208MB tok/s=3000}",
+          "numBlocks": 2,
+          "paramCount": 950912,
+          "accumulationSteps": 4,
+          "weightDecay": 0.009999999776482582,
+          "datasetProfileId": "probe-8",
+          "batchSize": 32,
+          "estimatedWorkloadTokens": 11807700,
+          "estimatedThroughputTokensPerSec": 3000,
+          "maxSeqLen": 512,
+          "epochs": 20,
+          "estimatedRamBytes": 250095616
+        }
+      },
+      {
+        "scenario": "full13",
+        "vocab": 4096,
+        "effectiveTokens": 9000000,
+        "candidateCount": null,
+        "selected": {
+          "estimatedDurationSeconds": 39000,
+          "vocabSize": 4096,
+          "seed": 42,
+          "dff": 2048,
+          "algorithmVersion": "auto-sizing-v3",
+          "precision": "F32",
+          "estimatedVramBytes": 1545243034,
+          "clipFactor": 1,
+          "numHeads": 8,
+          "rationale": "effectiveTokens=9000000 params=12585472 tokens/param=0.7 batch=8 acc=4 vramBase=1287702528 vramRequiredWithMargin=1545243034",
+          "learningRate": 0.0005000000237487257,
+          "dModel": 512,
+          "hardwareProfileId": "HardwareProfile{gpu=true vram=14525MB ram=94208MB tok/s=3000}",
+          "numBlocks": 2,
+          "paramCount": 12585472,
+          "accumulationSteps": 4,
+          "weightDecay": 0.009999999776482582,
+          "datasetProfileId": "fullprobe-13",
+          "batchSize": 8,
+          "estimatedWorkloadTokens": 117000000,
+          "estimatedThroughputTokensPerSec": 3000,
+          "maxSeqLen": 2048,
+          "epochs": 13,
+          "estimatedRamBytes": 939565056
+        }
+      },
+      {
+        "scenario": "scenario9",
+        "vocab": 1664,
+        "effectiveTokens": 590385,
+        "candidateCount": 1,
+        "selected": {
+          "estimatedDurationSeconds": 3935.9,
+          "vocabSize": 1664,
+          "seed": 42,
+          "dff": 512,
+          "algorithmVersion": "auto-sizing-v3",
+          "precision": "F32",
+          "estimatedVramBytes": 390557491,
+          "clipFactor": 1,
+          "numHeads": 2,
+          "rationale": "effectiveTokens=590385 params=950912 tokens/param=0.6 batch=32 acc=4 vramBase=325464576 vramRequiredWithMargin=390557491",
+          "learningRate": 0.0010000000474974513,
+          "dModel": 128,
+          "hardwareProfileId": "HardwareProfile{gpu=true vram=14525MB ram=94208MB tok/s=3000}",
+          "numBlocks": 2,
+          "paramCount": 950912,
+          "accumulationSteps": 4,
+          "weightDecay": 0.009999999776482582,
+          "datasetProfileId": "probe-9",
+          "batchSize": 32,
+          "estimatedWorkloadTokens": 11807700,
+          "estimatedThroughputTokensPerSec": 3000,
+          "maxSeqLen": 512,
+          "epochs": 20,
+          "estimatedRamBytes": 250095616
+        }
+      },
+      {
+        "scenario": "full12",
+        "vocab": 1664,
+        "effectiveTokens": 11000000,
+        "candidateCount": null,
+        "selected": {
+          "estimatedDurationSeconds": 40333.333333333336,
+          "vocabSize": 1664,
+          "seed": 42,
+          "dff": 2048,
+          "algorithmVersion": "auto-sizing-v3",
+          "precision": "F32",
+          "estimatedVramBytes": 2464473907,
+          "clipFactor": 1,
+          "numHeads": 8,
+          "rationale": "effectiveTokens=11000000 params=18485760 tokens/param=0.6 batch=8 acc=4 vramBase=2053728256 vramRequiredWithMargin=2464473907",
+          "learningRate": 0.0005000000237487257,
+          "dModel": 512,
+          "hardwareProfileId": "HardwareProfile{gpu=true vram=14525MB ram=94208MB tok/s=3000}",
+          "numBlocks": 4,
+          "paramCount": 18485760,
+          "accumulationSteps": 4,
+          "weightDecay": 0.009999999776482582,
+          "datasetProfileId": "fullprobe-12",
+          "batchSize": 8,
+          "estimatedWorkloadTokens": 121000000,
+          "estimatedThroughputTokensPerSec": 3000,
+          "maxSeqLen": 2048,
+          "epochs": 11,
+          "estimatedRamBytes": 1705058304
+        }
+      },
+      {
+        "scenario": "full15",
+        "vocab": 4096,
+        "effectiveTokens": 2800000,
+        "candidateCount": null,
+        "selected": {
+          "estimatedDurationSeconds": 18666.666666666668,
+          "vocabSize": 4096,
+          "seed": 42,
+          "dff": 1024,
+          "algorithmVersion": "auto-sizing-v3",
+          "precision": "F32",
+          "estimatedVramBytes": 632951194,
+          "clipFactor": 1,
+          "numHeads": 4,
+          "rationale": "effectiveTokens=2800000 params=4195584 tokens/param=0.7 batch=16 acc=4 vramBase=527459328 vramRequiredWithMargin=632951194",
+          "learningRate": 0.0010000000474974513,
+          "dModel": 256,
+          "hardwareProfileId": "HardwareProfile{gpu=true vram=14525MB ram=94208MB tok/s=3000}",
+          "numBlocks": 2,
+          "paramCount": 4195584,
+          "accumulationSteps": 4,
+          "weightDecay": 0.009999999776482582,
+          "datasetProfileId": "fullprobe-15",
+          "batchSize": 16,
+          "estimatedWorkloadTokens": 56000000,
+          "estimatedThroughputTokensPerSec": 3000,
+          "maxSeqLen": 1024,
+          "epochs": 20,
+          "estimatedRamBytes": 469782528
+        }
+      },
+      {
+        "scenario": "full14",
+        "vocab": 1664,
+        "effectiveTokens": 3400000,
+        "candidateCount": null,
+        "selected": {
+          "estimatedDurationSeconds": 22666.666666666668,
+          "vocabSize": 1664,
+          "seed": 42,
+          "dff": 1024,
+          "algorithmVersion": "auto-sizing-v3",
+          "precision": "F32",
+          "estimatedVramBytes": 795609907,
+          "clipFactor": 1,
+          "numHeads": 4,
+          "rationale": "effectiveTokens=3400000 params=5048576 tokens/param=0.7 batch=16 acc=4 vramBase=663008256 vramRequiredWithMargin=795609907",
+          "learningRate": 0.0010000000474974513,
+          "dModel": 256,
+          "hardwareProfileId": "HardwareProfile{gpu=true vram=14525MB ram=94208MB tok/s=3000}",
+          "numBlocks": 4,
+          "paramCount": 5048576,
+          "accumulationSteps": 4,
+          "weightDecay": 0.009999999776482582,
+          "datasetProfileId": "fullprobe-14",
+          "batchSize": 16,
+          "estimatedWorkloadTokens": 68000000,
+          "estimatedThroughputTokensPerSec": 3000,
+          "maxSeqLen": 1024,
+          "epochs": 20,
+          "estimatedRamBytes": 818974720
+        }
+      },
+      {
+        "scenario": "scenario11",
+        "vocab": 4096,
+        "effectiveTokens": 481185,
+        "candidateCount": 0,
+        "selected": null
+      },
+      {
+        "scenario": "scenario0",
+        "vocab": 1664,
+        "effectiveTokens": 1100000,
+        "candidateCount": 3,
+        "selected": {
+          "estimatedDurationSeconds": 7333.333333333333,
+          "vocabSize": 1664,
+          "seed": 42,
+          "dff": 512,
+          "algorithmVersion": "auto-sizing-v3",
+          "precision": "F32",
+          "estimatedVramBytes": 488728781,
+          "clipFactor": 1,
+          "numHeads": 2,
+          "rationale": "effectiveTokens=1100000 params=2000512 tokens/param=0.5 batch=32 acc=4 vramBase=407273984 vramRequiredWithMargin=488728781",
+          "learningRate": 0.0010000000474974513,
+          "dModel": 128,
+          "hardwareProfileId": "HardwareProfile{gpu=true vram=14525MB ram=94208MB tok/s=3000}",
+          "numBlocks": 6,
+          "paramCount": 2000512,
+          "accumulationSteps": 4,
+          "weightDecay": 0.009999999776482582,
+          "datasetProfileId": "probe-0",
+          "batchSize": 32,
+          "estimatedWorkloadTokens": 22000000,
+          "estimatedThroughputTokensPerSec": 3000,
+          "maxSeqLen": 512,
+          "epochs": 20,
+          "estimatedRamBytes": 602433536
+        }
+      },
+      {
+        "scenario": "scenario1",
+        "vocab": 1664,
+        "effectiveTokens": 1045436,
+        "candidateCount": 3,
+        "selected": {
+          "estimatedDurationSeconds": 6969.573333333334,
+          "vocabSize": 1664,
+          "seed": 42,
+          "dff": 512,
+          "algorithmVersion": "auto-sizing-v3",
+          "precision": "F32",
+          "estimatedVramBytes": 488728781,
+          "clipFactor": 1,
+          "numHeads": 2,
+          "rationale": "effectiveTokens=1045436 params=2000512 tokens/param=0.5 batch=32 acc=4 vramBase=407273984 vramRequiredWithMargin=488728781",
+          "learningRate": 0.0010000000474974513,
+          "dModel": 128,
+          "hardwareProfileId": "HardwareProfile{gpu=true vram=14525MB ram=94208MB tok/s=3000}",
+          "numBlocks": 6,
+          "paramCount": 2000512,
+          "accumulationSteps": 4,
+          "weightDecay": 0.009999999776482582,
+          "datasetProfileId": "probe-1",
+          "batchSize": 32,
+          "estimatedWorkloadTokens": 20908720,
+          "estimatedThroughputTokensPerSec": 3000,
+          "maxSeqLen": 512,
+          "epochs": 20,
+          "estimatedRamBytes": 602433536
+        }
+      },
+      {
+        "scenario": "scenario2",
+        "vocab": 4096,
+        "effectiveTokens": 1100000,
+        "candidateCount": 2,
+        "selected": {
+          "estimatedDurationSeconds": 7333.333333333333,
+          "vocabSize": 4096,
+          "seed": 42,
+          "dff": 512,
+          "algorithmVersion": "auto-sizing-v3",
+          "precision": "F32",
+          "estimatedVramBytes": 466539110,
+          "clipFactor": 1,
+          "numHeads": 2,
+          "rationale": "effectiveTokens=1100000 params=2098304 tokens/param=0.5 batch=32 acc=4 vramBase=388782592 vramRequiredWithMargin=466539110",
+          "learningRate": 0.0010000000474974513,
+          "dModel": 128,
+          "hardwareProfileId": "HardwareProfile{gpu=true vram=14525MB ram=94208MB tok/s=3000}",
+          "numBlocks": 4,
+          "paramCount": 2098304,
+          "accumulationSteps": 4,
+          "weightDecay": 0.009999999776482582,
+          "datasetProfileId": "probe-2",
+          "batchSize": 32,
+          "estimatedWorkloadTokens": 22000000,
+          "estimatedThroughputTokensPerSec": 3000,
+          "maxSeqLen": 512,
+          "epochs": 20,
+          "estimatedRamBytes": 436226048
+        }
+      },
+      {
+        "scenario": "scenario3",
+        "vocab": 4096,
+        "effectiveTokens": 829316,
+        "candidateCount": 1,
+        "selected": {
+          "estimatedDurationSeconds": 5528.7733333333335,
+          "vocabSize": 4096,
+          "seed": 42,
+          "dff": 512,
+          "algorithmVersion": "auto-sizing-v3",
+          "precision": "F32",
+          "estimatedVramBytes": 417453466,
+          "clipFactor": 1,
+          "numHeads": 2,
+          "rationale": "effectiveTokens=829316 params=1573504 tokens/param=0.5 batch=32 acc=4 vramBase=347877888 vramRequiredWithMargin=417453466",
+          "learningRate": 0.0010000000474974513,
+          "dModel": 128,
+          "hardwareProfileId": "HardwareProfile{gpu=true vram=14525MB ram=94208MB tok/s=3000}",
+          "numBlocks": 2,
+          "paramCount": 1573504,
+          "accumulationSteps": 4,
+          "weightDecay": 0.009999999776482582,
+          "datasetProfileId": "probe-3",
+          "batchSize": 32,
+          "estimatedWorkloadTokens": 16586320,
+          "estimatedThroughputTokensPerSec": 3000,
+          "maxSeqLen": 512,
+          "epochs": 20,
+          "estimatedRamBytes": 260057088
+        }
+      },
+      {
+        "scenario": "scenario4",
+        "vocab": 1664,
+        "effectiveTokens": 539027,
+        "candidateCount": 1,
+        "selected": {
+          "estimatedDurationSeconds": 3593.5133333333333,
+          "vocabSize": 1664,
+          "seed": 42,
+          "dff": 512,
+          "algorithmVersion": "auto-sizing-v3",
+          "precision": "F32",
+          "estimatedVramBytes": 390557491,
+          "clipFactor": 1,
+          "numHeads": 2,
+          "rationale": "effectiveTokens=539027 params=950912 tokens/param=0.6 batch=32 acc=4 vramBase=325464576 vramRequiredWithMargin=390557491",
+          "learningRate": 0.0010000000474974513,
+          "dModel": 128,
+          "hardwareProfileId": "HardwareProfile{gpu=true vram=14525MB ram=94208MB tok/s=3000}",
+          "numBlocks": 2,
+          "paramCount": 950912,
+          "accumulationSteps": 4,
+          "weightDecay": 0.009999999776482582,
+          "datasetProfileId": "probe-4",
+          "batchSize": 32,
+          "estimatedWorkloadTokens": 10780540,
+          "estimatedThroughputTokensPerSec": 3000,
+          "maxSeqLen": 512,
+          "epochs": 20,
+          "estimatedRamBytes": 250095616
+        }
+      },
+      {
+        "scenario": "scenario5",
+        "vocab": 1664,
+        "effectiveTokens": 539027,
+        "candidateCount": 1,
+        "selected": {
+          "estimatedDurationSeconds": 3593.5133333333333,
+          "vocabSize": 1664,
+          "seed": 42,
+          "dff": 512,
+          "algorithmVersion": "auto-sizing-v3",
+          "precision": "F32",
+          "estimatedVramBytes": 390557491,
+          "clipFactor": 1,
+          "numHeads": 2,
+          "rationale": "effectiveTokens=539027 params=950912 tokens/param=0.6 batch=32 acc=4 vramBase=325464576 vramRequiredWithMargin=390557491",
+          "learningRate": 0.0010000000474974513,
+          "dModel": 128,
+          "hardwareProfileId": "HardwareProfile{gpu=true vram=14525MB ram=94208MB tok/s=3000}",
+          "numBlocks": 2,
+          "paramCount": 950912,
+          "accumulationSteps": 4,
+          "weightDecay": 0.009999999776482582,
+          "datasetProfileId": "probe-5",
+          "batchSize": 32,
+          "estimatedWorkloadTokens": 10780540,
+          "estimatedThroughputTokensPerSec": 3000,
+          "maxSeqLen": 512,
+          "epochs": 20,
+          "estimatedRamBytes": 250095616
+        }
+      },
+      {
+        "scenario": "scenario6",
+        "vocab": 4096,
+        "effectiveTokens": 427051,
+        "candidateCount": 0,
+        "selected": null
+      },
+      {
+        "scenario": "scenario7",
+        "vocab": 4096,
+        "effectiveTokens": 427051,
+        "candidateCount": 0,
+        "selected": null
+      },
+      {
+        "scenario": "scenario10",
+        "vocab": 4096,
+        "effectiveTokens": 481185,
+        "candidateCount": 0,
+        "selected": null
+      }
+    ],
+    "conclusion": "MIN_TOKENS_PER_PARAM=0.5 permits tokens/param 0.5-0.7 and capacity-first ranking selects too-large models relative to unique effective tokens/diversity; tokenizer fragmentation not an input; for 427-481k tokens with vocab4096 no candidate exists. Controlled capacity probes: 0.95M/1.48M/2.0M gave held-out test NLL/token 5.285/5.159/5.316 and NLL/char 5.079/4.957/5.108; middle capacity best held-out generalization, indicating larger-is-better ranking is not justified."
+  },
+  "trainingValidationCurves": {
+    "A0_baseline_unshuffled": [
+      {
+        "fraction": 0.25,
+        "valLoss": 6.1712,
+        "top1": 0.046
+      },
+      {
+        "fraction": 0.5,
+        "valLoss": 5.8196,
+        "top1": 0.064
+      },
+      {
+        "fraction": 0.75,
+        "valLoss": 5.5715,
+        "top1": 0.0784
+      },
+      {
+        "fraction": 1,
+        "valLoss": 5.4458,
+        "top1": 0.0926
+      }
+    ],
+    "A_v1664_original": [
+      {
+        "fraction": 0.25,
+        "valLoss": 5.779,
+        "top1": 0.0759
+      },
+      {
+        "fraction": 0.5,
+        "valLoss": 5.2917,
+        "top1": 0.108
+      },
+      {
+        "fraction": 0.75,
+        "valLoss": 5.0104,
+        "top1": 0.1243
+      },
+      {
+        "fraction": 1,
+        "valLoss": 4.9292,
+        "top1": 0.1363
+      }
+    ],
+    "B_v4096_original": [
+      {
+        "fraction": 0.25,
+        "valLoss": 6.499,
+        "top1": 0.074
+      },
+      {
+        "fraction": 0.5,
+        "valLoss": 5.993,
+        "top1": 0.1022
+      },
+      {
+        "fraction": 0.75,
+        "valLoss": 5.7571,
+        "top1": 0.1206
+      },
+      {
+        "fraction": 1,
+        "valLoss": 5.61,
+        "top1": 0.1324
+      }
+    ],
+    "C_v1664_dedup": [
+      {
+        "fraction": 0.25,
+        "valLoss": 5.819,
+        "top1": 0.0706
+      },
+      {
+        "fraction": 0.5,
+        "valLoss": 5.2578,
+        "top1": 0.1145
+      },
+      {
+        "fraction": 0.75,
+        "valLoss": 4.9666,
+        "top1": 0.1385
+      },
+      {
+        "fraction": 1,
+        "valLoss": 4.8407,
+        "top1": 0.1455
+      }
+    ],
+    "D_v4096_dedup": [
+      {
+        "fraction": 0.25,
+        "valLoss": 6.4621,
+        "top1": 0.0683
+      },
+      {
+        "fraction": 0.5,
+        "valLoss": 5.9747,
+        "top1": 0.1015
+      },
+      {
+        "fraction": 0.75,
+        "valLoss": 5.6939,
+        "top1": 0.1273
+      },
+      {
+        "fraction": 1,
+        "valLoss": 5.5385,
+        "top1": 0.1394
+      }
+    ],
+    "E_v1664_blocks2_small": [
+      {
+        "fraction": 0.25,
+        "valLoss": 5.7589,
+        "top1": 0.0786
+      },
+      {
+        "fraction": 0.5,
+        "valLoss": 5.284,
+        "top1": 0.111
+      },
+      {
+        "fraction": 0.75,
+        "valLoss": 5.0149,
+        "top1": 0.1267
+      },
+      {
+        "fraction": 1,
+        "valLoss": 4.949,
+        "top1": 0.1349
+      }
+    ],
+    "E_v1664_blocks6_large": [
+      {
+        "fraction": 0.25,
+        "valLoss": 5.8524,
+        "top1": 0.071
+      },
+      {
+        "fraction": 0.5,
+        "valLoss": 5.3292,
+        "top1": 0.1038
+      },
+      {
+        "fraction": 0.75,
+        "valLoss": 5.0105,
+        "top1": 0.1268
+      },
+      {
+        "fraction": 1,
+        "valLoss": 4.9257,
+        "top1": 0.1411
+      }
+    ]
+  },
+  "trainingMetrics": {
+    "A0_baseline_unshuffled": {
+      "params": 1475712,
+      "blocks": 4,
+      "shuffle": false,
+      "processedTokens": 1100000,
+      "optimizerSteps": 679,
+      "durationSec": 130.0,
+      "trainLoss": 5.8491,
+      "bestValLoss": 5.4353,
+      "valCpuSampled": 5.4458,
+      "valTop1": 0.0926,
+      "testNllPerToken": 5.8283,
+      "testTop1": 0.0733,
+      "testNllPerChar": 5.6005,
+      "testNllPerWord": 46.1301,
+      "uniqueEffectiveTrainTokens": 299005,
+      "uniqueTokensPerParam": 0.203,
+      "budgetTokensPerParam": 0.745,
+      "rawTrainTokensSinglePass": 590385,
+      "windowTokenPositionsPerEpoch": 1045436
+    },
+    "A_v1664_original": {
+      "params": 1475712,
+      "blocks": 4,
+      "shuffle": true,
+      "processedTokens": 1100000,
+      "optimizerSteps": 679,
+      "durationSec": 129.7,
+      "trainLoss": 4.872,
+      "bestValLoss": 4.9168,
+      "valCpuSampled": 4.9292,
+      "valTop1": 0.1363,
+      "testNllPerToken": 5.1585,
+      "testTop1": 0.1041,
+      "testNllPerChar": 4.9568,
+      "testNllPerWord": 40.8282,
+      "uniqueEffectiveTrainTokens": 299005,
+      "uniqueTokensPerParam": 0.203,
+      "budgetTokensPerParam": 0.745,
+      "rawTrainTokensSinglePass": 590385,
+      "windowTokenPositionsPerEpoch": 1045436
+    },
+    "B_v4096_original": {
+      "params": 1573504,
+      "blocks": 2,
+      "shuffle": true,
+      "processedTokens": 1100000,
+      "optimizerSteps": 715,
+      "durationSec": 73.3,
+      "trainLoss": 5.5926,
+      "bestValLoss": 5.5725,
+      "valCpuSampled": 5.61,
+      "valTop1": 0.1324,
+      "testNllPerToken": 5.5322,
+      "testTop1": 0.0952,
+      "testNllPerChar": 4.768,
+      "testNllPerWord": 39.2735,
+      "uniqueEffectiveTrainTokens": 242725,
+      "uniqueTokensPerParam": 0.154,
+      "budgetTokensPerParam": 0.699,
+      "rawTrainTokensSinglePass": 481185,
+      "windowTokenPositionsPerEpoch": 829316
+    },
+    "C_v1664_dedup": {
+      "params": 1475712,
+      "blocks": 4,
+      "shuffle": true,
+      "processedTokens": 1100000,
+      "optimizerSteps": 656,
+      "durationSec": 126.3,
+      "trainLoss": 5.0602,
+      "bestValLoss": 4.8197,
+      "valCpuSampled": 4.8407,
+      "valTop1": 0.1455,
+      "testNllPerToken": 4.9454,
+      "testTop1": 0.1084,
+      "testNllPerChar": 4.7521,
+      "testNllPerWord": 39.1417,
+      "uniqueEffectiveTrainTokens": 299005,
+      "uniqueTokensPerParam": 0.203,
+      "budgetTokensPerParam": 0.745,
+      "rawTrainTokensSinglePass": 299005,
+      "windowTokenPositionsPerEpoch": 539027
+    },
+    "D_v4096_dedup": {
+      "params": 1573504,
+      "blocks": 2,
+      "shuffle": true,
+      "processedTokens": 1100000,
+      "optimizerSteps": 688,
+      "durationSec": 71.2,
+      "trainLoss": 5.6766,
+      "bestValLoss": 5.5279,
+      "valCpuSampled": 5.5385,
+      "valTop1": 0.1394,
+      "testNllPerToken": 5.3229,
+      "testTop1": 0.0983,
+      "testNllPerChar": 4.5877,
+      "testNllPerWord": 37.7877,
+      "uniqueEffectiveTrainTokens": 242725,
+      "uniqueTokensPerParam": 0.154,
+      "budgetTokensPerParam": 0.699,
+      "rawTrainTokensSinglePass": 242725,
+      "windowTokenPositionsPerEpoch": 427051
+    },
+    "E_v1664_blocks2_small": {
+      "params": 950912,
+      "blocks": 2,
+      "shuffle": true,
+      "processedTokens": 1100000,
+      "optimizerSteps": 679,
+      "durationSec": 174.1,
+      "trainLoss": 4.8709,
+      "bestValLoss": 4.9264,
+      "valCpuSampled": 4.949,
+      "valTop1": 0.1349,
+      "testNllPerToken": 5.2852,
+      "testTop1": 0.0985,
+      "testNllPerChar": 5.0786,
+      "testNllPerWord": 41.8311,
+      "uniqueEffectiveTrainTokens": 299005,
+      "uniqueTokensPerParam": 0.314,
+      "budgetTokensPerParam": 1.157,
+      "rawTrainTokensSinglePass": 590385,
+      "windowTokenPositionsPerEpoch": 1045436
+    },
+    "E_v1664_blocks6_large": {
+      "params": 2000512,
+      "blocks": 6,
+      "shuffle": true,
+      "processedTokens": 1100000,
+      "optimizerSteps": 679,
+      "durationSec": 264.0,
+      "trainLoss": 4.9073,
+      "bestValLoss": 4.9107,
+      "valCpuSampled": 4.9257,
+      "valTop1": 0.1411,
+      "testNllPerToken": 5.3155,
+      "testTop1": 0.0998,
+      "testNllPerChar": 5.1077,
+      "testNllPerWord": 42.0709,
+      "uniqueEffectiveTrainTokens": 299005,
+      "uniqueTokensPerParam": 0.149,
+      "budgetTokensPerParam": 0.55,
+      "rawTrainTokensSinglePass": 590385,
+      "windowTokenPositionsPerEpoch": 1045436
+    }
+  },
+  "fullComparison": {
+    "A0_baseline_unshuffled": {
+      "experiment": "A0_baseline_unshuffled",
+      "vocab": "v1664",
+      "dataset": "original",
+      "shuffle": false,
+      "params": 1475712,
+      "blocks": 4,
+      "rawTrainTokensSinglePass": 590385,
+      "windowTokenPositionsPerEpoch": 1045436,
+      "uniqueEffectiveTrainTokens": 299005,
+      "uniqueTokensPerParam": 0.203,
+      "budgetTokensPerParam": 0.745,
+      "tokensPerWordTrain": 2.1272227155573846,
+      "durationSec": 130.0,
+      "optimizerSteps": 679,
+      "processedTokens": 1100000,
+      "trainLoss": 5.8491,
+      "bestValLoss": 5.4353,
+      "valCpuSampled": 5.4458,
+      "valTop1": 0.0926,
+      "testNllPerToken": 5.8283,
+      "testTop1": 0.0733,
+      "testNllPerChar": 5.6005,
+      "testNllPerWord": 46.1301,
+      "testTokens": 129312,
+      "milestones": [
+        {
+          "fraction": 0.25,
+          "valLoss": 6.1712,
+          "top1": 0.046
+        },
+        {
+          "fraction": 0.5,
+          "valLoss": 5.8196,
+          "top1": 0.064
+        },
+        {
+          "fraction": 0.75,
+          "valLoss": 5.5715,
+          "top1": 0.0784
+        },
+        {
+          "fraction": 1,
+          "valLoss": 5.4458,
+          "top1": 0.0926
+        }
+      ],
+      "decodings": {
+        "greedy": {
+          "semanticStatus": "FAILED",
+          "semanticVerified": 0,
+          "semanticFailed": 13,
+          "coherentRelevant": 0,
+          "totalCases": 13,
+          "coherenceRate": 0.0,
+          "avgWords": 18.0,
+          "avgRepetitionRatio": 0.476,
+          "avgMax4gramRepeat": 0.19,
+          "avgExpectedKeywordHitRate": 0.0,
+          "avgDistractorKeywordHitRate": 0.0,
+          "avgFunctionWordRate": 0.413,
+          "avgValidWordRatio": 0.615,
+          "avgPromptWordOverlap": 0.172,
+          "avgDistinct2": 0.516,
+          "avgDistinct3": 0.524
+        },
+        "low_temp": {
+          "semanticStatus": "FAILED",
+          "semanticVerified": 0,
+          "semanticFailed": 12,
+          "coherentRelevant": 0,
+          "totalCases": 13,
+          "coherenceRate": 0.0,
+          "avgWords": 16.31,
+          "avgRepetitionRatio": 0.226,
+          "avgMax4gramRepeat": 0.118,
+          "avgExpectedKeywordHitRate": 0.0,
+          "avgDistractorKeywordHitRate": 0.0,
+          "avgFunctionWordRate": 0.46,
+          "avgValidWordRatio": 0.683,
+          "avgPromptWordOverlap": 0.158,
+          "avgDistinct2": 0.678,
+          "avgDistinct3": 0.774
+        },
+        "normal": {
+          "semanticStatus": "FAILED",
+          "semanticVerified": 0,
+          "semanticFailed": 12,
+          "coherentRelevant": 0,
+          "totalCases": 13,
+          "coherenceRate": 0.0,
+          "avgWords": 23.46,
+          "avgRepetitionRatio": 0.0,
+          "avgMax4gramRepeat": 0.058,
+          "avgExpectedKeywordHitRate": 0.006,
+          "avgDistractorKeywordHitRate": 0.0,
+          "avgFunctionWordRate": 0.603,
+          "avgValidWordRatio": 1.0,
+          "avgPromptWordOverlap": 0.167,
+          "avgDistinct2": 0.99,
+          "avgDistinct3": 1.0
+        }
+      }
+    },
+    "A_v1664_original": {
+      "experiment": "A_v1664_original",
+      "vocab": "v1664",
+      "dataset": "original",
+      "shuffle": true,
+      "params": 1475712,
+      "blocks": 4,
+      "rawTrainTokensSinglePass": 590385,
+      "windowTokenPositionsPerEpoch": 1045436,
+      "uniqueEffectiveTrainTokens": 299005,
+      "uniqueTokensPerParam": 0.203,
+      "budgetTokensPerParam": 0.745,
+      "tokensPerWordTrain": 2.1272227155573846,
+      "durationSec": 129.7,
+      "optimizerSteps": 679,
+      "processedTokens": 1100000,
+      "trainLoss": 4.872,
+      "bestValLoss": 4.9168,
+      "valCpuSampled": 4.9292,
+      "valTop1": 0.1363,
+      "testNllPerToken": 5.1585,
+      "testTop1": 0.1041,
+      "testNllPerChar": 4.9568,
+      "testNllPerWord": 40.8282,
+      "testTokens": 129312,
+      "milestones": [
+        {
+          "fraction": 0.25,
+          "valLoss": 5.779,
+          "top1": 0.0759
+        },
+        {
+          "fraction": 0.5,
+          "valLoss": 5.2917,
+          "top1": 0.108
+        },
+        {
+          "fraction": 0.75,
+          "valLoss": 5.0104,
+          "top1": 0.1243
+        },
+        {
+          "fraction": 1,
+          "valLoss": 4.9292,
+          "top1": 0.1363
+        }
+      ],
+      "decodings": {
+        "greedy": {
+          "semanticStatus": "FAILED",
+          "semanticVerified": 0,
+          "semanticFailed": 13,
+          "coherentRelevant": 0,
+          "totalCases": 13,
+          "coherenceRate": 0.0,
+          "avgWords": 19.31,
+          "avgRepetitionRatio": 0.141,
+          "avgMax4gramRepeat": 0.249,
+          "avgExpectedKeywordHitRate": 0.0,
+          "avgDistractorKeywordHitRate": 0.0,
+          "avgFunctionWordRate": 0.569,
+          "avgValidWordRatio": 0.957,
+          "avgPromptWordOverlap": 0.177,
+          "avgDistinct2": 0.778,
+          "avgDistinct3": 0.859
+        },
+        "low_temp": {
+          "semanticStatus": "FAILED",
+          "semanticVerified": 0,
+          "semanticFailed": 12,
+          "coherentRelevant": 0,
+          "totalCases": 13,
+          "coherenceRate": 0.0,
+          "avgWords": 23.15,
+          "avgRepetitionRatio": 0.1,
+          "avgMax4gramRepeat": 0.087,
+          "avgExpectedKeywordHitRate": 0.006,
+          "avgDistractorKeywordHitRate": 0.0,
+          "avgFunctionWordRate": 0.643,
+          "avgValidWordRatio": 1.0,
+          "avgPromptWordOverlap": 0.195,
+          "avgDistinct2": 0.796,
+          "avgDistinct3": 0.9
+        },
+        "normal": {
+          "semanticStatus": "FAILED",
+          "semanticVerified": 0,
+          "semanticFailed": 12,
+          "coherentRelevant": 0,
+          "totalCases": 13,
+          "coherenceRate": 0.0,
+          "avgWords": 23.38,
+          "avgRepetitionRatio": 0.0,
+          "avgMax4gramRepeat": 0.05,
+          "avgExpectedKeywordHitRate": 0.005,
+          "avgDistractorKeywordHitRate": 0.0,
+          "avgFunctionWordRate": 0.584,
+          "avgValidWordRatio": 1.0,
+          "avgPromptWordOverlap": 0.129,
+          "avgDistinct2": 0.977,
+          "avgDistinct3": 1.0
+        }
+      }
+    },
+    "B_v4096_original": {
+      "experiment": "B_v4096_original",
+      "vocab": "v4096",
+      "dataset": "original",
+      "shuffle": true,
+      "params": 1573504,
+      "blocks": 2,
+      "rawTrainTokensSinglePass": 481185,
+      "windowTokenPositionsPerEpoch": 829316,
+      "uniqueEffectiveTrainTokens": 242725,
+      "uniqueTokensPerParam": 0.154,
+      "budgetTokensPerParam": 0.699,
+      "tokensPerWordTrain": 1.7330358883281713,
+      "durationSec": 73.3,
+      "optimizerSteps": 715,
+      "processedTokens": 1100000,
+      "trainLoss": 5.5926,
+      "bestValLoss": 5.5725,
+      "valCpuSampled": 5.61,
+      "valTop1": 0.1324,
+      "testNllPerToken": 5.5322,
+      "testTop1": 0.0952,
+      "testNllPerChar": 4.768,
+      "testNllPerWord": 39.2735,
+      "testTokens": 115984,
+      "milestones": [
+        {
+          "fraction": 0.25,
+          "valLoss": 6.499,
+          "top1": 0.074
+        },
+        {
+          "fraction": 0.5,
+          "valLoss": 5.993,
+          "top1": 0.1022
+        },
+        {
+          "fraction": 0.75,
+          "valLoss": 5.7571,
+          "top1": 0.1206
+        },
+        {
+          "fraction": 1,
+          "valLoss": 5.61,
+          "top1": 0.1324
+        }
+      ],
+      "decodings": {
+        "greedy": {
+          "semanticStatus": "FAILED",
+          "semanticVerified": 0,
+          "semanticFailed": 12,
+          "coherentRelevant": 0,
+          "totalCases": 13,
+          "coherenceRate": 0.0,
+          "avgWords": 29.31,
+          "avgRepetitionRatio": 0.393,
+          "avgMax4gramRepeat": 0.13,
+          "avgExpectedKeywordHitRate": 0.0,
+          "avgDistractorKeywordHitRate": 0.0,
+          "avgFunctionWordRate": 0.56,
+          "avgValidWordRatio": 1.0,
+          "avgPromptWordOverlap": 0.147,
+          "avgDistinct2": 0.525,
+          "avgDistinct3": 0.607
+        },
+        "low_temp": {
+          "semanticStatus": "FAILED",
+          "semanticVerified": 0,
+          "semanticFailed": 13,
+          "coherentRelevant": 0,
+          "totalCases": 13,
+          "coherenceRate": 0.0,
+          "avgWords": 29.46,
+          "avgRepetitionRatio": 0.232,
+          "avgMax4gramRepeat": 0.103,
+          "avgExpectedKeywordHitRate": 0.0,
+          "avgDistractorKeywordHitRate": 0.0,
+          "avgFunctionWordRate": 0.614,
+          "avgValidWordRatio": 1.0,
+          "avgPromptWordOverlap": 0.144,
+          "avgDistinct2": 0.659,
+          "avgDistinct3": 0.768
+        },
+        "normal": {
+          "semanticStatus": "FAILED",
+          "semanticVerified": 0,
+          "semanticFailed": 12,
+          "coherentRelevant": 0,
+          "totalCases": 13,
+          "coherenceRate": 0.0,
+          "avgWords": 27.77,
+          "avgRepetitionRatio": 0.003,
+          "avgMax4gramRepeat": 0.042,
+          "avgExpectedKeywordHitRate": 0.0,
+          "avgDistractorKeywordHitRate": 0.0,
+          "avgFunctionWordRate": 0.558,
+          "avgValidWordRatio": 1.0,
+          "avgPromptWordOverlap": 0.132,
+          "avgDistinct2": 0.983,
+          "avgDistinct3": 0.997
+        }
+      }
+    },
+    "C_v1664_dedup": {
+      "experiment": "C_v1664_dedup",
+      "vocab": "v1664",
+      "dataset": "dedup",
+      "shuffle": true,
+      "params": 1475712,
+      "blocks": 4,
+      "rawTrainTokensSinglePass": 299005,
+      "windowTokenPositionsPerEpoch": 539027,
+      "uniqueEffectiveTrainTokens": 299005,
+      "uniqueTokensPerParam": 0.203,
+      "budgetTokensPerParam": 0.745,
+      "tokensPerWordTrain": 2.1512625025221226,
+      "durationSec": 126.3,
+      "optimizerSteps": 656,
+      "processedTokens": 1100000,
+      "trainLoss": 5.0602,
+      "bestValLoss": 4.8197,
+      "valCpuSampled": 4.8407,
+      "valTop1": 0.1455,
+      "testNllPerToken": 4.9454,
+      "testTop1": 0.1084,
+      "testNllPerChar": 4.7521,
+      "testNllPerWord": 39.1417,
+      "testTokens": 129312,
+      "milestones": [
+        {
+          "fraction": 0.25,
+          "valLoss": 5.819,
+          "top1": 0.0706
+        },
+        {
+          "fraction": 0.5,
+          "valLoss": 5.2578,
+          "top1": 0.1145
+        },
+        {
+          "fraction": 0.75,
+          "valLoss": 4.9666,
+          "top1": 0.1385
+        },
+        {
+          "fraction": 1,
+          "valLoss": 4.8407,
+          "top1": 0.1455
+        }
+      ],
+      "decodings": {
+        "greedy": {
+          "semanticStatus": "FAILED",
+          "semanticVerified": 0,
+          "semanticFailed": 12,
+          "coherentRelevant": 0,
+          "totalCases": 13,
+          "coherenceRate": 0.0,
+          "avgWords": 23.46,
+          "avgRepetitionRatio": 0.303,
+          "avgMax4gramRepeat": 0.142,
+          "avgExpectedKeywordHitRate": 0.0,
+          "avgDistractorKeywordHitRate": 0.0,
+          "avgFunctionWordRate": 0.613,
+          "avgValidWordRatio": 0.995,
+          "avgPromptWordOverlap": 0.187,
+          "avgDistinct2": 0.607,
+          "avgDistinct3": 0.697
+        },
+        "low_temp": {
+          "semanticStatus": "FAILED",
+          "semanticVerified": 0,
+          "semanticFailed": 12,
+          "coherentRelevant": 0,
+          "totalCases": 13,
+          "coherenceRate": 0.0,
+          "avgWords": 22.46,
+          "avgRepetitionRatio": 0.159,
+          "avgMax4gramRepeat": 0.083,
+          "avgExpectedKeywordHitRate": 0.0,
+          "avgDistractorKeywordHitRate": 0.0,
+          "avgFunctionWordRate": 0.599,
+          "avgValidWordRatio": 1.0,
+          "avgPromptWordOverlap": 0.132,
+          "avgDistinct2": 0.735,
+          "avgDistinct3": 0.841
+        },
+        "normal": {
+          "semanticStatus": "FAILED",
+          "semanticVerified": 0,
+          "semanticFailed": 12,
+          "coherentRelevant": 0,
+          "totalCases": 13,
+          "coherenceRate": 0.0,
+          "avgWords": 20.46,
+          "avgRepetitionRatio": 0.0,
+          "avgMax4gramRepeat": 0.077,
+          "avgExpectedKeywordHitRate": 0.0,
+          "avgDistractorKeywordHitRate": 0.019,
+          "avgFunctionWordRate": 0.522,
+          "avgValidWordRatio": 1.0,
+          "avgPromptWordOverlap": 0.134,
+          "avgDistinct2": 0.992,
+          "avgDistinct3": 1.0
+        }
+      }
+    },
+    "D_v4096_dedup": {
+      "experiment": "D_v4096_dedup",
+      "vocab": "v4096",
+      "dataset": "dedup",
+      "shuffle": true,
+      "params": 1573504,
+      "blocks": 2,
+      "rawTrainTokensSinglePass": 242725,
+      "windowTokenPositionsPerEpoch": 427051,
+      "uniqueEffectiveTrainTokens": 242725,
+      "uniqueTokensPerParam": 0.154,
+      "budgetTokensPerParam": 0.699,
+      "tokensPerWordTrain": 1.7457051854841035,
+      "durationSec": 71.2,
+      "optimizerSteps": 688,
+      "processedTokens": 1100000,
+      "trainLoss": 5.6766,
+      "bestValLoss": 5.5279,
+      "valCpuSampled": 5.5385,
+      "valTop1": 0.1394,
+      "testNllPerToken": 5.3229,
+      "testTop1": 0.0983,
+      "testNllPerChar": 4.5877,
+      "testNllPerWord": 37.7877,
+      "testTokens": 115984,
+      "milestones": [
+        {
+          "fraction": 0.25,
+          "valLoss": 6.4621,
+          "top1": 0.0683
+        },
+        {
+          "fraction": 0.5,
+          "valLoss": 5.9747,
+          "top1": 0.1015
+        },
+        {
+          "fraction": 0.75,
+          "valLoss": 5.6939,
+          "top1": 0.1273
+        },
+        {
+          "fraction": 1,
+          "valLoss": 5.5385,
+          "top1": 0.1394
+        }
+      ],
+      "decodings": {
+        "greedy": {
+          "semanticStatus": "FAILED",
+          "semanticVerified": 0,
+          "semanticFailed": 13,
+          "coherentRelevant": 0,
+          "totalCases": 13,
+          "coherenceRate": 0.0,
+          "avgWords": 35.77,
+          "avgRepetitionRatio": 0.633,
+          "avgMax4gramRepeat": 0.242,
+          "avgExpectedKeywordHitRate": 0.0,
+          "avgDistractorKeywordHitRate": 0.0,
+          "avgFunctionWordRate": 0.63,
+          "avgValidWordRatio": 1.0,
+          "avgPromptWordOverlap": 0.172,
+          "avgDistinct2": 0.314,
+          "avgDistinct3": 0.367
+        },
+        "low_temp": {
+          "semanticStatus": "FAILED",
+          "semanticVerified": 0,
+          "semanticFailed": 13,
+          "coherentRelevant": 0,
+          "totalCases": 13,
+          "coherenceRate": 0.0,
+          "avgWords": 32.77,
+          "avgRepetitionRatio": 0.495,
+          "avgMax4gramRepeat": 0.212,
+          "avgExpectedKeywordHitRate": 0.0,
+          "avgDistractorKeywordHitRate": 0.0,
+          "avgFunctionWordRate": 0.61,
+          "avgValidWordRatio": 1.0,
+          "avgPromptWordOverlap": 0.171,
+          "avgDistinct2": 0.418,
+          "avgDistinct3": 0.505
+        },
+        "normal": {
+          "semanticStatus": "FAILED",
+          "semanticVerified": 0,
+          "semanticFailed": 12,
+          "coherentRelevant": 0,
+          "totalCases": 13,
+          "coherenceRate": 0.0,
+          "avgWords": 27.92,
+          "avgRepetitionRatio": 0.0,
+          "avgMax4gramRepeat": 0.042,
+          "avgExpectedKeywordHitRate": 0.0,
+          "avgDistractorKeywordHitRate": 0.026,
+          "avgFunctionWordRate": 0.574,
+          "avgValidWordRatio": 1.0,
+          "avgPromptWordOverlap": 0.159,
+          "avgDistinct2": 0.97,
+          "avgDistinct3": 1.0
+        }
+      }
+    },
+    "E_v1664_blocks2_small": {
+      "experiment": "E_v1664_blocks2_small",
+      "vocab": "v1664",
+      "dataset": "original",
+      "shuffle": true,
+      "params": 950912,
+      "blocks": 2,
+      "rawTrainTokensSinglePass": 590385,
+      "windowTokenPositionsPerEpoch": 1045436,
+      "uniqueEffectiveTrainTokens": 299005,
+      "uniqueTokensPerParam": 0.314,
+      "budgetTokensPerParam": 1.157,
+      "tokensPerWordTrain": 2.1272227155573846,
+      "durationSec": 174.1,
+      "optimizerSteps": 679,
+      "processedTokens": 1100000,
+      "trainLoss": 4.8709,
+      "bestValLoss": 4.9264,
+      "valCpuSampled": 4.949,
+      "valTop1": 0.1349,
+      "testNllPerToken": 5.2852,
+      "testTop1": 0.0985,
+      "testNllPerChar": 5.0786,
+      "testNllPerWord": 41.8311,
+      "testTokens": 129312,
+      "milestones": [
+        {
+          "fraction": 0.25,
+          "valLoss": 5.7589,
+          "top1": 0.0786
+        },
+        {
+          "fraction": 0.5,
+          "valLoss": 5.284,
+          "top1": 0.111
+        },
+        {
+          "fraction": 0.75,
+          "valLoss": 5.0149,
+          "top1": 0.1267
+        },
+        {
+          "fraction": 1,
+          "valLoss": 4.949,
+          "top1": 0.1349
+        }
+      ],
+      "decodings": {
+        "greedy": {
+          "semanticStatus": "FAILED",
+          "semanticVerified": 0,
+          "semanticFailed": 12,
+          "coherentRelevant": 0,
+          "totalCases": 13,
+          "coherenceRate": 0.0,
+          "avgWords": 23.54,
+          "avgRepetitionRatio": 0.337,
+          "avgMax4gramRepeat": 0.133,
+          "avgExpectedKeywordHitRate": 0.0,
+          "avgDistractorKeywordHitRate": 0.0,
+          "avgFunctionWordRate": 0.557,
+          "avgValidWordRatio": 0.994,
+          "avgPromptWordOverlap": 0.178,
+          "avgDistinct2": 0.596,
+          "avgDistinct3": 0.663
+        },
+        "low_temp": {
+          "semanticStatus": "FAILED",
+          "semanticVerified": 0,
+          "semanticFailed": 12,
+          "coherentRelevant": 0,
+          "totalCases": 13,
+          "coherenceRate": 0.0,
+          "avgWords": 23.38,
+          "avgRepetitionRatio": 0.2,
+          "avgMax4gramRepeat": 0.092,
+          "avgExpectedKeywordHitRate": 0.0,
+          "avgDistractorKeywordHitRate": 0.0,
+          "avgFunctionWordRate": 0.517,
+          "avgValidWordRatio": 0.974,
+          "avgPromptWordOverlap": 0.186,
+          "avgDistinct2": 0.734,
+          "avgDistinct3": 0.8
+        },
+        "normal": {
+          "semanticStatus": "FAILED",
+          "semanticVerified": 0,
+          "semanticFailed": 12,
+          "coherentRelevant": 0,
+          "totalCases": 13,
+          "coherenceRate": 0.0,
+          "avgWords": 25.0,
+          "avgRepetitionRatio": 0.003,
+          "avgMax4gramRepeat": 0.047,
+          "avgExpectedKeywordHitRate": 0.0,
+          "avgDistractorKeywordHitRate": 0.0,
+          "avgFunctionWordRate": 0.591,
+          "avgValidWordRatio": 1.0,
+          "avgPromptWordOverlap": 0.171,
+          "avgDistinct2": 0.98,
+          "avgDistinct3": 0.997
+        }
+      }
+    },
+    "E_v1664_blocks6_large": {
+      "experiment": "E_v1664_blocks6_large",
+      "vocab": "v1664",
+      "dataset": "original",
+      "shuffle": true,
+      "params": 2000512,
+      "blocks": 6,
+      "rawTrainTokensSinglePass": 590385,
+      "windowTokenPositionsPerEpoch": 1045436,
+      "uniqueEffectiveTrainTokens": 299005,
+      "uniqueTokensPerParam": 0.149,
+      "budgetTokensPerParam": 0.55,
+      "tokensPerWordTrain": 2.1272227155573846,
+      "durationSec": 264.0,
+      "optimizerSteps": 679,
+      "processedTokens": 1100000,
+      "trainLoss": 4.9073,
+      "bestValLoss": 4.9107,
+      "valCpuSampled": 4.9257,
+      "valTop1": 0.1411,
+      "testNllPerToken": 5.3155,
+      "testTop1": 0.0998,
+      "testNllPerChar": 5.1077,
+      "testNllPerWord": 42.0709,
+      "testTokens": 129312,
+      "milestones": [
+        {
+          "fraction": 0.25,
+          "valLoss": 5.8524,
+          "top1": 0.071
+        },
+        {
+          "fraction": 0.5,
+          "valLoss": 5.3292,
+          "top1": 0.1038
+        },
+        {
+          "fraction": 0.75,
+          "valLoss": 5.0105,
+          "top1": 0.1268
+        },
+        {
+          "fraction": 1,
+          "valLoss": 4.9257,
+          "top1": 0.1411
+        }
+      ],
+      "decodings": {
+        "greedy": {
+          "semanticStatus": "FAILED",
+          "semanticVerified": 0,
+          "semanticFailed": 12,
+          "coherentRelevant": 0,
+          "totalCases": 13,
+          "coherenceRate": 0.0,
+          "avgWords": 25.54,
+          "avgRepetitionRatio": 0.265,
+          "avgMax4gramRepeat": 0.107,
+          "avgExpectedKeywordHitRate": 0.0,
+          "avgDistractorKeywordHitRate": 0.0,
+          "avgFunctionWordRate": 0.636,
+          "avgValidWordRatio": 0.997,
+          "avgPromptWordOverlap": 0.164,
+          "avgDistinct2": 0.645,
+          "avgDistinct3": 0.735
+        },
+        "low_temp": {
+          "semanticStatus": "FAILED",
+          "semanticVerified": 0,
+          "semanticFailed": 12,
+          "coherentRelevant": 0,
+          "totalCases": 13,
+          "coherenceRate": 0.0,
+          "avgWords": 27.38,
+          "avgRepetitionRatio": 0.142,
+          "avgMax4gramRepeat": 0.069,
+          "avgExpectedKeywordHitRate": 0.0,
+          "avgDistractorKeywordHitRate": 0.0,
+          "avgFunctionWordRate": 0.624,
+          "avgValidWordRatio": 1.0,
+          "avgPromptWordOverlap": 0.177,
+          "avgDistinct2": 0.737,
+          "avgDistinct3": 0.858
+        },
+        "normal": {
+          "semanticStatus": "FAILED",
+          "semanticVerified": 0,
+          "semanticFailed": 12,
+          "coherentRelevant": 0,
+          "totalCases": 13,
+          "coherenceRate": 0.0,
+          "avgWords": 20.38,
+          "avgRepetitionRatio": 0.0,
+          "avgMax4gramRepeat": 0.063,
+          "avgExpectedKeywordHitRate": 0.0,
+          "avgDistractorKeywordHitRate": 0.0,
+          "avgFunctionWordRate": 0.566,
+          "avgValidWordRatio": 1.0,
+          "avgPromptWordOverlap": 0.131,
+          "avgDistinct2": 0.986,
+          "avgDistinct3": 1.0
+        }
+      }
+    }
+  },
+  "heldOutExamples": {
+    "A0_baseline_unshuffled": {
+      "qa_cooking": {
+        "greedy": "The you have a che of the che of the che of the che of the che of the che of the che of the che of the che of",
+        "low_temp": "The you have athing to the cheases of the muse of the best to the cheases of the pa of the muse of the pay and",
+        "normal": "The is a chailer dells?\n\n### assistant:\nPuntween this takely the chor of each trave a process custs that you to the different d"
+      },
+      "qa_programming": {
+        "greedy": "Theeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "low_temp": "Theeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "normal": "The of a chicks is to a signation to an chival or choy how a time to help if you will betion and the ruring the dy of the"
+      },
+      "qa_math": {
+        "greedy": "The you have a che you have a che of the che of the che of the che of the che of the che of the che of the che",
+        "low_temp": "The you to the che of the pips of the music to the best to the che of the che of the che of the che of the che",
+        "normal": "The you a vonsmve to a best to the chy in the point of those nots of the person would beic a dusts to the bops and bet"
+      },
+      "qa_fact": {
+        "greedy": "Thails of the che of the che of the che of the che of the che of the che of the che of the che of the che of",
+        "low_temp": "Thails of the powerys of the che of the cheases of the cheases of the pa of the music.",
+        "normal": "Tha to a tranks that are a computerying and have the person are several power cares, to make a dues of the bopohed and"
+      },
+      "compositional_bias_variance_diffusion": {
+        "greedy": "Theeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "low_temp": "Theeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "normal": "The and a senedic can to take a chy and chitation that it's also diving that there you if the buses and the bongs of the"
+      },
+      "continuation_sentence_0dcc4981": {
+        "greedy": "is a che of the che of the che of the che of the che of the che of the che of the che of the che of the che",
+        "low_temp": "is a che of the che of the same of the che of the best to the che of the che of the che of the che of the che",
+        "normal": ".\n\n### user:\nThein?\n\n### assistant:\nThird mes of the Cuting that would keep how a litly like the person the dueing the rociss to har"
+      }
+    },
+    "A_v1664_original": {
+      "qa_cooking": {
+        "greedy": "Here is a fewayer of the pickled peppers, the pickledgength, the pickledgence of the pickledgeng",
+        "low_temp": "Here is avinfeat's affect the pickledgength. This is a feed by the pickledgengtheat. There are",
+        "normal": "You can use a lineyrenchiosing you are essentially onlines. I can use it noting that the pickled Pet is a piece of"
+      },
+      "qa_programming": {
+        "greedy": "Here is a pickled \"Sublication\".\" is a feeling that the Earth is a feeling of the Earth. There are the Earth is a feed",
+        "low_temp": "Here is a pickled \"Sube\".\" is a feeling that you have a feed by the Earth is a pickled \"Sublication\".\"",
+        "normal": "Toa injury.\n\nThe Gools of the rands of the distance form of the Rublication of the during the Chips and the Earth is"
+      },
+      "qa_math": {
+        "greedy": "You're a feeling that is affect the Earth is affect the Earth is affect the Earth is affected by the Earth is affect the Earth is affect the Earth is",
+        "low_temp": "You're noting to the Earth's important total the Earth. There are someone with the Earth is affect the Earth is airmeatformed by the Earth is not",
+        "normal": "Thgar: Pragarget, there are due to make the world or guident. It does not work. I do to airations of a music"
+      },
+      "qa_fact": {
+        "greedy": "Here's a pickled Pragtheeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "low_temp": "Here is a pickled \"Sub\".\".\". I can help you explain to a pickled \"Sublic\".\".\"?\n\n### assistant:\nYou are a p",
+        "normal": "Tht's! I create a form of a bit of the stilling of plic from a long value. You can you know in a story.. \n-"
+      },
+      "compositional_bias_variance_diffusion": {
+        "greedy": "Here's a pickled Pragaleeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "low_temp": "Here's a cell of the Earth is a bit of the Earth. There are someonengthe in the Earth is a feed by the Earth. There are a",
+        "normal": "You can also a linetilly. What's the Chips that metaltheats on how you make a pickled Mincludeeeats"
+      },
+      "continuation_sentence_0dcc4981": {
+        "greedy": "is noting total. There are the Earth is a feway. There are the Earth is a feed by the Earth is affect the Earth is not between",
+        "low_temp": "is a person. There are noting a person of the Earth. There are the Earth is a feed by the Earth is a feed by the Earth is aircording",
+        "normal": "'s a unit of your planetation and experience the movature of the formation. Forly noting that this is one of the fly bas as the ridance."
+      }
+    },
+    "B_v4096_original": {
+      "qa_cooking": {
+        "greedy": "Yes, is a ratwork of the most important to the most important to the most important to the most important to the most important to better to better to better to",
+        "low_temp": "Yes, and the most important to the world of the same of the most important to the world and the same of the most popular processing of the most popular processing of the most important to the most",
+        "normal": "Yes,, \"--lifallow\" (GGI/wallowiute in a specific factors or been no longer, and how to the Light and the product?\n\n### assistant:\n"
+      },
+      "qa_programming": {
+        "greedy": "Yes, is a list of the following command \"p\" is a list of the following command:\n''' \"p\" is a list of the command:\n``` \n```     ",
+        "low_temp": "Yes,, I am a lot of the following command:\n```                            ",
+        "normal": "Yes,, from a new longer rossenty process to the main term that will think if the following command \"stabeck\" is a product manager community and between"
+      },
+      "qa_math": {
+        "greedy": "Yes, is a newly to be a newly to be a good source of a good source of a good source of consciousness. The idea of consciousness. The idea of consciousness is a new lang",
+        "low_temp": "Yes, the most important to be a great way to create a good source of the most popular process of the most important to be used to be a newly to be used to be a newly and",
+        "normal": "Yes,: GDoely the two of these object and the Light and adopment. However, the world to create your own words,s and they can be conscious with the Le of the"
+      },
+      "qa_fact": {
+        "greedy": "Yes, is a routesion of the most important topics of the world and the world and the most important to the most important to better to better to better to be",
+        "low_temp": "Yes, of the most important topics of the world and the most important to better to better to better to better to better to better to bett",
+        "normal": "Yes,, or a brience of a variety of all mightning of randers. It is a common certains. The Bosslfranded millal"
+      },
+      "compositional_bias_variance_diffusion": {
+        "greedy": "Yes, and the following command is a lot of the following command:\n''' command:\n''' command the following command:\n''' command the following command:\n''' command the following command:\n'''",
+        "low_temp": "Yes, and the most important topics of the world. The most important to the most popular process of the following command:\n``` \n\nThe Earth is a list of the most popular process of the following command",
+        "normal": "Yes,, it to the exact world when it is clace the most important environment and how to note that the main most popular sizes can be used in the word. However, it is a few system"
+      },
+      "continuation_sentence_0dcc4981": {
+        "greedy": "is a lot of the following command:\n```                               ",
+        "low_temp": "is a lot of the same word, and the same network of the following command:\n''' Using the same of the most important to the most important topics of the most important to",
+        "normal": "is a team to the lateamager?\n\n### assistant:\nThe most importantection of the ISO program you can provide anyone 9-1 more important to use a new source of the Earth in the"
+      }
+    },
+    "C_v1664_dedup": {
+      "qa_cooking": {
+        "greedy": "Here are someonents of the world issuesed to make a fastical to the world, and the world, and the world, and the world, and the world",
+        "low_temp": "Here are some others of the world issuesed to make a fasticalth of the world, and the world iss to make a case of the world, and the",
+        "normal": "3. Trek is important to get your essentially futter to improve this steps:\n\nIO are many- Bo you would ver the worldrde of the"
+      },
+      "qa_programming": {
+        "greedy": "PUsitesites and a frame of the pickersionalaxy on the picker's important to the picker's important to the pick",
+        "low_temp": "PUs a pickme of the world, the picker's important to the world, and the world and the world.",
+        "normal": "Yeamnkrame in a plane crited?\n\n### assistant:\nThe transportly, but the Per Please me know to a string to the world. To is a"
+      },
+      "qa_math": {
+        "greedy": "Here are someonenginyls of the world, the picks of the pickled the world, and the world, and the world, and the pickled of",
+        "low_temp": "Here are someonents of the picks of the picks of the world, the future of the world, the Earth issue to the pickled of",
+        "normal": "2. \n-29237, 2020242579, 2,737957.0201282016,"
+      },
+      "qa_fact": {
+        "greedy": "PUthearrameeeeeeee and a planeatic in the picks of the pickers and the pickerviceal f",
+        "low_temp": "To is a case are some of the pickers of the world issues?\n\n### assistant:\nThere are someone of the Earth iss to the world of the world and the Earth iss",
+        "normal": "Yeam: The power's after the Cal in Aquivities meaning the My of these creatures to use the mination of the frin"
+      },
+      "compositional_bias_variance_diffusion": {
+        "greedy": "PUspringal: After the pickicananan's important to the world, and the world, and the world, and the world, and the world,",
+        "low_temp": "PUsmees: This can be a few of the world: This can be a case, you can be a futear in the world.",
+        "normal": "You is the critishic of Gugging the chain of care of Europe?\n\n### assistant:\nPUse are not goes to endy a planets to do the"
+      },
+      "continuation_sentence_0dcc4981": {
+        "greedy": "issuesed to the world issue to the world, and the world issue to the world, and the world, and the world.",
+        "low_temp": "issues to the world, and the picker's important to the world, and make the pick of the world, and the pick of the picker's important to the",
+        "normal": "issued to seemed on the idents of the Malance from animal and securvement. Tre are the mass of the paster"
+      }
+    },
+    "D_v4096_dedup": {
+      "qa_cooking": {
+        "greedy": "Yes, the Blay of the importance of the importance of the density of the importance of the density of the range of the range of the rang",
+        "low_temp": "Yes, the Blayage of the transity of the checkransity and the checkransity of the density and the chan",
+        "normal": "Yes, a measurehly supports for Measure in the way to give the shape is generally had a great way for those of time. Aquadannsesion of the fl"
+      },
+      "qa_programming": {
+        "greedy": "Yes, the following command?\n\n### assistant:\nYes, the volume of the volume of the volume of the volume of the volume of the volume of the volume of the volume of the volume of the volume of the volume of",
+        "low_temp": "Yes, the volume of a simple file of the data.\n\n### assistant:\nYes, the volume of the volume of the volume of the volume of the volume of the volume of the volume of the volume of the volume of",
+        "normal": "Yes, a few pandas\n2. Loteck the gameion of the guitars for a new specific guitarage a gal of a lightwls and"
+      },
+      "qa_math": {
+        "greedy": "Yes, the volume of the volume of the volume of the volume of the volume of the volume of the volume of the volume of the volume of the volume of the volume of the volume of the volume of",
+        "low_temp": "Yes, the volume of the volume of the volume of the volume of the volume of the volume of the volume of the volume of the volume of the volume of the volume of the volume of the volume of",
+        "normal": "Yes, a single pandaspose the user response of the main value of the guitars for a good method is known as the data. The result of the volume of the data is a"
+      },
+      "qa_fact": {
+        "greedy": "Yes, the first of the first of the volume of the volume of the volume of the volume of the volume of the volume of the volume of the volume of the volume of the volume of the volume of",
+        "low_temp": "Yes, the first of the importance of the volume of the volume of the volume of the volume of the volume of the volume of the volume of the volume of the volume of the volume of the volume of",
+        "normal": "Yes,hter, and then the life of a variety of the state of their ownques from these key to began to be able to the context of the specific methods and the most context."
+      },
+      "compositional_bias_variance_diffusion": {
+        "greedy": "Yes, the following?\n\n### assistant:\nYes, there are some of the importance of the importance of the importance of the volume of the volume of the volume of the volume of the volume of the volume of the volume of",
+        "low_temp": "Yes, the following?\n\n### assistant:\nYes, the importance of the importance of the first the importance of the volume of the volume of the volume of the volume of the volume of the volume of the volume of the volume",
+        "normal": "Yes,long? I suggests are at a small of the model is not on your eyes?\n\n### assistant:\nOhain of impmes can be be used to your own models and styles and"
+      },
+      "continuation_sentence_0dcc4981": {
+        "greedy": "is a good important to the following command of the volume of the volume of the volume of the volume of the volume of the volume of the volume of the volume of the volume of the volume of the",
+        "low_temp": "is a good important to the game?\n\n### assistant:\nYes, the following command is a way that the volume of the volume of the volume of the volume of the volume of the volume of the volume of the volume",
+        "normal": "can be used to the results of this type of different iceence of the volume of your device, with a measured from their own training, and using the result and demust. Apple"
+      }
+    }
+  },
+  "heldOutEvaluation": {
+    "suitePath": "/tmp/opencode/forge-controlled-nl-20261222/datasets/eval_suite.json",
+    "suiteSha256": "eb6ab878719311d19f4b5c467c11b925f1a82e964fd89b23e6c89cbd7e3a9f0c",
+    "cases": 13,
+    "categories": [
+      "1 Natural sentence continuation",
+      "2 Paragraph continuation",
+      "3 Topic preservation",
+      "4 Contextual relevance",
+      "5 Grammar and sentence structure",
+      "6 Coherent multi-sentence generation",
+      "7 Similar-topic discrimination via expected/distractor keywords",
+      "8 Relationship and fact consistency",
+      "9 Generalization to unseen combinations of familiar concepts",
+      "10 Repetition/degeneration resistance",
+      "text length and multiple-topic variation"
+    ],
+    "decodings": {
+      "greedy": "temperature=0.0 topP=1.0 topK=0 repeatPenalty=1.0 seed=42",
+      "low_temp": "temperature=0.2 topP=0.9 topK=40 repeatPenalty=1.0 seed=42",
+      "normal": "temperature=0.8 topP=0.95 topK=50 repeatPenalty=1.0 seed=42"
+    },
+    "heldOutNllDocs": 60,
+    "heldOutNllSource": "exp200_original_test.jsonl (root-disjoint test partition; 346 roots)"
+  },
+  "semanticEvaluation": {
+    "productionEvaluator": "SemanticQualityEvaluator v2.1",
+    "allModelsAllDecodingsSemanticStatus": "FAILED",
+    "allModelsAllDecodingsSemanticVerified": 0,
+    "allModelsAllDecodingsStrictCoherentRelevant": 0,
+    "note": "Per-token/char/word NLL improved with shuffle/dedup/tokenizer, but topic keyword hit rates ~0, reference content/bigram overlap below thresholds, and outputs are mostly pseudo-words/repetitive or generic fluent-looking templates unrelated to prompt/reference."
+  },
+  "cpuGpuParity": {
+    "forwardParityTest": "GpuAdapterCpuParityTest PASS",
+    "schedulerParityTest": "CpuGpuSchedulerParityTest PASS",
+    "cpuRefinementAUTOAlignment": "LLMDarwinEngine.configureCpuRefinementTraining added and tested (AUTO LR + shared early-stopping/adaptive controller); explicit presets keep fixed path",
+    "clipMetadata": "CandidateConfig clipFactor normalized to1.0 matching GpuTrainingAdapter maxGradNorm=1.0"
+  },
+  "checkpointExportVerification": {
+    "E_v1664_blocks6_large": {
+      "tokenizerVocabSize": 1664,
+      "checkpointVocabSize": 1664,
+      "artifactEqualsCheckpointBestMaxAbsDiff": 0,
+      "artifactEqualsCheckpointCurrentMaxAbsDiff": 0,
+      "ggufPath": "/tmp/opencode/forge-controlled-nl-20261222/runs/E_v1664_blocks6_large/gguf_export/exports/ollama/evo.gguf",
+      "modelVocabSize": 1664,
+      "artifactVocabSize": 1664,
+      "ggufBytes": 8041568,
+      "artifactVocabEqualsTokenizer": true,
+      "ggufExportOk": true,
+      "checkpointVocabEqualsTokenizer": true,
+      "checkpointBestLength": 2000512
+    },
+    "D_v4096_dedup": {
+      "tokenizerVocabSize": 4096,
+      "checkpointVocabSize": 4096,
+      "artifactEqualsCheckpointBestMaxAbsDiff": 0,
+      "artifactEqualsCheckpointCurrentMaxAbsDiff": 0,
+      "ggufPath": "/tmp/opencode/forge-controlled-nl-20261222/runs/D_v4096_dedup/gguf_export/exports/ollama/evo.gguf",
+      "modelVocabSize": 4096,
+      "artifactVocabSize": 4096,
+      "ggufBytes": 6387840,
+      "artifactVocabEqualsTokenizer": true,
+      "ggufExportOk": true,
+      "checkpointVocabEqualsTokenizer": true,
+      "checkpointBestLength": 1573504
+    },
+    "E_v1664_blocks2_small": {
+      "tokenizerVocabSize": 1664,
+      "checkpointVocabSize": 1664,
+      "artifactEqualsCheckpointBestMaxAbsDiff": 0,
+      "artifactEqualsCheckpointCurrentMaxAbsDiff": 0,
+      "ggufPath": "/tmp/opencode/forge-controlled-nl-20261222/runs/E_v1664_blocks2_small/gguf_export/exports/ollama/evo.gguf",
+      "modelVocabSize": 1664,
+      "artifactVocabSize": 1664,
+      "ggufBytes": 3841056,
+      "artifactVocabEqualsTokenizer": true,
+      "ggufExportOk": true,
+      "checkpointVocabEqualsTokenizer": true,
+      "checkpointBestLength": 950912
+    },
+    "A_v1664_original": {
+      "tokenizerVocabSize": 1664,
+      "checkpointVocabSize": 1664,
+      "artifactEqualsCheckpointBestMaxAbsDiff": 0,
+      "artifactEqualsCheckpointCurrentMaxAbsDiff": 0,
+      "ggufPath": "/tmp/opencode/forge-controlled-nl-20261222/runs/A_v1664_original/gguf_export/exports/ollama/evo.gguf",
+      "modelVocabSize": 1664,
+      "artifactVocabSize": 1664,
+      "ggufBytes": 5941312,
+      "artifactVocabEqualsTokenizer": true,
+      "ggufExportOk": true,
+      "checkpointVocabEqualsTokenizer": true,
+      "checkpointBestLength": 1475712
+    },
+    "A0_baseline_unshuffled": {
+      "tokenizerVocabSize": 1664,
+      "checkpointVocabSize": 1664,
+      "artifactEqualsCheckpointBestMaxAbsDiff": 0,
+      "artifactEqualsCheckpointCurrentMaxAbsDiff": 0,
+      "ggufPath": "/tmp/opencode/forge-controlled-nl-20261222/runs/A0_baseline_unshuffled/gguf_export/exports/ollama/evo.gguf",
+      "modelVocabSize": 1664,
+      "artifactVocabSize": 1664,
+      "ggufBytes": 5941312,
+      "artifactVocabEqualsTokenizer": true,
+      "ggufExportOk": true,
+      "checkpointVocabEqualsTokenizer": true,
+      "checkpointBestLength": 1475712
+    },
+    "C_v1664_dedup": {
+      "tokenizerVocabSize": 1664,
+      "checkpointVocabSize": 1664,
+      "artifactEqualsCheckpointBestMaxAbsDiff": 0,
+      "artifactEqualsCheckpointCurrentMaxAbsDiff": 0,
+      "ggufPath": "/tmp/opencode/forge-controlled-nl-20261222/runs/C_v1664_dedup/gguf_export/exports/ollama/evo.gguf",
+      "modelVocabSize": 1664,
+      "artifactVocabSize": 1664,
+      "ggufBytes": 5941312,
+      "artifactVocabEqualsTokenizer": true,
+      "ggufExportOk": true,
+      "checkpointVocabEqualsTokenizer": true,
+      "checkpointBestLength": 1475712
+    },
+    "B_v4096_original": {
+      "tokenizerVocabSize": 4096,
+      "checkpointVocabSize": 4096,
+      "artifactEqualsCheckpointBestMaxAbsDiff": 0,
+      "artifactEqualsCheckpointCurrentMaxAbsDiff": 0,
+      "ggufPath": "/tmp/opencode/forge-controlled-nl-20261222/runs/B_v4096_original/gguf_export/exports/ollama/evo.gguf",
+      "modelVocabSize": 4096,
+      "artifactVocabSize": 4096,
+      "ggufBytes": 6387840,
+      "artifactVocabEqualsTokenizer": true,
+      "ggufExportOk": true,
+      "checkpointVocabEqualsTokenizer": true,
+      "checkpointBestLength": 1573504
+    }
+  },
+  "defectsDiscoveredAndCorrected": [
+    {
+      "id": "D1",
+      "file": "eu.kalafatic.evolution.forge.trainer/src/eu/kalafatic/evolution/forge/trainer/api/TrainingCheckpoint.java",
+      "defect": "saveAtomic(Path) in-memory best-validation weights path wrote an extra length prefix (writeFloatSlice after explicit writeInt)",
+      "fix": "use writeRawFloatSlice for the already-length-prefixed best array",
+      "regressionTest": "TrainingCheckpointControllerStateTest.testBestValidationWeightsRoundTripThroughInMemorySaveAtomic"
+    },
+    {
+      "id": "D2",
+      "file": "eu.kalafatic.evolution.forge.controller/src/eu/kalafatic/evolution/forge/controller/service/impl/CandidateConfig.java",
+      "defect": "candidate signature/rationale clipFactor=4.0 not applied; GpuTrainingAdapter always uses maxGradNorm=1.0",
+      "fix": "generate clipFactor=1.0 matching applied policy",
+      "regressionTest": "ForgeStreamingLearningRemediationTest.candidateClipMetadataMatchesAppliedGradientNormAndCpuRefinementParityHelper"
+    },
+    {
+      "id": "D3",
+      "file": "eu.kalafatic.evolution.controller/src/eu/kalafatic/evolution/controller/orchestration/selfdev/LLMDarwinEngine.java",
+      "defect": "CPU final refinement did not apply AUTO LR or enable shared early-stopping/adaptive controller unlike GPU path",
+      "fix": "configureCpuRefinementTraining helper called in CPU refinement; AUTO gets suggestLearningRate(refineParamCount)+earlyStoppingEnabled(true); presets fixed",
+      "regressionTest": "ForgeStreamingLearningRemediationTest.candidateClipMetadataMatchesAppliedGradientNormAndCpuRefinementParityHelper"
+    },
+    {
+      "id": "D4",
+      "file": "prior task EvoLlmTrainer/GpuTrainingAdapter/LLMDarwinEngine/StreamingShuffle",
+      "defect": "streaming best-checkpoint and unshuffled root-grouped streaming (prior remediation)",
+      "fix": "verified present; shuffle broad real-path measurements in this task"
+    },
+    {
+      "id": "D5",
+      "file": "AutoSizingService / LLMDarwinEngine profiling",
+      "defect": "capacity-first MIN_TOKENS_PER_PARAM=0.5 selects too-large models and ignores tokenizer fragmentation/root diversity",
+      "fix": "NOT_CHANGED; no arbitrary limit introduced; redesign with controlled evidence required",
+      "status": "OPEN"
+    }
+  ],
+  "limitations": [
+    "Bounded experiment used 200 train roots/50 val roots and 1,100,000 token budget with 1 epoch and 4 milestone validation points; not full production training scale",
+    "Parameter matching required depth adjustment (blocks4 vs2) due tokenizer embedding/output size difference of 6.2%",
+    "Per-run GPU utilization/VRAM sampling was not captured during training; configurations ~1-2M params and production memory estimates ~390-490MB fit comfortably in 14.5GB free; durations recorded",
+    "Milestone CPU validation uses 128 evenly-strided windows; per-epoch device validation uses all validation windows",
+    "GGUF export verified file creation from same artifact/tokenizer, but GGUF runtime inference in Ollama was not executed",
+    "Unique effective token estimate uses root-aware deduplicated complete-branch raw token count; it is a lower-bound proxy for unique content",
+    "AUTO sizing defect remains unresolved by design; no arbitrary fixed threshold or tier introduced",
+    "All outputs fail semantic/coherence; model quality cannot be claimed for production"
+  ],
+  "finalVerdict": {
+    "implementation": "COMPLETE for confirmed defects; AUTO sizing redesign open",
+    "testVerification": "PASS (42/42 + 54/54 + 5/5 targeted/non-overlapping test executions; Tycho BUILD SUCCESS)",
+    "controlledTraining": "COMPLETED (7 GPU runs: A0,A,B,C,D plus capacity probes E small/large)",
+    "naturalLanguageQuality": "FAILED (0/13 production semantic verified; 0/13 strict coherent-relevant for every model/decoding)",
+    "generalization": "FAILED (held-out root-independent prompts; no relevant topic overlap; outputs repetitive/pseudo-word/template text)",
+    "productionReadiness": "NOT_READY / NOT_VERIFIED",
+    "ultimateAnswer": "The remediated pipeline measurably improves training/validation and held-out NLL (shuffle is the largest effect; dedup modest; larger vocab improves per-char/word NLL), but it still only optimizes loss: all models produce incoherent, repetitive, topic-irrelevant text and fail held-out generation/generalization. Do not publish."
+  }
+}

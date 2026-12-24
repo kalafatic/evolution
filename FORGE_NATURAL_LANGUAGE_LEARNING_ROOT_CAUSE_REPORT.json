@@ -1,0 +1,517 @@
+{
+  "reportId": "FORGE_NATURAL_LANGUAGE_LEARNING_ROOT_CAUSE",
+  "date": "2026-12-22",
+  "repository": "/home/petr/git/evolution-221126",
+  "runtime": {
+    "java": "OpenJDK 25.0.5.1",
+    "architecture": "Eclipse RCP / Equinox / OSGi / Tycho / EMF / SWT",
+    "gpu": "NVIDIA GeForce RTX 5070 Ti (CUDA)"
+  },
+  "status": {
+    "rootCause": "ROOT_CAUSE_IDENTIFIED",
+    "originalModelQuality": "FAILED",
+    "remediation": "IMPLEMENTED",
+    "remediationVerification": "VERIFIED",
+    "remediatedModelQuality": "NOT_VERIFIED",
+    "originalArtifactsModified": false,
+    "originalModelReregistered": false,
+    "gitOperations": "NONE",
+    "longProductionTrainingRun": false
+  },
+  "experiment": {
+    "experimentId": "8021120e-9e9b-47c4-95dc-b81c3dbc7108",
+    "sessionId": "20261222-1013_task",
+    "modelName": "evo-aaa-v1664-e512-l3-h8-22122026-102451",
+    "datasetFingerprint": "sha256:75aeb3cce807c3543408ea3381a6a7745fbe2b0d9128881bcf34da3c2cb3f652",
+    "state": "COMPLETED",
+    "publicationState": "NOT_PUBLISHED",
+    "finalQualityGateResult": "FAILED",
+    "winnerCandidate": "v1664-d512-l3-h8-sl2048-ep11-lr0.000500-b8-acc4-wd0.01000-clip4.00",
+    "candidateIds": [
+      "v1664-d512-l4-h8-sl2048-ep11-lr0.000500-b8-acc4-wd0.01000-clip4.00",
+      "v1664-d512-l4-h8-sl2048-ep11-lr0.000250-b8-acc4-wd0.01000-clip4.00",
+      "v1664-d512-l3-h8-sl2048-ep11-lr0.000500-b8-acc4-wd0.01000-clip4.00",
+      "v1664-d512-l3-h8-sl2048-ep11-lr0.000250-b8-acc4-wd0.01000-clip4.00"
+    ],
+    "baseAutoConfiguration": {
+      "algorithmVersion": "auto-sizing-v3",
+      "vocabSize": 1664,
+      "dModel": 512,
+      "numHeads": 8,
+      "numBlocks": 4,
+      "dff": 2048,
+      "maxSeqLen": 2048,
+      "epochs": 11,
+      "learningRate": 0.0005000000237487257,
+      "batchSize": 8,
+      "accumulationSteps": 4,
+      "paramCount": 18485760,
+      "effectiveTokens": 10787331,
+      "tokensPerParam": 0.6,
+      "rationale": "effectiveTokens=10787331 params=18485760 tokens/param=0.6 batch=8 acc=4 vramBase=2053728256 vramRequiredWithMargin=2464473907 [cfg=v1664-d512-l4-h8-sl2048-p18485760-seed42]"
+    },
+    "exportedConfig": {
+      "architecture_family": "evo_llm",
+      "vocab_size": 1664,
+      "d_model": 512,
+      "num_heads": 8,
+      "num_blocks": 3,
+      "dff": 2048,
+      "max_seq_len": 2048,
+      "positional_encoding": "rope",
+      "norm_type": "rms_norm",
+      "activation_type": "swiglu",
+      "parameterCount": 14290432
+    },
+    "tokenizerTraining": {
+      "tokenizerSampleChars": 4968900,
+      "bpeSamplingBudgetChars": 1000000,
+      "bpeSampledChars": 1000072,
+      "bpeSampleRegions": 8,
+      "vocabSize": 1664,
+      "realVocabSize": 1664,
+      "paddingTokens": 0
+    },
+    "finalRefinement": {
+      "device": "CUDA",
+      "seqLen": 2048,
+      "epochs": 11,
+      "microBatchSize": 2,
+      "accumulationSteps": 4,
+      "effectiveBatchSize": 8,
+      "executedOptimizerSteps": 30206,
+      "processedTrainingTokens": 136164479,
+      "refinementDurationMs": 18040144,
+      "trainLosses": [
+        3.943568046415631,
+        3.242630307997022,
+        2.812648040618236,
+        2.5481142143199493,
+        2.349240466542056,
+        2.1841316633265455,
+        2.0354929280628995,
+        1.9070687100470058,
+        1.7986601191982754,
+        1.704338473301649,
+        1.6600736874862632
+      ],
+      "validationLosses": [
+        3.5217,
+        3.0769,
+        2.829,
+        2.7259,
+        2.6855,
+        2.6689473593690063,
+        2.6787,
+        2.7083,
+        2.7308,
+        2.7334,
+        2.7500513
+      ],
+      "bestEpoch": 6,
+      "bestValLoss": 2.6689473593690063,
+      "finalTrainLoss": 1.6600736874862632,
+      "finalValLoss": 2.7500513,
+      "controller": {
+        "lrMultiplier": 0.5,
+        "reducedLrCount": 1,
+        "stagnantEpochs": 2
+      }
+    },
+    "qualityGate": {
+      "numericalPassed": true,
+      "valLoss": 2.6689473593690063,
+      "unigramBaseline": 6.317625112846576,
+      "uniformBaseline": 7.416979621381154,
+      "generationIntegrityPassed": false,
+      "generationIntegrityReason": "repeated 4-gram loop \u2014 generation collapsed to a phrase cycle",
+      "semanticStatus": "FAILED",
+      "semanticCases": 12,
+      "publicationApproved": false,
+      "verdict": "FAILED"
+    }
+  },
+  "artifacts": {
+    "immutableRoots": [
+      "/home/petr/workspace/forge-output/experiments/8021120e-9e9b-47c4-95dc-b81c3dbc7108",
+      "/home/petr/workspace/forge-output/evo-aaa-v1664-e512-l3-h8-22122026-102451"
+    ],
+    "checkpoint": "/home/petr/workspace/forge-output/checkpoint/evo-aaa-v1664-e512-l3-h8-22122026-102451/refinement/latest-checkpoint.chk",
+    "dataset": "/home/petr/workspace/datasets/prepared_1600004e25e08a12_prep_phase-4.7_qual_evodata-quality-policy-8_clean_conservative-clean-1.evodata",
+    "modelFiles": [
+      "config.json",
+      "tokenizer.json",
+      "training-report.json",
+      "weights.bin",
+      "evo.gguf",
+      "exports/ollama/evo.gguf",
+      "exports/ollama/weights.bin"
+    ],
+    "immutabilityObserved": true
+  },
+  "diagnostics": {
+    "dataset": {
+      "trainRecords": 18857,
+      "valRecords": 936,
+      "trainRoots": 3488,
+      "valRoots": 188,
+      "trainRecordsPerRootMean": 5.41,
+      "valRecordsPerRootMean": 4.98,
+      "archiveSortedByRoot": true,
+      "rootRunMeanTrain": 5.41,
+      "rootRunMaxTrain": 42,
+      "withinRootCommonPrefixMeanTrain": 0.379,
+      "withinRootCommonPrefixMeanVal": 0.361,
+      "batch8Original": {
+        "meanDistinctRoots": 2.3,
+        "meanDuplicateRecordFraction": 0.71,
+        "allSameRootBatches": 126,
+        "totalBatches": 2357
+      },
+      "batch8ShuffledEpoch0": {
+        "meanDistinctRoots": 7.7,
+        "meanDuplicateRecordFraction": 0.04,
+        "allSameRootBatches": 0,
+        "totalBatches": 2357
+      },
+      "trainMessageOccurrences": 68037,
+      "trainUniqueMessageTexts": 37119,
+      "trainMessageDuplicationFactor": 1.43,
+      "assistantCharShare": 0.841,
+      "userCharShare": 0.159,
+      "assistantMessageDupFactor": 1.37,
+      "userMessageDupFactor": 2.55,
+      "trainRecordsEndingUser": 5666,
+      "trainRecordsStartingAssistant": 7,
+      "exactTextOverlapTrainVal": 0,
+      "estimatedUniqueTokenContent": 8596960,
+      "estimationNote": "heuristic message-dedup estimate from 10.79M tokenizer-estimated corpus tokens; raw per-epoch streamed tokens measured 12,378,589"
+    },
+    "tokenizer": {
+      "vocabSize": 1664,
+      "specialTokens": 4,
+      "byteTokens": 256,
+      "bpeSampledChars": 1000072,
+      "valMetrics": {
+        "docs": 936,
+        "chars": 1511843,
+        "words": 249960,
+        "tokensInclEos": 556555,
+        "tokensPerWord": 2.227,
+        "tokensPerChar": 0.368,
+        "vocabUsed": 1338,
+        "vocabUsedPercent": 80.4,
+        "byteTokenRatePercent": 0.301,
+        "wordsSingleTokenPercent": 48.6,
+        "wordsMultiTokenPercent": 51.4,
+        "wordsOver2TokensPercent": 32.7,
+        "unigramEntropyNatsPerToken": 6.294,
+        "roundTripExact": "200/200"
+      },
+      "controlledComparison": [
+        {
+          "label": "v1664-b1000000",
+          "vocab": 1664,
+          "tokPerWord": 2.211,
+          "tokPerChar": 0.3674,
+          "wordsOver2Percent": 32.7,
+          "used": 1326,
+          "unigramNatsPerToken": 6.29,
+          "charNatsPerToken": 2.311,
+          "trainMs": 21664
+        },
+        {
+          "label": "v1664-b5000000",
+          "vocab": 1664,
+          "tokPerWord": 2.196,
+          "tokPerChar": 0.3649,
+          "wordsOver2Percent": 32.2,
+          "used": 1339,
+          "unigramNatsPerToken": 6.313,
+          "charNatsPerToken": 2.304,
+          "trainMs": 142095
+        },
+        {
+          "label": "v4096-b1000000",
+          "vocab": 4096,
+          "tokPerWord": 1.769,
+          "tokPerChar": 0.2939,
+          "wordsOver2Percent": 18.5,
+          "used": 3434,
+          "unigramNatsPerToken": 6.862,
+          "charNatsPerToken": 2.017,
+          "trainMs": 59077
+        },
+        {
+          "label": "v8192-b1000000",
+          "vocab": 8192,
+          "tokPerWord": 1.584,
+          "tokPerChar": 0.2631,
+          "wordsOver2Percent": 13.5,
+          "used": 6068,
+          "unigramNatsPerToken": 7.135,
+          "charNatsPerToken": 1.878,
+          "trainMs": 108397
+        }
+      ]
+    },
+    "modelQuality": {
+      "checkpointBestValLoss": 2.6689473593690063,
+      "cpuValLossBest40Windows": 2.653799,
+      "cpuValLossFinal8Windows": 2.902046,
+      "teacherForced60Windows": {
+        "tokens": 29398,
+        "nll": 2.7439,
+        "top1": 0.45,
+        "top5": 0.656
+      },
+      "roleLoss40Docs": {
+        "user": {
+          "tokens": 2338,
+          "top1": 0.409,
+          "nll": 3.0886
+        },
+        "assistant": {
+          "tokens": 18897,
+          "top1": 0.47,
+          "nll": 2.6056
+        }
+      },
+      "tokenClassLoss60Windows": {
+        "wholeWord": {
+          "n": 12236,
+          "top1": 0.251,
+          "nll": 3.9701
+        },
+        "subword": {
+          "n": 9565,
+          "top1": 0.638,
+          "nll": 1.6403
+        },
+        "charFrag": {
+          "n": 6755,
+          "top1": 0.572,
+          "nll": 1.9206
+        },
+        "byte": {
+          "n": 349,
+          "top1": 0.029,
+          "nll": 6.1553
+        }
+      },
+      "ngramBaselinesVal": {
+        "unigram": 6.3082,
+        "bigram": 4.2456,
+        "trigram": 4.687
+      },
+      "semanticCases": [
+        {
+          "case": 1,
+          "promptTail": "...### assistant:\\nY...",
+          "reference": "or the egg yolk wasn't emulsified properly. Here are some steps you can take to fix it:\\n\\n1.",
+          "generated": ". There are many ways to fix running the following:\\n\\n* Levagena: There are many other ways to fi",
+          "continueTop1": 0.455,
+          "continueNll": 2.623
+        },
+        {
+          "case": 2,
+          "sameRootAsCase1": true,
+          "generated": ". There are many ways to fix running the following:\\n\\n* Levagena: There are many other ways to fi"
+        }
+      ],
+      "heldOutPromptExamples": [
+        {
+          "prompt": "I am making mayonnaise, it was starting to thicken but now it has become runny and liquid again, is there any way to salvage it?",
+          "greedy": "If you are interested in learning more about the current concept of the concept of the concept of the concept...",
+          "temp0.2": "If you are pretty sure of the things that I will be able to do that, I would say that you are trying to think of the things I will be able to do..."
+        },
+        {
+          "prompt": "Can you help me understand how I can estimate the variance of a variable?",
+          "greedy": "Sure! Here's a simple example of a simple example of a simple \"Hello, World\" program in Python:\\n\\n```python\\nimport random...",
+          "temp0.2": "I can help you with that estimate the exact code for your question."
+        }
+      ],
+      "gateDuplicateRoots": "cases 1/2, 4/6 and 9/10/11 share conversation roots"
+    },
+    "inferenceAndExportParity": {
+      "prefillFullVsCacheMaxAbsDiff": 0.0,
+      "incrementalFullVsCacheMaxAbsDiff": 0.0,
+      "cpuLossMatchesGpuCheckpoint": true,
+      "exportWeightsMatchBestValidationWeights": true,
+      "exportTensorsMatched": "8 direct + 22 transposed 2D tensors",
+      "packedVsIndependentLoss": {
+        "independentSum": 77.7167854309082,
+        "packedBlockIds": 77.71679,
+        "absDiff": 5e-06
+      },
+      "verdict": "No inference/cache/export/tokenizer-decode or CPU/GPU forward-parity defect found"
+    }
+  },
+  "rootCauses": {
+    "proven": [
+      {
+        "id": "RC1",
+        "title": "Insufficient learned language modeling quality",
+        "evidence": "best val NLL 2.669; sample NLL 2.744 top1 0.450; greedy/temp0.2/Ollama repetitive or unrelated; whole-word token NLL 3.97 top1 25%; byte NLL 6.16 top1 2.9%; inference/cache/export parity verified 0.0"
+      },
+      {
+        "id": "RC2",
+        "title": "Small duplicated conversation-tree corpus and overfitting",
+        "evidence": "18,857 records from 3,488 roots; 5.41 branches/root; 37.9% within-root shared prefix; unique message text duplication 1.43; estimated ~8.6M unique tokens vs 14.29M params (~0.60 unique tokens/param); 11 epochs 136.16M exposures; train 1.660 vs val 2.669 best epoch 6 then val 2.750 at epoch 11"
+      },
+      {
+        "id": "RC3",
+        "title": "Unshuffled streaming order over root-grouped archive",
+        "evidence": "raw batches of 8: 2.30 distinct roots, 0.71 duplicate records, 126 all-same-root batches; streaming loops used source.iterator() directly each epoch; fixed by deterministic shuffle. Magnitude on final weights not isolated by retraining."
+      },
+      {
+        "id": "RC4",
+        "title": "Tokenizer undersized/fragmented",
+        "evidence": "vocab 1664 incl. 256 byte tokens; 2.227 tokens/word; 32.7% words >2 tokens; BPE stats from 1M chars; controlled 4096 vocab reduces to 1.769 tokens/word and 18.5% >2 tokens. Causal effect on generation is hypothesis pending retrain."
+      },
+      {
+        "id": "RC5",
+        "title": "EvoLlmTrainer streaming path lacked best-validation checkpoint tracking",
+        "evidence": "batch path captured/restored, GPU adapter captured/restored; streaming CPU path did not update bestValLoss/bestEpoch/capture or handle RECOVER_DIVERGED. Not active on failed GPU run; fixed."
+      }
+    ],
+    "contributingFactorsAndHypotheses": [
+      "AutoSizingService capacity-first MIN_TOKENS_PER_PARAM=0.5 selected 0.58 tokens/param base, contradicting ForgeAutoConfigurator 20 tokens/param documented anchor; causal impact requires retrain",
+      "CandidateConfig.generate with maxCandidates=4 only evaluated dModel=512 l4/l3 and two LRs, no width variants",
+      "Conversation-tree flattening duplicates shared branches/prefixes; 30% training records end with unanswered user turn",
+      "Validation loss includes repeated root-grouped prefixes and all roles; semantic gate samples first 12 file-order windows with duplicate roots",
+      "No dropout; 11 epochs overfit after epoch 6; reported clipFactor=4.0 not applied by GpuTrainingAdapter (forces 1.0)",
+      "Decode repetition penalty would mask rather than fix learned distribution; greedy/temp0.2/Ollama all fail"
+    ],
+    "ruledOut": [
+      "Native inference bug (full forward vs KV-cache prefill/incremental maxAbsDiff 0.0)",
+      "Tokenizer decode/incremental decoder bug (roundtrip 200/200 exact; decode pieces match)",
+      "Export weight mismatch (exported tensors match checkpoint bestValidationWeights; CPU loss consistent with GPU checkpoint)",
+      "GPU/CPU forward mismatch (GpuAdapterCpuParityTest passed; CPU val loss 2.654 vs checkpoint best 2.669)",
+      "Packed-sequence RoPE defect (block-diagonal packed loss matches independent sum to ~5e-6)"
+    ]
+  },
+  "remediation": {
+    "implemented": [
+      {
+        "id": "R1",
+        "title": "EvoLlmTrainer streaming best-validation checkpoint parity",
+        "file": "eu.kalafatic.evolution.forge.trainer/src/eu/kalafatic/evolution/forge/trainer/impl/llm/EvoLlmTrainer.java",
+        "changes": [
+          "reset best state per streaming run; restore persisted best weights/controller state on resume",
+          "capture best checkpoint on IMPROVED when validation measured",
+          "restore on RECOVER_DIVERGED",
+          "update bestValLoss/bestEpoch from measured val loss",
+          "non-finite loss guard and onEarlyStopping notification"
+        ],
+        "effect": "CPU streaming refinement no longer silently exports final overfit epoch; checkpoint metadata persists best snapshot"
+      },
+      {
+        "id": "R2",
+        "title": "Deterministic bounded per-epoch streaming shuffle",
+        "files": [
+          "eu.kalafatic.evolution.forge.trainer/src/eu/kalafatic/evolution/forge/trainer/api/StreamingShuffle.java (new)",
+          "eu.kalafatic.evolution.forge.trainer/src/eu/kalafatic/evolution/forge/trainer/impl/llm/EvoLlmTrainer.java",
+          "eu.kalafatic.evolution.forge.trainer/src/eu/kalafatic/evolution/forge/trainer/device/GpuTrainingAdapter.java",
+          "eu.kalafatic.evolution.controller/src/eu/kalafatic/evolution/controller/orchestration/selfdev/LLMDarwinEngine.java"
+        ],
+        "changes": [
+          "reservoir-style bounded buffer capacity 256 emitting every sample once",
+          "deterministic seed baseSeed+epoch+1",
+          "resume-safe skip semantics",
+          "opt-in setter default false",
+          "enabled for LLMDarwinEngine final refinement CPU and GPU streaming sources"
+        ],
+        "measuredEffect": "batch-8 distinct roots 2.30 -> 7.70; duplicate-record fraction 0.71 -> 0.04; all-same-root batches 126 -> 0"
+      }
+    ],
+    "notImplemented": [
+      "No tokenizer vocabulary-size formula or sampling-budget change (effect requires controlled retraining; 1M->5M budget alone negligible; vocab 4096/8192 evidence recorded)",
+      "No AutoSizingService capacity-band change (needs controlled retrain to avoid trading failure modes)",
+      "No dataset preparation/tree-dedup change (immutable evidence; upstream policy decision)",
+      "No repetition penalty/suppressed token workaround; no threshold relaxation"
+    ]
+  },
+  "verification": {
+    "newTests": {
+      "class": "eu.kalafatic.evolution.controller.tests.ForgeStreamingLearningRemediationTest",
+      "testsRun": 4,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0,
+      "gpuDeterminismWeightMaxAbsDiff": 5.960464477539063e-08,
+      "log": "/tmp/opencode/remediation-test-5.log"
+    },
+    "regressionSuite1": {
+      "testsRun": 41,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0,
+      "classes": [
+        "ForgeStreamingLearningRemediationTest",
+        "EvoLlmTrainerBestCheckpointTest",
+        "ForgeBestCheckpointRestoreTest",
+        "ForgeCheckpointResumeStateRegressionTest",
+        "SyntheticTrainingLoopAuditTest",
+        "StreamingTrainingTest",
+        "StreamingStepAccountingTest",
+        "StreamingInstructionMaskAndValidationPolicyTest",
+        "SyntheticLearningAndGenerationAuditTest",
+        "GpuStreamingLrScheduleTest",
+        "CpuGpuSchedulerParityTest",
+        "ForgeTelemetryEpochTotalsTest",
+        "GpuAdapterCpuParityTest",
+        "ForgeGpuStreamingWeightUpdateTest"
+      ],
+      "log": "/tmp/opencode/remediation-regression-1.log"
+    },
+    "regressionSuite2": {
+      "testsRun": 64,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0,
+      "classes": [
+        "ForgeWorkflowE2ETest",
+        "ForgeForensicTrainingAuditTest",
+        "ForgeNumericalGateUsesValidationLossTest",
+        "ForgeTrainingIntegrityAndSyncTest",
+        "TrainingAndArtifactLifecycleVerificationTest",
+        "TrainingResumeLifecycleTest",
+        "ForgeLifecycleStopPauseResumeAbortTest",
+        "ForgeStepAccountingAndLossCorrectnessTest",
+        "ForgeBestCheckpointRestoreTest",
+        "EvoLlmTrainerBestCheckpointTest"
+      ],
+      "log": "/tmp/opencode/remediation-regression-2.log"
+    },
+    "distinctTestsPassedAcrossSuites": 100,
+    "buildResult": "BUILD SUCCESS (Tycho offline, Java 25)"
+  },
+  "limitations": [
+    "Original failed model remains FAILED and immutable; not republished or re-registered",
+    "Remediated full-model natural-language quality NOT_VERIFIED; requires bounded controlled retraining then full refinement",
+    "Tokenizer vocab 1664 fragmentation and capacity-first sizing remain unchanged known risks",
+    "Dataset conversation-tree duplication and 30% user-terminated records remain upstream",
+    "Semantic gate cases can duplicate roots; dedup/unique-content validation recommended",
+    "Candidate clipFactor=4.0 metadata not applied by GpuTrainingAdapter (actual maxGradNorm=1.0)",
+    "CPU final-refinement AUTO LR/controller parity differs from GPU path (not changed)",
+    "GGUF/Ollama runtime parity not re-executed; native model quality already establishes failure"
+  ],
+  "recommendedNextSteps": [
+    "Bounded controlled comparison: v1664 vs v4096/v8192 tokenizer, shuffle on/off, capacity-first vs data-efficiency sizing, measuring teacher-forced and free-running held-out generation",
+    "Evaluate branch-deduplicated/assistant-weighted dataset preparation and assistant-only/unique-content validation metrics",
+    "Deduplicate semantic gate windows by conversation root before full retraining",
+    "Reconcile candidate clipFactor metadata or apply configured clipping; align CPU/GPU AUTO refinement LR/controller behavior",
+    "Only retrain full production model after controlled proof; preserve failed experiment immutably"
+  ],
+  "evidenceCommands": [
+    "DeepDiag.java (checkpoint/tokenizer/corpus metrics, CPU validation loss, prefill/incremental parity)",
+    "TeacherForcedDiag.java (teacher-forced NLL/top1/top5, token-class loss, semantic case reconstruction)",
+    "RoleAndPromptDiag.java (role-wise loss, held-out full-prompt greedy/temp0.2 generation)",
+    "TokenizerCompare.java (vocab 1664/4096/8192 and budget 1M/5M fragmentation metrics)",
+    "NgramDiag.java (val unigram/bigram/trigram NLL baselines)",
+    "PackParityDiag.java (CUDA packed vs independent loss parity)",
+    "mvnw -o -pl eu.kalafatic.evolution.controller.tests -am verify -Dtest=ForgeStreamingLearningRemediationTest -DfailIfNoTests=false",
+    "mvnw -o -pl eu.kalafatic.evolution.controller.tests -am verify -Dtest=<suite1/suite2 classes> -DfailIfNoTests=false"
+  ]
+}

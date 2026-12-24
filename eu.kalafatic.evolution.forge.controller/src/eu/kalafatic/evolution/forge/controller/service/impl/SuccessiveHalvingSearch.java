@@ -24,9 +24,37 @@ import java.util.Map;
  */
 public final class SuccessiveHalvingSearch {
 
+    /** Search stage being requested from the runner. */
+    public enum StageType { SCREEN, REFINE }
+
+    /** Signals that the search cannot safely continue (e.g. JVM heap pressure). */
+    public static final class SearchInterruptedException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+        public final CandidateConfig candidate;
+        public final TrainingFailureClass failureClass;
+
+        public SearchInterruptedException(String message, CandidateConfig candidate,
+                                          TrainingFailureClass failureClass) {
+            super(message);
+            this.candidate = candidate;
+            this.failureClass = failureClass == null
+                    ? TrainingFailureClass.RESOURCE_UNAVAILABLE : failureClass;
+        }
+    }
+
     /** Runs one candidate for {@code epochs} epochs and reports its metrics. */
     public interface CandidateRunner {
         CandidateMetrics run(CandidateConfig config, int epochs);
+
+        /**
+         * Stage-aware entry point used by the search. Existing runners only implement
+         * {@link #run(CandidateConfig, int)} and remain compatible via this default.
+         * Durable-recovery runners override this to reuse completed stages without
+         * re-executing training.
+         */
+        default CandidateMetrics runStage(CandidateConfig config, StageType stage, int epochs) {
+            return run(config, epochs);
+        }
     }
 
     /** Per-run metrics used for ranking, elimination and accounting. */
@@ -115,10 +143,18 @@ public final class SuccessiveHalvingSearch {
         public final Map<String, TrainingFailureClass> classifications;
         /** True when no candidate in any stage started training (all resource-blocked). */
         public final boolean notStarted;
+        /** True when a runner aborted the search for a transient resource limitation. */
+        public final boolean interrupted;
 
         SearchResult(CandidateConfig winner, CandidateMetrics winnerMetrics, List<Stage> stages,
                      String reason, Map<String, TrainingFailureClass> classifications,
                      boolean notStarted) {
+            this(winner, winnerMetrics, stages, reason, classifications, notStarted, false);
+        }
+
+        SearchResult(CandidateConfig winner, CandidateMetrics winnerMetrics, List<Stage> stages,
+                     String reason, Map<String, TrainingFailureClass> classifications,
+                     boolean notStarted, boolean interrupted) {
             this.winner = winner;
             this.winnerMetrics = winnerMetrics;
             this.stages = stages;
@@ -126,6 +162,7 @@ public final class SuccessiveHalvingSearch {
             this.classifications = classifications == null ? Map.of()
                     : Map.copyOf(classifications);
             this.notStarted = notStarted;
+            this.interrupted = interrupted;
         }
 
         public boolean allResourceBlocked() {
@@ -185,7 +222,17 @@ public final class SuccessiveHalvingSearch {
         Stage screenStage = new Stage("SCREEN");
         Map<CandidateConfig, CandidateMetrics> screen = new LinkedHashMap<>();
         for (CandidateConfig c : candidates) {
-            CandidateMetrics m = runner.run(c, screenEpochs);
+            CandidateMetrics m;
+            try {
+                m = runner.runStage(c, StageType.SCREEN, screenEpochs);
+            } catch (SearchInterruptedException interrupted) {
+                screenStage.classifications.put(c.signature(), interrupted.failureClass);
+                classifications.put(c.signature(), interrupted.failureClass);
+                stages.add(screenStage);
+                return new SearchResult(null, null, stages,
+                        "search interrupted during screening: " + interrupted.getMessage(),
+                        classifications, false, true);
+            }
             screen.put(c, m);
             screenStage.criteria.put(c.signature(), m == null ? Double.NaN : m.criterion());
             screenStage.classifications.put(c.signature(), classificationOf(m));
@@ -226,7 +273,17 @@ public final class SuccessiveHalvingSearch {
         Stage refineStage = new Stage("REFINE");
         Map<CandidateConfig, CandidateMetrics> refine = new LinkedHashMap<>();
         for (CandidateConfig c : promoted) {
-            CandidateMetrics m = runner.run(c, refineEpochs);
+            CandidateMetrics m;
+            try {
+                m = runner.runStage(c, StageType.REFINE, refineEpochs);
+            } catch (SearchInterruptedException interrupted) {
+                refineStage.classifications.put(c.signature(), interrupted.failureClass);
+                classifications.put(c.signature(), interrupted.failureClass);
+                stages.add(refineStage);
+                return new SearchResult(null, null, stages,
+                        "search interrupted during refinement: " + interrupted.getMessage(),
+                        classifications, false, true);
+            }
             refine.put(c, m);
             refineStage.criteria.put(c.signature(), m == null ? Double.NaN : m.criterion());
             refineStage.classifications.put(c.signature(), classificationOf(m));

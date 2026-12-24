@@ -1,0 +1,1241 @@
+{
+  "report": "FORGE_LATEST_RUN_ANALYSIS_AND_REMEDIATION_REPORT",
+  "date": "2026-12-23",
+  "repository": "/home/petr/git/evolution-221126",
+  "latestProductionRun": {
+    "id": "20261222-2015_task",
+    "modelName": "evo-aaa-v1664-e128-l2-h2-22122026-201916",
+    "artifactPaths": {
+      "checkpoint": "/home/petr/workspace/forge-output/checkpoint/evo-aaa-v1664-e128-l2-h2-22122026-201916/refinement/latest-checkpoint.chk",
+      "modelEvo": "/home/petr/workspace/forge-output/evo-aaa-v1664-e128-l2-h2-22122026-201916.evo",
+      "checkpointEvo": "/home/petr/workspace/forge-output/checkpoint/evo-aaa-v1664-e128-l2-h2-22122026-201916/evo-aaa-v1664-e128-l2-h2-22122026-201916.evo",
+      "weightsBin": "/home/petr/workspace/forge-output/checkpoint/evo-aaa-v1664-e128-l2-h2-22122026-201916/weights.bin",
+      "checkpointDir": "/home/petr/workspace/forge-output/checkpoint/evo-aaa-v1664-e128-l2-h2-22122026-201916",
+      "tokenizer": "/home/petr/workspace/forge-output/evo-aaa-v1664-e128-l2-h2-22122026-201916/tokenizer.json"
+    },
+    "sha256": {
+      "checkpointTokenizer": "ef4893e700c2c14293e83810f58e8ec5828cba6b4fe40e8bb7f51e923585fa60",
+      "modelEvo": "ed35de089d0a376b5bad5a2e7ebadd06ccf9d91ec2dba703925c2b0a83c001ff",
+      "checkpointEvo": "ea0ad31ed655261f1f5826e95fd3e26d9ea610d64a364c90e4ce94c2d9fa4086",
+      "weightsBin": "ca81ac1b651669c5326a5c240adde4cbb28b22e97b08de34bc895638c0dfde2a",
+      "tokenizer": "7260961e2acef384c6f67593113a759fdd51a0d8d79c335f041463bfa58ddce9"
+    },
+    "weightsBin": {
+      "floats": 950912,
+      "modelEvoVsWeightsBinMaxAbsDiff": 0
+    },
+    "checkpoint": {
+      "datasetFingerprint": "sha256:75aeb3cce807c3543408ea3381a6a7745fbe2b0d9128881bcf34da3c2cb3f652",
+      "modelWeightsLength": 950912,
+      "completedEpochs": 11,
+      "modelEvoVsCheckpointBestMaxAbsDiff": 0,
+      "totalOptimizerSteps": 18117,
+      "vocabEqualsTokenizer": true,
+      "bestWeightsLength": 950912,
+      "modelEvoVsCheckpointCurrentMaxAbsDiff": 0,
+      "currentLr": 4.999999873689376e-05
+    },
+    "config": {
+      "d_model": 128,
+      "positional_encoding": "rope",
+      "architecture_family": "evo_llm",
+      "dff": 512,
+      "vocab_size": 1664,
+      "num_heads": 2,
+      "max_seq_len": 512,
+      "num_blocks": 2,
+      "activation_type": "swiglu",
+      "norm_type": "rms_norm"
+    },
+    "reportedMetricsVerified": true,
+    "trainingReport": {
+      "finalLoss": 3.1983382940542002,
+      "finalTrainLoss": 2.9313201184049875,
+      "finalValLoss": 3.1983382940542002,
+      "plannedOptimizerSteps": 18117,
+      "executedOptimizerSteps": 18117,
+      "processedTrainingTokens": 196031836,
+      "epochsTrained": 11,
+      "durationMs": 11534179,
+      "refinementDurationMs": 11534179,
+      "parameterCount": 950912,
+      "validation": "FAILED",
+      "reportedAutoArchitectureAlgorithmVersion": "auto-sizing-v3 (defect; actual auto-sizing-v4)",
+      "autoSizingTokens": 10787331,
+      "autoTokensPerParam": 11.344194836115225,
+      "winningCandidateTrainingDurationMs": 50088,
+      "fitnessScore": 6.135563392080551,
+      "artifactSampling": {
+        "temperature": 0.416,
+        "topP": 0.5,
+        "topK": 20,
+        "repeatPenalty": 1.1
+      },
+      "exportedModelfileSamplingAtRunTime": "temperature 0.2 only (top_p/top_k/repeat_penalty omitted; defect)"
+    },
+    "diagnostics": {
+      "valNllPerToken": 3.1983391171894042,
+      "valTop1": 0.35838716778805485,
+      "valTop5": 0.5763220032339784,
+      "valValidTokens": 894873,
+      "trainSample80Nll": 2.9541428901712066,
+      "trainSampleTop1": 0.38961304354172444,
+      "ngramBaselines": {
+        "trigramInterpolatedNllPerToken": 3.903651336214846,
+        "valPredictions": 116030,
+        "trainDocsSampled": 3000,
+        "valDocsSampled": 200,
+        "unigramNllPerToken": 6.327771874520827,
+        "bigramInterpolatedNllPerToken": 4.629718546805824
+      },
+      "tokenizerCorpusStats": {
+        "bytesPerToken": 2.696966689306263,
+        "vocabUsed": 1358,
+        "unkTokens": 0,
+        "tokensInclEos": 2952055,
+        "byteFallbackTokens": 1804,
+        "byteFallbackPct": 0.061109972544549473,
+        "words": 1298523,
+        "tokensPerWord": 2.273394464326007,
+        "byteTokensInVocab": 256,
+        "docsSampled": 5000,
+        "charsPerToken": 2.696966689306263,
+        "vocabUsedPct": 81.61057692307692,
+        "chars": 7961594
+      },
+      "generationCacheParityExact": true,
+      "basicGenerationSummary": {
+        "greedy": {
+          "cases": 6,
+          "heuristicPasses": 0,
+          "degenerateLoops": 3
+        },
+        "sampled": {
+          "cases": 6,
+          "heuristicPasses": 1,
+          "degenerateLoops": 1
+        }
+      },
+      "chatTemplateAndRawDiagnostic": "Greedy loops on A; premature EOS on B; sampled 1/6 heuristic raw; template improves structure but not semantic correctness"
+    },
+    "datasetComposition": {
+      "originalTrain": {
+        "records": 18857,
+        "roots": 3488,
+        "chars": 30104726,
+        "words": 4926100,
+        "meanChars": 1596.5
+      },
+      "originalVal": {
+        "records": 936,
+        "roots": 188,
+        "chars": 1511826,
+        "words": 249960,
+        "meanChars": 1615.2
+      },
+      "trainIncompleteUserFinalPct": 30.0,
+      "trainIncompleteUserFinalRecords": 5666,
+      "valIncompleteUserFinalPct": 29.8,
+      "consecutiveSameRootPct": 81.5,
+      "messageDuplicationFactor": 1.83,
+      "withinRootPrefixOverlapMean": 0.271,
+      "rootOverlapTrainVal": 0,
+      "exactTextOverlapTrainVal": 0
+    }
+  },
+  "sections": {
+    "A": {
+      "title": "Objective, Scope, Constraints and Evidence Policy",
+      "primaryObjective": "Extract maximum learnable signal from any supplied dataset and automatically find the best model configuration for that dataset; basic language generation is a separate diagnostic capability.",
+      "constraints": [
+        "Java 25 / Eclipse RCP / Equinox / OSGi / Tycho / EMF / SWT / existing Forge native trainer/model/tokenizer/checkpoint/inference/CUDA architecture",
+        "No Spring/Node.js/Python runtime, no duplicate engines/managers/registries, no System.gc(), no arbitrary memory/dataset caps, no silent CUDA->CPU fallback",
+        "Original dataset and artifacts preserved; no production model overwritten/published; no Git operations",
+        "Bounded reproducible experiments plus a bounded 4M-token representative verification; no multi-hour production run launched"
+      ]
+    },
+    "B": {
+      "title": "Latest Real Production Run Verification",
+      "verifiedMetrics": true,
+      "artifactParityMaxAbsDiff": 0,
+      "artifactByteSize": 3553877,
+      "checkpointRawWeightsBytes": 3803648,
+      "tokenizerVocabSize": 1664,
+      "confirmedConfiguration": {
+        "d_model": 128,
+        "positional_encoding": "rope",
+        "architecture_family": "evo_llm",
+        "dff": 512,
+        "vocab_size": 1664,
+        "num_heads": 2,
+        "max_seq_len": 512,
+        "num_blocks": 2,
+        "activation_type": "swiglu",
+        "norm_type": "rms_norm"
+      },
+      "latestReportDiscrepancies": [
+        "autoArchitectureAlgorithmVersion hardcoded auto-sizing-v3 instead of auto-sizing-v4",
+        "exported Modelfile omitted selected top_p/top_k/repeat_penalty and hardcoded temperature 0.2",
+        "validation FAILED"
+      ],
+      "verifiedDiagnostics": {
+        "valNll": 3.1983391171894042,
+        "top1": 0.35838716778805485,
+        "top5": 0.5763220032339784,
+        "ngramTrigramBaseline": 3.903651336214846,
+        "rootHalfNll": [
+          3.183,
+          3.214
+        ]
+      }
+    },
+    "C": {
+      "title": "Root-Cause Analysis",
+      "rootCauses": [
+        "Conversation supervision: OASST converters emitted user-final incomplete branches (30% of train) appending EOS after user prompts; fixed to require assistant-final paths.",
+        "Terminal EOS self-supervision in DatasetBuilder list path inconsistent with StreamingTrainingData; fixed.",
+        "Candidate screening used fixed 500 records, seqLen clamped to 256, leaky same-sample 80/20 validation, ~52 steps and narrow d128 l2/l1 x lr grid; redesigned to representative sample (~2M chars target), full configured seqLen, independent archive val_data validation, wider width/depth/LR grid and independent semantic cases.",
+        "Candidate streaming refinement restored 1-epoch scheduler horizon (52 steps) when extending to 3 epochs and pinned LR to minLr; fixed scheduler horizon rescaling and added streaming warmup/horizon hints; final refinement now honors selected winner LR.",
+        "Tokenizer v1664 fractured words (tokens/word 2.273; 51% multi-token words); fixed vocabulary sizing to 2.8*sqrt(tokens) capped 8192 based on controlled v1024..v8192 monotonic gains.",
+        "Capacity/selection: width d256-l2 substantially better than baseline/deeper d128; AutoSizing grid depth cap and CandidateConfig width+2-block exploration improved.",
+        "Export/decode: OllamaExporter dropped selected sampling parameters; now persists temperature/top_p/top_k/repeat_penalty.",
+        "Metadata: report hardcoded auto-sizing-v3; now uses AutoSizingService.ALGORITHM_VERSION.",
+        "Data sampling: StreamingNormalizedData.sampleBounded returned only one record when cap>=total; fixed."
+      ]
+    },
+    "D": {
+      "title": "Implemented Changes",
+      "modifiedSourceFiles": [
+        "eu.kalafatic.evolution.forge.data/src/eu/kalafatic/evolution/forge/data/impl/DatasetBuilder.java",
+        "eu.kalafatic.evolution.forge.data/src/eu/kalafatic/evolution/forge/data/impl/StreamingNormalizedData.java",
+        "eu.kalafatic.evolution.forge.data/src/eu/kalafatic/evolution/forge/data/impl/source/adapters/OASST1Adapter.java",
+        "eu.kalafatic.evolution.forge.data/src/eu/kalafatic/evolution/forge/data/impl/source/OasstConverter.java",
+        "eu.kalafatic.evolution.forge.controller/src/eu/kalafatic/evolution/forge/controller/service/impl/CandidateConfig.java",
+        "eu.kalafatic.evolution.forge.controller/src/eu/kalafatic/evolution/forge/controller/service/impl/ForgeAutoConfigurator.java",
+        "eu.kalafatic.evolution.forge.controller/src/eu/kalafatic/evolution/forge/controller/service/sizing/AutoSizingService.java",
+        "eu.kalafatic.evolution.forge.trainer/src/eu/kalafatic/evolution/forge/trainer/device/GpuTrainingAdapter.java",
+        "eu.kalafatic.evolution.forge.trainer/src/eu/kalafatic/evolution/forge/trainer/impl/llm/EvoLlmTrainer.java",
+        "eu.kalafatic.evolution.forge.agent.api/src/eu/kalafatic/evolution/forge/agent/export/OllamaExporter.java",
+        "eu.kalafatic.evolution.controller/src/eu/kalafatic/evolution/controller/orchestration/selfdev/LLMDarwinEngine.java",
+        "eu.kalafatic.evolution.controller/src/eu/kalafatic/evolution/controller/quality/BasicLanguageGenerationDiagnostics.java (new)"
+      ],
+      "modifiedTestFiles": [
+        "DatasetBuilderInstructionMaskTest.java",
+        "SyntheticTrainingLoopAuditTest.java",
+        "AlpacaEvodataTrainingPipelineTest.java",
+        "CandidateSearchTest.java",
+        "ForgeMemoryLifecycleRemediationTest.java",
+        "EvoModelPersistentArtifactTest.java",
+        "OasstParquetReaderTest.java",
+        "StructuredConversationAndOasstTest.java",
+        "BasicLanguageGenerationDiagnosticsTest.java (new)",
+        "ForgeLatestRunRemediationTest.java (new)"
+      ]
+    },
+    "E": {
+      "title": "Controlled Experiments and Verification Results",
+      "protocol": "2,000,000-token fixed budget, seed 42, 400-root train / 94-root root-disjoint test splits; exact unique-position NLL per token/char/word; root-disjoint archive validation",
+      "matrix": {
+        "A_baseline_raw_v1664_seq512_l2": {
+          "vocabSize": 1664,
+          "parameters": 950912,
+          "dModel": 128,
+          "blocks": 2,
+          "heads": 2,
+          "dff": 512,
+          "seqLen": 512,
+          "initialLearningRate": 0.0010000000474974513,
+          "optimizerSteps": 186,
+          "processedTokens": 2000000,
+          "actualTokens": 2000000,
+          "durationMs": 121879,
+          "trainTokensPerSec": 16409.71783490183,
+          "trainLoss": 5.920010960973501,
+          "peakGpuUsedMiB": 14861,
+          "exportReloadMaxAbsDiff": 0,
+          "trainWindows": 5929,
+          "test_raw": {
+            "nllPerToken": 5.44902886753525,
+            "nllPerChar": 2.0280251178899333,
+            "nllPerWord": 12.105202864940532,
+            "top1": 0.10764875807742728,
+            "top5": 0.2153284530397423,
+            "validTokens": 258591,
+            "chars": 694799,
+            "words": 116402,
+            "docs": 462
+          },
+          "test_clean": {
+            "nllPerToken": 5.421264453443989,
+            "nllPerChar": 2.0617169401479876,
+            "nllPerWord": 12.36073156616994,
+            "top1": 0.11352849556653871,
+            "top5": 0.2203669409730313,
+            "validTokens": 163078,
+            "chars": 428812,
+            "words": 71524,
+            "docs": 275
+          },
+          "test_incomplete": {
+            "nllPerToken": 5.432053638921099,
+            "nllPerChar": 2.03936341352429,
+            "nllPerWord": 12.191252850955538,
+            "top1": 0.11033287491244843,
+            "top5": 0.2179203370160379,
+            "validTokens": 195599,
+            "chars": 520998,
+            "words": 87153,
+            "docs": 333
+          }
+        },
+        "C_tokenizer_v1024": {
+          "vocabSize": 1024,
+          "parameters": 787072,
+          "dModel": 128,
+          "blocks": 2,
+          "heads": 2,
+          "dff": 512,
+          "seqLen": 512,
+          "initialLearningRate": 0.0010000000474974513,
+          "optimizerSteps": 175,
+          "processedTokens": 2000000,
+          "actualTokens": 2000000,
+          "durationMs": 115944,
+          "trainTokensPerSec": 17249.706754985164,
+          "trainLoss": 5.33389448637414,
+          "peakGpuUsedMiB": 1049,
+          "exportReloadMaxAbsDiff": 0,
+          "trainWindows": 5597,
+          "test_raw": {
+            "nllPerToken": 4.811362557725079,
+            "nllPerChar": 2.091803128530248,
+            "nllPerWord": 12.48589132402955,
+            "top1": 0.12003720954868526,
+            "top5": 0.27514872232870863,
+            "validTokens": 302073,
+            "chars": 694799,
+            "words": 116402,
+            "docs": 462
+          },
+          "test_clean": {
+            "nllPerToken": 4.792943583875957,
+            "nllPerChar": 2.123456018172892,
+            "nllPerWord": 12.730879453956074,
+            "top1": 0.12555005790083168,
+            "top5": 0.278366143804611,
+            "validTokens": 189980,
+            "chars": 428812,
+            "words": 71524,
+            "docs": 275
+          }
+        },
+        "D_tokenizer_v2048": {
+          "vocabSize": 2048,
+          "parameters": 1049216,
+          "dModel": 128,
+          "blocks": 2,
+          "heads": 2,
+          "dff": 512,
+          "seqLen": 512,
+          "initialLearningRate": 0.0010000000474974513,
+          "optimizerSteps": 189,
+          "processedTokens": 2000000,
+          "actualTokens": 2000000,
+          "durationMs": 116937,
+          "trainTokensPerSec": 17103.226523683694,
+          "trainLoss": 6.083468886957645,
+          "peakGpuUsedMiB": 1148,
+          "exportReloadMaxAbsDiff": 0,
+          "trainWindows": 6039,
+          "test_raw": {
+            "nllPerToken": 5.615082501501295,
+            "nllPerChar": 1.9876273077994295,
+            "nllPerWord": 11.864069911442552,
+            "top1": 0.10687755392465795,
+            "top5": 0.20705442273679076,
+            "validTokens": 245945,
+            "chars": 694799,
+            "words": 116402,
+            "docs": 462
+          },
+          "test_clean": {
+            "nllPerToken": 5.587700334635239,
+            "nllPerChar": 2.0217057986219076,
+            "nllPerWord": 12.120850440672465,
+            "top1": 0.11175636480825007,
+            "top5": 0.21122784402191427,
+            "validTokens": 155150,
+            "chars": 428812,
+            "words": 71524,
+            "docs": 275
+          }
+        },
+        "D_tokenizer_v4096": {
+          "vocabSize": 4096,
+          "parameters": 1573504,
+          "dModel": 128,
+          "blocks": 2,
+          "heads": 2,
+          "dff": 512,
+          "seqLen": 512,
+          "initialLearningRate": 0.0010000000474974513,
+          "optimizerSteps": 203,
+          "processedTokens": 2000000,
+          "actualTokens": 2000000,
+          "durationMs": 119509,
+          "trainTokensPerSec": 16735.14128643031,
+          "trainLoss": 6.637458681297541,
+          "peakGpuUsedMiB": 1166,
+          "exportReloadMaxAbsDiff": 0,
+          "trainWindows": 6471,
+          "test_raw": {
+            "nllPerToken": 6.223597924886802,
+            "nllPerChar": 1.8645560757119497,
+            "nllPerWord": 11.129462525116294,
+            "top1": 0.08937922155285889,
+            "top5": 0.18019485198743262,
+            "validTokens": 208158,
+            "chars": 694799,
+            "words": 116402,
+            "docs": 462
+          },
+          "test_clean": {
+            "nllPerToken": 6.17889959556339,
+            "nllPerChar": 1.9005348289143702,
+            "nllPerWord": 11.394387073659596,
+            "top1": 0.09662158063929156,
+            "top5": 0.18575999272153818,
+            "validTokens": 131896,
+            "chars": 428812,
+            "words": 71524,
+            "docs": 275
+          }
+        },
+        "D_tokenizer_v8192": {
+          "vocabSize": 8192,
+          "parameters": 2622080,
+          "dModel": 128,
+          "blocks": 2,
+          "heads": 2,
+          "dff": 512,
+          "seqLen": 512,
+          "initialLearningRate": 0.0010000000474974513,
+          "optimizerSteps": 216,
+          "processedTokens": 2000000,
+          "actualTokens": 2000000,
+          "durationMs": 131118,
+          "trainTokensPerSec": 15253.435836422153,
+          "trainLoss": 7.069107878100872,
+          "peakGpuUsedMiB": 1202,
+          "exportReloadMaxAbsDiff": 0,
+          "trainWindows": 6896,
+          "test_raw": {
+            "nllPerToken": 6.661088450379973,
+            "nllPerChar": 1.7852471357889925,
+            "nllPerWord": 10.656070554621538,
+            "top1": 0.08613745475635559,
+            "top5": 0.17219435703008368,
+            "validTokens": 186214,
+            "chars": 694799,
+            "words": 116402,
+            "docs": 462
+          },
+          "test_clean": {
+            "nllPerToken": 6.616824713372045,
+            "nllPerChar": 1.819359846867262,
+            "nllPerWord": 10.907713979291488,
+            "top1": 0.09503333163706681,
+            "top5": 0.17801468966804065,
+            "validTokens": 117906,
+            "chars": 428812,
+            "words": 71524,
+            "docs": 275
+          }
+        },
+        "E_context_256": {
+          "vocabSize": 1664,
+          "parameters": 950912,
+          "dModel": 128,
+          "blocks": 2,
+          "heads": 2,
+          "dff": 512,
+          "seqLen": 256,
+          "initialLearningRate": 0.0010000000474974513,
+          "optimizerSteps": 304,
+          "processedTokens": 2000000,
+          "actualTokens": 2000000,
+          "durationMs": 115669,
+          "trainTokensPerSec": 17290.717478321763,
+          "trainLoss": 5.602308000308991,
+          "peakGpuUsedMiB": 1018,
+          "exportReloadMaxAbsDiff": 0,
+          "trainWindows": 9698,
+          "test_raw": {
+            "nllPerToken": 5.074847060314485,
+            "nllPerChar": 1.8887617514904065,
+            "nllPerWord": 11.273945260165487,
+            "top1": 0.13309047878696476,
+            "top5": 0.2693635896067535,
+            "validTokens": 258591,
+            "chars": 694799,
+            "words": 116402,
+            "docs": 462
+          },
+          "test_clean": {
+            "nllPerToken": 5.0505020284562585,
+            "nllPerChar": 1.920715301336226,
+            "nllPerWord": 11.51537623450296,
+            "top1": 0.1382467285593397,
+            "top5": 0.27251376641852365,
+            "validTokens": 163078,
+            "chars": 428812,
+            "words": 71524,
+            "docs": 275
+          }
+        },
+        "F_capacity_d256l2": {
+          "vocabSize": 1664,
+          "parameters": 2950400,
+          "dModel": 256,
+          "blocks": 2,
+          "heads": 4,
+          "dff": 1024,
+          "seqLen": 512,
+          "initialLearningRate": 0.0010000000474974513,
+          "optimizerSteps": 186,
+          "processedTokens": 2000000,
+          "actualTokens": 2000000,
+          "durationMs": 142344,
+          "trainTokensPerSec": 14050.469285674142,
+          "trainLoss": 5.452085524582863,
+          "peakGpuUsedMiB": 3911,
+          "exportReloadMaxAbsDiff": 0,
+          "trainWindows": 5929,
+          "test_raw": {
+            "nllPerToken": 4.891168332423874,
+            "nllPerChar": 1.8204000153279178,
+            "nllPerWord": 10.86589672213383,
+            "top1": 0.1504112672134761,
+            "top5": 0.30364939228356747,
+            "validTokens": 258591,
+            "chars": 694799,
+            "words": 116402,
+            "docs": 462
+          },
+          "test_clean": {
+            "nllPerToken": 4.871385766964309,
+            "nllPerChar": 1.852597054431792,
+            "nllPerWord": 11.10698294425655,
+            "top1": 0.15446596107384197,
+            "top5": 0.30571873581966913,
+            "validTokens": 163078,
+            "chars": 428812,
+            "words": 71524,
+            "docs": 275
+          },
+          "test_incomplete": {
+            "nllPerToken": 4.877141653358706,
+            "nllPerChar": 1.8310320390007435,
+            "nllPerWord": 10.945854190392867,
+            "top1": 0.15232184213620725,
+            "top5": 0.30511403432532885,
+            "validTokens": 195599,
+            "chars": 520998,
+            "words": 87153,
+            "docs": 333
+          }
+        },
+        "F_capacity_l1": {
+          "vocabSize": 1664,
+          "parameters": 688512,
+          "dModel": 128,
+          "blocks": 1,
+          "heads": 2,
+          "dff": 512,
+          "seqLen": 512,
+          "initialLearningRate": 0.0010000000474974513,
+          "optimizerSteps": 186,
+          "processedTokens": 2000000,
+          "actualTokens": 2000000,
+          "durationMs": 61857,
+          "trainTokensPerSec": 32332.63818161243,
+          "trainLoss": 5.930745822654009,
+          "peakGpuUsedMiB": 1132,
+          "exportReloadMaxAbsDiff": 0,
+          "trainWindows": 5929,
+          "test_raw": {
+            "nllPerToken": 5.458404884010673,
+            "nllPerChar": 2.0315146932583437,
+            "nllPerWord": 12.126032004271439,
+            "top1": 0.10858073173466981,
+            "top5": 0.217010646155512,
+            "validTokens": 258591,
+            "chars": 694799,
+            "words": 116402,
+            "docs": 462
+          },
+          "test_clean": {
+            "nllPerToken": 5.43141732206063,
+            "nllPerChar": 2.065578094939049,
+            "nllPerWord": 12.383880572213572,
+            "top1": 0.11377990900060093,
+            "top5": 0.22148297133886852,
+            "validTokens": 163078,
+            "chars": 428812,
+            "words": 71524,
+            "docs": 275
+          }
+        },
+        "F_capacity_l3": {
+          "vocabSize": 1664,
+          "parameters": 1213312,
+          "dModel": 128,
+          "blocks": 3,
+          "heads": 2,
+          "dff": 512,
+          "seqLen": 512,
+          "initialLearningRate": 0.0010000000474974513,
+          "optimizerSteps": 186,
+          "processedTokens": 2000000,
+          "actualTokens": 2000000,
+          "durationMs": 171141,
+          "trainTokensPerSec": 11686.270385237904,
+          "trainLoss": 5.923351222909212,
+          "peakGpuUsedMiB": 1156,
+          "exportReloadMaxAbsDiff": 0,
+          "trainWindows": 5929,
+          "test_raw": {
+            "nllPerToken": 5.446680433910774,
+            "nllPerChar": 2.0271510754699142,
+            "nllPerWord": 12.099985739810492,
+            "top1": 0.10825589444334877,
+            "top5": 0.21465170868282346,
+            "validTokens": 258591,
+            "chars": 694799,
+            "words": 116402,
+            "docs": 462
+          },
+          "test_clean": {
+            "nllPerToken": 5.415326738687118,
+            "nllPerChar": 2.059458816198282,
+            "nllPerWord": 12.3471933042282,
+            "top1": 0.11449735709292486,
+            "top5": 0.2197169452654558,
+            "validTokens": 163078,
+            "chars": 428812,
+            "words": 71524,
+            "docs": 275
+          }
+        },
+        "F_capacity_l4": {
+          "vocabSize": 1664,
+          "parameters": 1475712,
+          "dModel": 128,
+          "blocks": 4,
+          "heads": 2,
+          "dff": 512,
+          "seqLen": 512,
+          "initialLearningRate": 0.0010000000474974513,
+          "optimizerSteps": 186,
+          "processedTokens": 2000000,
+          "actualTokens": 2000000,
+          "durationMs": 226166,
+          "trainTokensPerSec": 8843.062175570156,
+          "trainLoss": 5.938803619589567,
+          "peakGpuUsedMiB": 3876,
+          "exportReloadMaxAbsDiff": 0,
+          "trainWindows": 5929,
+          "test_raw": {
+            "nllPerToken": 5.4722828610199,
+            "nllPerChar": 2.036679812886888,
+            "nllPerWord": 12.156862401969011,
+            "top1": 0.10353028527674978,
+            "top5": 0.20921068405319598,
+            "validTokens": 258591,
+            "chars": 694799,
+            "words": 116402,
+            "docs": 462
+          },
+          "test_clean": {
+            "nllPerToken": 5.44252822185297,
+            "nllPerChar": 2.0698035907655075,
+            "nllPerWord": 12.409213933271891,
+            "top1": 0.10895399747360159,
+            "top5": 0.21365849470805381,
+            "validTokens": 163078,
+            "chars": 428812,
+            "words": 71524,
+            "docs": 275
+          }
+        },
+        "G_lr_5e4": {
+          "vocabSize": 1664,
+          "parameters": 950912,
+          "dModel": 128,
+          "blocks": 2,
+          "heads": 2,
+          "dff": 512,
+          "seqLen": 512,
+          "initialLearningRate": 0.0005000000237487257,
+          "optimizerSteps": 186,
+          "processedTokens": 2000000,
+          "actualTokens": 2000000,
+          "durationMs": 117924,
+          "trainTokensPerSec": 16960.075981140395,
+          "trainLoss": 6.248075055146217,
+          "peakGpuUsedMiB": 14775,
+          "exportReloadMaxAbsDiff": 0,
+          "trainWindows": 5929,
+          "test_raw": {
+            "nllPerToken": 5.891418146202745,
+            "nllPerChar": 2.1926740105335703,
+            "nllPerWord": 13.087985686197094,
+            "top1": 0.08216836626178019,
+            "top5": 0.1648278555711529,
+            "validTokens": 258591,
+            "chars": 694799,
+            "words": 116402,
+            "docs": 462
+          },
+          "test_clean": {
+            "nllPerToken": 5.862037427168899,
+            "nllPerChar": 2.22934372066978,
+            "nllPerWord": 13.365714159552734,
+            "top1": 0.08797630581684839,
+            "top5": 0.1699922736359288,
+            "validTokens": 163078,
+            "chars": 428812,
+            "words": 71524,
+            "docs": 275
+          },
+          "test_incomplete": {
+            "nllPerToken": 5.877478619250972,
+            "nllPerChar": 2.2065899301856646,
+            "nllPerWord": 13.19092791351842,
+            "top1": 0.0846834595268892,
+            "top5": 0.16710208129898416,
+            "validTokens": 195599,
+            "chars": 520998,
+            "words": 87153,
+            "docs": 333
+          }
+        },
+        "H_combined_v8192_d256l2": {
+          "vocabSize": 8192,
+          "parameters": 6292736,
+          "dModel": 256,
+          "blocks": 2,
+          "heads": 4,
+          "dff": 1024,
+          "seqLen": 512,
+          "initialLearningRate": 0.0010000000474974513,
+          "optimizerSteps": 216,
+          "processedTokens": 2000000,
+          "actualTokens": 2000000,
+          "durationMs": 158296,
+          "trainTokensPerSec": 12634.55804315965,
+          "trainLoss": 6.696786861611605,
+          "peakGpuUsedMiB": 1209,
+          "exportReloadMaxAbsDiff": 0,
+          "trainWindows": 6896,
+          "test_raw": {
+            "nllPerToken": 6.256963157092417,
+            "nllPerChar": 1.6769369808171966,
+            "nllPerWord": 10.00957146212958,
+            "top1": 0.11356826017377855,
+            "top5": 0.21752929425284886,
+            "validTokens": 186214,
+            "chars": 694799,
+            "words": 116402,
+            "docs": 462
+          },
+          "test_clean": {
+            "nllPerToken": 6.218403307557539,
+            "nllPerChar": 1.7098100341895264,
+            "nllPerWord": 10.250923611387496,
+            "top1": 0.12159686529947586,
+            "top5": 0.22322867368921004,
+            "validTokens": 117906,
+            "chars": 428812,
+            "words": 71524,
+            "docs": 275
+          },
+          "test_incomplete": {
+            "nllPerToken": 6.231988056738478,
+            "nllPerChar": 1.6862078019153812,
+            "nllPerWord": 10.080099278077746,
+            "top1": 0.1177075648374099,
+            "top5": 0.22128426309517055,
+            "validTokens": 140968,
+            "chars": 520998,
+            "words": 87153,
+            "docs": 333
+          }
+        },
+        "I_clean_data": {
+          "vocabSize": 1664,
+          "parameters": 950912,
+          "dModel": 128,
+          "blocks": 2,
+          "heads": 2,
+          "dff": 512,
+          "seqLen": 512,
+          "initialLearningRate": 0.0010000000474974513,
+          "optimizerSteps": 181,
+          "processedTokens": 2000000,
+          "actualTokens": 2000000,
+          "durationMs": 116307,
+          "trainTokensPerSec": 17195.869552133576,
+          "trainLoss": 5.904907741892814,
+          "peakGpuUsedMiB": 14775,
+          "exportReloadMaxAbsDiff": 0,
+          "trainWindows": 5791,
+          "test_raw": {
+            "nllPerToken": 5.4485387920624815,
+            "nllPerChar": 2.027842721100965,
+            "nllPerWord": 12.104114145618023,
+            "top1": 0.1071421665873909,
+            "top5": 0.21516990150469273,
+            "validTokens": 258591,
+            "chars": 694799,
+            "words": 116402,
+            "docs": 462
+          },
+          "test_clean": {
+            "nllPerToken": 5.418604821510244,
+            "nllPerChar": 2.060705477184052,
+            "nllPerWord": 12.354667483393653,
+            "top1": 0.11255963404015257,
+            "top5": 0.2203240167281914,
+            "validTokens": 163078,
+            "chars": 428812,
+            "words": 71524,
+            "docs": 275
+          },
+          "test_incomplete": {
+            "nllPerToken": 5.430253960722272,
+            "nllPerChar": 2.038687757848045,
+            "nllPerWord": 12.187213801743091,
+            "top1": 0.10980117485263217,
+            "top5": 0.21798679952351493,
+            "validTokens": 195599,
+            "chars": 520998,
+            "words": 87153,
+            "docs": 333
+          }
+        },
+        "J_incomplete_only": {
+          "vocabSize": 1664,
+          "parameters": 950912,
+          "dModel": 128,
+          "blocks": 2,
+          "heads": 2,
+          "dff": 512,
+          "seqLen": 512,
+          "initialLearningRate": 0.0010000000474974513,
+          "optimizerSteps": 181,
+          "processedTokens": 2000000,
+          "actualTokens": 2000000,
+          "durationMs": 119611,
+          "trainTokensPerSec": 16720.87015408282,
+          "trainLoss": 5.896001083287477,
+          "peakGpuUsedMiB": 14775,
+          "exportReloadMaxAbsDiff": 0,
+          "trainWindows": 5779,
+          "test_raw": {
+            "nllPerToken": 5.442312818340501,
+            "nllPerChar": 2.0255255318552394,
+            "nllPerWord": 12.090282933347266,
+            "top1": 0.108120545571965,
+            "top5": 0.2173277492256111,
+            "validTokens": 258591,
+            "chars": 694799,
+            "words": 116402,
+            "docs": 462
+          },
+          "test_clean": {
+            "nllPerToken": 5.41453501128076,
+            "nllPerChar": 2.059157720795229,
+            "nllPerWord": 12.34538812943409,
+            "top1": 0.11342425097192754,
+            "top5": 0.2226173978096371,
+            "validTokens": 163078,
+            "chars": 428812,
+            "words": 71524,
+            "docs": 275
+          },
+          "test_incomplete": {
+            "nllPerToken": 5.424855802806639,
+            "nllPerChar": 2.036661119952813,
+            "nllPerWord": 12.17509862165589,
+            "top1": 0.11081344996651313,
+            "top5": 0.22036922479153778,
+            "validTokens": 195599,
+            "chars": 520998,
+            "words": 87153,
+            "docs": 333
+          }
+        }
+      },
+      "matrixNotes": {
+        "H_combined_2m_improvement_vs_baseline_raw_nll_char": -0.173,
+        "v8192_improvement_vs_v1664_raw_nll_char": -0.12,
+        "d256l2_improvement_vs_baseline_raw_nll_char": -0.102,
+        "seq256_improvement_vs_baseline_raw_nll_char": -0.069,
+        "lr5e4_change_vs_baseline_raw_nll_char": 0.081
+      },
+      "tokenizerMetrics": {
+        "v1024": {
+          "tokensPerWord": 2.676,
+          "over2TokenWordsPct": 43.5,
+          "rawNllChar": 2.0918
+        },
+        "v1664": {
+          "tokensPerWord": 2.293,
+          "over2TokenWordsPct": 33.1,
+          "rawNllChar": 2.028
+        },
+        "v2048": {
+          "tokensPerWord": 2.177,
+          "over2TokenWordsPct": 29.3,
+          "rawNllChar": 1.9876
+        },
+        "v4096": {
+          "tokensPerWord": 1.835,
+          "over2TokenWordsPct": 18.7,
+          "rawNllChar": 1.8646
+        },
+        "v8192": {
+          "tokensPerWord": 1.611,
+          "over2TokenWordsPct": 13.5,
+          "rawNllChar": 1.7852
+        }
+      },
+      "screeningProtocol": {
+        "newSampleRecords": 1260,
+        "totalRecords": 2187,
+        "oldSampleRecords": 500,
+        "spearmanNewValVsFinal": 0.7,
+        "archive": "datasets/raw_train.evodata",
+        "newProtocol": [
+          {
+            "blocks": 2,
+            "lr": 0.0010000000474974513,
+            "trainLoss": 6.455322501259315,
+            "steps": 82,
+            "valSamples": 1027,
+            "trainValidTokens": 1089394,
+            "dModel": 128,
+            "seqLen": 512,
+            "name": "base_d128_l2_lr1e-3",
+            "trainSamples": 2618,
+            "valValidTokens": 439532,
+            "durationMs": 72884,
+            "valLoss": 6.2882274645286556
+          },
+          {
+            "blocks": 2,
+            "lr": 0.0010000000474974513,
+            "trainLoss": 6.294740800625366,
+            "steps": 82,
+            "valSamples": 1027,
+            "trainValidTokens": 1089394,
+            "dModel": 256,
+            "seqLen": 512,
+            "name": "wide_d256_l2_lr1e-3",
+            "trainSamples": 2618,
+            "valValidTokens": 439532,
+            "durationMs": 87557,
+            "valLoss": 6.029703081120098
+          },
+          {
+            "blocks": 3,
+            "lr": 0.0010000000474974513,
+            "trainLoss": 6.461287021618579,
+            "steps": 82,
+            "valSamples": 1027,
+            "trainValidTokens": 1089394,
+            "dModel": 128,
+            "seqLen": 512,
+            "name": "deep_d128_l3_lr1e-3",
+            "trainSamples": 2618,
+            "valValidTokens": 439532,
+            "durationMs": 106879,
+            "valLoss": 6.286795243603922
+          },
+          {
+            "blocks": 1,
+            "lr": 0.0010000000474974513,
+            "trainLoss": 6.46815004486493,
+            "steps": 82,
+            "valSamples": 1027,
+            "trainValidTokens": 1089394,
+            "dModel": 128,
+            "seqLen": 512,
+            "name": "shallow_d128_l1_lr1e-3",
+            "trainSamples": 2618,
+            "valValidTokens": 439532,
+            "durationMs": 38467,
+            "valLoss": 6.286495886083939
+          },
+          {
+            "blocks": 2,
+            "lr": 0.0005000000237487257,
+            "trainLoss": 6.590504572407299,
+            "steps": 82,
+            "valSamples": 1027,
+            "trainValidTokens": 1089394,
+            "dModel": 128,
+            "seqLen": 512,
+            "name": "lowlr_d128_l2_lr5e-4",
+            "trainSamples": 2618,
+            "valValidTokens": 439532,
+            "durationMs": 72754,
+            "valLoss": 6.35281526362064
+          }
+        ],
+        "newValRecords": 474,
+        "newWinner": "wide_d256_l2_lr1e-3",
+        "finalRankingSource": "2,000,000-token controlled run held-out test_raw nllPerChar",
+        "oldWinner": "wide_d256_l2_lr1e-3",
+        "newSampleCap": 1260,
+        "oldProtocol": [
+          {
+            "blocks": 2,
+            "lr": 0.0010000000474974513,
+            "trainLoss": 6.572239371888166,
+            "steps": 51,
+            "valSamples": 402,
+            "trainValidTokens": 380580,
+            "dModel": 128,
+            "seqLen": 256,
+            "name": "base_d128_l2_lr1e-3",
+            "trainSamples": 1608,
+            "valValidTokens": 94886,
+            "durationMs": 26197,
+            "valLoss": 6.362770732336657
+          },
+          {
+            "blocks": 2,
+            "lr": 0.0010000000474974513,
+            "trainLoss": 6.460158454221047,
+            "steps": 51,
+            "valSamples": 402,
+            "trainValidTokens": 380580,
+            "dModel": 256,
+            "seqLen": 256,
+            "name": "wide_d256_l2_lr1e-3",
+            "trainSamples": 1608,
+            "valValidTokens": 94886,
+            "durationMs": 29797,
+            "valLoss": 6.302348549846473
+          },
+          {
+            "blocks": 3,
+            "lr": 0.0010000000474974513,
+            "trainLoss": 6.569110366706622,
+            "steps": 51,
+            "valSamples": 402,
+            "trainValidTokens": 380580,
+            "dModel": 128,
+            "seqLen": 256,
+            "name": "deep_d128_l3_lr1e-3",
+            "trainSamples": 1608,
+            "valValidTokens": 94886,
+            "durationMs": 34404,
+            "valLoss": 6.364374424216543
+          },
+          {
+            "blocks": 1,
+            "lr": 0.0010000000474974513,
+            "trainLoss": 6.5971692609639145,
+            "steps": 51,
+            "valSamples": 402,
+            "trainValidTokens": 380580,
+            "dModel": 128,
+            "seqLen": 256,
+            "name": "shallow_d128_l1_lr1e-3",
+            "trainSamples": 1608,
+            "valValidTokens": 94886,
+            "durationMs": 12996,
+            "valLoss": 6.354971581646331
+          },
+          {
+            "blocks": 2,
+            "lr": 0.0005000000237487257,
+            "trainLoss": 6.799188851706272,
+            "steps": 51,
+            "valSamples": 402,
+            "trainValidTokens": 380580,
+            "dModel": 128,
+            "seqLen": 256,
+            "name": "lowlr_d128_l2_lr5e-4",
+            "trainSamples": 1608,
+            "valValidTokens": 94886,
+            "durationMs": 23726,
+            "valLoss": 6.528814451159237
+          }
+        ],
+        "spearmanOldValVsFinal": 0.6,
+        "finalWinner": "wide_d256_l2_lr1e-3"
+      },
+      "representativeVerification4M": {
+        "config": {
+          "tokenizer": "v8192",
+          "dModel": 256,
+          "heads": 4,
+          "blocks": 2,
+          "dff": 1024,
+          "seqLen": 512,
+          "lr": 0.001,
+          "archive": "raw_train.evodata",
+          "budgetTokens": 4000000
+        },
+        "metrics": {
+          "parameters": 6292736,
+          "optimizerSteps": 430,
+          "processedTokens": 4000000,
+          "durationMs": 314711,
+          "trainTokensPerSec": 12710.073686652198,
+          "trainLoss": 5.901799519718051,
+          "exportReloadMaxAbsDiff": 0
+        },
+        "eval": {
+          "test_raw": {
+            "nllPerToken": 5.713386475081178,
+            "nllPerChar": 1.5312522745006345,
+            "nllPerWord": 9.13998512972944,
+            "top1": 0.1563684792765313,
+            "top5": 0.28200887151342,
+            "validTokens": 186214,
+            "chars": 694799,
+            "words": 116402,
+            "docs": 462
+          },
+          "test_clean": {
+            "nllPerToken": 5.674408995600456,
+            "nllPerChar": 1.5602335453188516,
+            "nllPerWord": 9.354158982093667,
+            "top1": 0.16281614167217953,
+            "top5": 0.28677929876342173,
+            "validTokens": 117906,
+            "chars": 428812,
+            "words": 71524,
+            "docs": 275
+          },
+          "test_incomplete": {
+            "nllPerToken": 5.684377043251783,
+            "nllPerChar": 1.5380390386011413,
+            "nllPerWord": 9.194350889047048,
+            "top1": 0.15975256795868567,
+            "top5": 0.2851427274275013,
+            "validTokens": 140968,
+            "chars": 520998,
+            "words": 87153,
+            "docs": 333
+          }
+        },
+        "improvementVsBaselineRawNllChar": -0.245,
+        "improvementVsH2mRawNllChar": -0.087,
+        "basicGenerationSummary": {
+          "greedy": {
+            "cases": 6,
+            "heuristicPasses": 0,
+            "degenerateLoops": 6
+          },
+          "sampled": {
+            "cases": 6,
+            "heuristicPasses": 1,
+            "degenerateLoops": 2
+          }
+        }
+      },
+      "basicLanguageDiagnostics": {
+        "utility": "eu.kalafatic.evolution.controller.quality.BasicLanguageGenerationDiagnostics",
+        "prompts": [
+          "Hi!",
+          "How are you?",
+          "Today is a beautiful day.",
+          "The capital of France is",
+          "Tell me something about computers.",
+          "A dog is an animal. A cat is an animal. What is a dog?"
+        ],
+        "separateFromDatasetLearningGate": true,
+        "latestProductionModel": {
+          "greedy": {
+            "cases": 6,
+            "heuristicPasses": 0,
+            "degenerateLoops": 3
+          },
+          "sampled": {
+            "cases": 6,
+            "heuristicPasses": 1,
+            "degenerateLoops": 1
+          }
+        },
+        "H2m": {
+          "greedy": {
+            "cases": 6,
+            "heuristicPasses": 0,
+            "degenerateLoops": 6
+          },
+          "sampled": {
+            "cases": 6,
+            "heuristicPasses": 0,
+            "degenerateLoops": 4
+          }
+        },
+        "H4m": {
+          "greedy": {
+            "cases": 6,
+            "heuristicPasses": 0,
+            "degenerateLoops": 6
+          },
+          "sampled": {
+            "cases": 6,
+            "heuristicPasses": 1,
+            "degenerateLoops": 2
+          }
+        }
+      },
+      "buildAndTests": {
+        "command": "JAVA_HOME=/usr/lib/jvm/java-25-openjdk-amd64 ./mvnw -o -B integration-test -pl eu.kalafatic.evolution.controller.tests -am -Dtest=<focused+streaming+exporter+checkpoint suite> -Dsurefire.failIfNoSpecifiedTests=false",
+        "result": "BUILD SUCCESS",
+        "testsRun": 145,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "log": "/tmp/opencode/forge-latest-20261223/maven_tests_final.log"
+      }
+    },
+    "F": {
+      "title": "Structured Assessment",
+      "assessments": {
+        "datasetSpecificLearning": "IMPROVED/VERIFIED in bounded experiments; partial for production scale. Latest model beats unigram/bigram/trigram baselines (3.198 vs 3.904 nats/token). H combined improves root-disjoint held-out NLL/char 2.0280 -> 1.6769 at 2M (-17.3%) and -> 1.5313 at 4M (-24.5%).",
+        "modelSelectionQuality": "IMPROVED, PARTIALLY VERIFIED. Candidate grid now explores width/depth/LR; independent archive validation; full context; selected LR propagated; streaming warmup/horizon and resume horizon fixed; semantic validation independent. Old/new screening: both choose d256-l2 winner but new protocol gives 0.258 vs 0.060 validation margin and Spearman 0.70 vs 0.60 vs final ranking.",
+        "basicLanguageGeneration": "FAILED/NOT SOLVED at bounded scale. Latest production model 0/6 greedy heuristic passes, 1/6 sampled; H2m 0/6 greedy, 0/6 sampled; H4m 0/6 greedy, 1/6 sampled with premature EOS and repetition. Separate deterministic A-F diagnostics added.",
+        "generalization": "IMPROVED/VERIFIED on root-disjoint splits: raw 2.0280->1.6769 (2M H) / 1.5313 (4M H), clean 2.0617->1.7098 / 1.5602; train/val/test root overlap 0; no same-sample window leakage in candidate validation. No out-of-domain claim beyond measured splits.",
+        "computationalEfficiency": "EXPLICIT TRADE-OFF: H2m params 6.29M and 158s vs baseline 0.95M and 122s (+30%) for -17.3% NLL/char; H4m 315s for -24.5%. Width d256-l2 productive; deeper d128 slower/worse. New candidate screening ~73-107s/candidate vs 13-34s old on 400-root subset but independent and better ranked. Per-process VRAM guard peaks ~1-4 GiB; harness nvidia-smi system-wide sampler was contaminated on two runs; production admission services unchanged."
+      }
+    },
+    "G": {
+      "title": "Remaining Issues, Limitations, Manual Verification and Verdict",
+      "remainingIssues": [
+        "Basic conversational language generation remains weak/failed at tested scale/horizon; 4M verification is bounded, not production 196M-token proof.",
+        "Existing already-prepared .evodata archives still contain incomplete user-final branches; OASST adapter fix applies to new preparation; no training-time legacy-archive filter added because bounded cleaning experiments showed negligible held-out NLL change.",
+        "Branching prefix duplication remains; prefix dedup did not materially improve 1-epoch held-out NLL.",
+        "Production candidate search still uses bounded screening/refinement budget; long-run ranking calibration approximate.",
+        "Standalone GPU memory sampler system-wide contaminated on two runs; per-process VRAM approximate.",
+        "Secondary OllamaProvider self-healing fallback still emits legacy Modelfile temperature 0.2; main Forge OllamaExporter path fixed."
+      ],
+      "manualVerification": [
+        "Run focused Maven command (tests 145 pass) when no concurrent Maven build shares workspace.",
+        "Inspect production artifact/checkpoint hashes and training-report/Modelfile read-only.",
+        "Run BasicLanguageGenerationDiagnostics on any model/tokenizer; report separately from dataset-learning gate.",
+        "Reproduce controlled runs via recorded configs/seeds/archives in /tmp/opencode/forge-latest-20261223."
+      ],
+      "verdict": "PARTIALLY FIXED \u2014 REMAINING ISSUES"
+    }
+  },
+  "verdict": "PARTIALLY FIXED \u2014 REMAINING ISSUES"
+}

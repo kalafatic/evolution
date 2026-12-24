@@ -415,7 +415,8 @@ public class LlmRouter {
                 continue;
             }
             models.add(new LocalModelDescriptor(file.getName(), file.getName(),
-                    LocalModelDescriptor.ORIGIN_EVO_NATIVE, "evo native", true));
+                    LocalModelDescriptor.ORIGIN_EVO_NATIVE, "evo native", true,
+                    file.lastModified()));
         }
         return models;
     }

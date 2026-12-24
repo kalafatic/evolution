@@ -34,7 +34,8 @@ Require-Bundle: org.eclipse.swt,
  eu.kalafatic.evolution.servers;bundle-version="2.6.12";visibility:=reexport,
  org.eclipse.ui.navigator
 Import-Package: java.sql,
- org.json
+ org.json,
+ org.sqlite
 Automatic-Module-Name: eu.kalafatic.evolution.controller
 Bundle-RequiredExecutionEnvironment: JavaSE-25
 Export-Package: eu.kalafatic.evolution.controller,
@@ -45,6 +46,7 @@ Export-Package: eu.kalafatic.evolution.controller,
  eu.kalafatic.evolution.controller.adaptation.orchestration,
  eu.kalafatic.evolution.controller.adaptation.registry,
  eu.kalafatic.evolution.controller.contextual,
+ eu.kalafatic.evolution.controller.clean,
  eu.kalafatic.evolution.controller.memory,
  eu.kalafatic.evolution.controller.resource,
  eu.kalafatic.evolution.controller.agents,

@@ -7,6 +7,7 @@ import eu.kalafatic.evolution.forge.controller.service.gpu.TrainingMemoryRequest
 import eu.kalafatic.evolution.forge.controller.service.impl.ForgeAutoConfigurator;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -16,26 +17,46 @@ import java.util.Set;
  * {@link DatasetProfile} and a {@link HardwareProfile} into a bounded, ranked set of
  * {@link TrainingConfiguration} architecture candidates.
  *
- * <p>It deliberately does NOT use {@code tokens/20} or raw byte count as the sole sizing
- * authority. Instead it sizes from {@link DatasetProfile#effectiveTokens} (raw tokens scaled
- * by measured type diversity) and explores several genuinely different architectures
- * (dModel / block count), rejecting any candidate that cannot fit the hardware budget.</p>
+ * <p>Sizing uses the measured {@link DatasetProfile#effectiveTokens} (raw tokens scaled by
+ * measured content uniqueness), the measured content diversity and tokenizer fragmentation,
+ * and the measured workload/memory derived by the shared admission estimators. Candidates
+ * are explored over a wider architecture grid and ranked by closeness to a data-fit
+ * parameter target instead of "largest model that still fits". Ranking purely by capacity
+ * (minimum tokens/parameter) selected models with more parameters than training tokens on
+ * medium corpora; the balanced target prefers a model whose capacity is proportionate to
+ * the unique learnable content while still respecting the feasibility band
+ * [MIN_TOKENS_PER_PARAM, MAX_TOKENS_PER_PARAM].</p>
  */
 public final class AutoSizingService {
 
-    private static final String ALGORITHM_VERSION = "auto-sizing-v3";
+    public static final String ALGORITHM_VERSION = "auto-sizing-v4";
 
     /**
-     * Reference single-epoch tokens-per-parameter BAND for candidate ranking. A candidate
-     * is only considered when it has at least {@link #MIN_TOKENS_PER_PARAM} tokens per
-     * parameter (an absurdly over-parameterised model can never be trained) and at most
-     * {@link #MAX_TOKENS_PER_PARAM} (an absurdly under-parameterised model cannot fit the
-     * data). Within that band candidates are ranked to prefer MORE capacity (lower
-     * tokens/param), so even a small corpus yields a model large enough to actually learn
-     * and produce valid text, rather than collapsing onto a sub-functional tiny model.
+     * Hard feasibility band on effective tokens per parameter. It only rejects absurdly
+     * over- or under-parameterized workloads; it is NOT used as the ranking preference.
      */
     private static final double MIN_TOKENS_PER_PARAM = 0.5;
     private static final double MAX_TOKENS_PER_PARAM = 500.0;
+
+    /**
+     * Balanced tokens-per-parameter target before diversity/fragmentation adjustment.
+     * Calibrated from the controlled Forge runs: small-corpus models around 0.5–2
+     * tokens/parameter learned coherent language while models with >1 token/parameter
+     * further toward the data limit did not generalize better; at production corpus sizes
+     * a 4:1 token/parameter ratio selects proportionate capacity rather than the largest
+     * grid entry that barely fits the band.
+     */
+    private static final double TARGET_TOKENS_PER_PARAMETER = 4.0;
+
+    /**
+     * Reference token density of compact English subword encoding (roughly 4 characters per
+     * token). Only used to normalize the measured fragmentation factor; the factor is
+     * clamped so an inconsistent preliminary character estimate cannot dominate sizing.
+     */
+    private static final double REFERENCE_TOKEN_FRAGMENTATION = 0.25;
+
+    private static final double MIN_FRAGMENTATION_SCALE = 0.75;
+    private static final double MAX_FRAGMENTATION_SCALE = 1.5;
 
     private AutoSizingService() {}
 
@@ -70,18 +91,20 @@ public final class AutoSizingService {
                 : ForgeAutoConfigurator.suggestVocabularySize(sizingTokens);
         if (fixedVocabSize <= 0) vocab = Math.max(1024, vocab);
 
-        // Genuinely different architectures: vary width (dModel) and depth (blocks).
-        // When the caller supplies the ACTUAL compacted tokenizer vocabulary and it is
-        // small (<1024), the legacy 1024-vocabulary floor and >=787k minimum grid made
-        // every small corpus infeasible. Include genuinely small architectures only for
-        // that actual-vocabulary case; the default no-vocab grid (and its resource
-        // admission behavior) is unchanged.
+        // A wider, genuinely different architecture search space: vary width (dModel) and
+        // depth (blocks) across a broad grid instead of a narrow 4x4 grid. When the caller
+        // supplies the ACTUAL compacted tokenizer vocabulary and it is small (<1024), the
+        // legacy 1024-vocabulary floor and >=787k minimum grid made every small corpus
+        // infeasible, so include genuinely small architectures for that actual-vocabulary
+        // case. Otherwise start at dModel=128; if no candidate is feasible (e.g. a small
+        // corpus with a large fixed tokenizer vocabulary), a bounded fallback explores
+        // dModel 64/32/16 rather than returning nothing.
         int[] dModels = actualSmallVocab
                 ? new int[] { 16, 32, 64, 128, 256, 512 }
-                : new int[] { 128, 256, 512, 1024 };
+                : new int[] { 128, 256, 384, 512, 768, 1024 };
         int[] blocksPerD = actualSmallVocab
                 ? new int[] { 1, 2, 4, 6 }
-                : new int[] { 2, 4, 6, 8 };
+                : new int[] { 1, 2, 3, 4, 6, 8 };
 
         List<TrainingConfiguration> candidates = new ArrayList<>();
         Set<String> seen = new LinkedHashSet<>();
@@ -93,6 +116,87 @@ public final class AutoSizingService {
             return candidates;
         }
 
+        // Measured data drivers for the balanced capacity target.
+        double diversity = clamp(profile.contentDiversity > 0.0 ? profile.contentDiversity : 1.0,
+                0.05, 1.0);
+        double fragmentation = profile.tokenFragmentation > 0.0
+                ? profile.tokenFragmentation : REFERENCE_TOKEN_FRAGMENTATION;
+        double fragmentationScale = clamp(fragmentation / REFERENCE_TOKEN_FRAGMENTATION,
+                MIN_FRAGMENTATION_SCALE, MAX_FRAGMENTATION_SCALE);
+        // Lower diversity means fewer distinct learnable documents per raw token; target a
+        // smaller model (higher tokens/parameter). Higher fragmentation means the same text
+        // is split into more, shorter token units, so raw token counts overstate learnable
+        // content; also target a smaller model. Both factors use measured profile values.
+        double targetTokensPerParam = TARGET_TOKENS_PER_PARAMETER
+                * (2.0 - diversity) * fragmentationScale;
+        double targetParams = Math.max(1.0, sizingTokens / Math.max(0.25, targetTokensPerParam));
+        double avgDocTokens = profile.totalDocuments > 0
+                ? (double) profile.rawTokens / (double) profile.totalDocuments : 0.0;
+
+        collectCandidates(profile, hw, sizingTokens, vocab, dModels, blocksPerD,
+                targetParams, targetTokensPerParam, diversity, fragmentation, avgDocTokens,
+                memoryEstimator, seen, candidates);
+
+        if (candidates.isEmpty() && !actualSmallVocab) {
+            // Explicit bounded fallback for small corpora with a large fixed tokenizer
+            // vocabulary. Candidate ranking, feasibility and memory checks are unchanged.
+            collectCandidates(profile, hw, sizingTokens, vocab, new int[] { 64, 32, 16 },
+                    new int[] { 1, 2, 4 }, targetParams, targetTokensPerParam,
+                    diversity, fragmentation, avgDocTokens, memoryEstimator, seen, candidates);
+        }
+
+        if (candidates.isEmpty()) {
+            return candidates;
+        }
+
+        final double target = targetParams;
+        candidates.sort((a, b) -> {
+            int scoreCmp = Double.compare(capacityScore(a.paramCount, target),
+                    capacityScore(b.paramCount, target));
+            if (scoreCmp != 0) return scoreCmp;
+            int paramsCmp = Long.compare(a.paramCount, b.paramCount);
+            if (paramsCmp != 0) return paramsCmp;
+            return a.configurationId().compareTo(b.configurationId());
+        });
+
+        if (candidates.size() > budget) {
+            // Keep the best-scoring candidate first, then ensure genuine exploration across
+            // widths before filling remaining slots with the next best candidates.
+            List<TrainingConfiguration> selected = new ArrayList<>();
+            Set<Integer> widths = new HashSet<>();
+            for (TrainingConfiguration c : candidates) {
+                if (selected.size() >= budget) break;
+                if (widths.add(c.dModel)) {
+                    selected.add(c);
+                }
+            }
+            for (TrainingConfiguration c : candidates) {
+                if (selected.size() >= budget) break;
+                if (!selected.contains(c)) {
+                    selected.add(c);
+                }
+            }
+            selected.sort((a, b) -> {
+                int scoreCmp = Double.compare(capacityScore(a.paramCount, target),
+                        capacityScore(b.paramCount, target));
+                if (scoreCmp != 0) return scoreCmp;
+                int paramsCmp = Long.compare(a.paramCount, b.paramCount);
+                if (paramsCmp != 0) return paramsCmp;
+                return a.configurationId().compareTo(b.configurationId());
+            });
+            return selected;
+        }
+        return candidates;
+    }
+
+    private static void collectCandidates(DatasetProfile profile, HardwareProfile hw,
+                                          long sizingTokens, int vocab, int[] dModels,
+                                          int[] blocksPerD, double targetParams,
+                                          double targetTokensPerParam, double diversity,
+                                          double fragmentation, double avgDocTokens,
+                                          TrainingMemoryEstimator memoryEstimator,
+                                          Set<String> seen,
+                                          List<TrainingConfiguration> candidates) {
         for (int dModel : dModels) {
             for (int blocks : blocksPerD) {
                 int heads = Math.max(1, dModel / 64);
@@ -158,8 +262,13 @@ public final class AutoSizingService {
                 int epochs = ForgeAutoConfigurator.suggestEpochs(sizingTokens, params);
                 float lr = ForgeAutoConfigurator.suggestLearningRate(params);
                 long workload = sizingTokens * epochs;
+                // StreamingTrainingData uses a sliding window with stride seqLen/2, so long
+                // documents produce up to ~2x the raw token positions. Use that measured
+                // document-length/seqLen overlap for duration admission and rationale.
+                double windowOverlap = windowOverlapFactor(avgDocTokens, seqLen);
+                double streamingWorkload = workload * windowOverlap;
                 double throughput = hw.throughputTokensPerSec > 0 ? hw.throughputTokensPerSec : 2000.0;
-                double duration = workload / throughput;
+                double duration = streamingWorkload / throughput;
                 if (hw.timeBudgetSeconds > 0 && duration > hw.timeBudgetSeconds) {
                     continue; // exceeds the explicit time budget
                 }
@@ -179,32 +288,33 @@ public final class AutoSizingService {
                         .datasetProfileId(profile.profileId)
                         .hardwareProfileId(hw.toString())
                         .algorithmVersion(ALGORITHM_VERSION)
-                        .rationale(String.format("effectiveTokens=%d params=%d tokens/param=%.1f batch=%d acc=%d vramBase=%d vramRequiredWithMargin=%d",
+                        .rationale(String.format(java.util.Locale.ROOT,
+                                "effectiveTokens=%d params=%d tokens/param=%.1f batch=%d acc=%d vramBase=%d vramRequiredWithMargin=%d"
+                                        + " targetParams=%.0f targetTokensPerParam=%.2f diversity=%.3f fragmentation=%.3f windowOverlap=%.2f capacityScore=%.3f",
                                 sizingTokens, params, tokensPerParam, batchSize, accumulationSteps,
-                                deviceBytesBase, deviceBytes))
+                                deviceBytesBase, deviceBytes, targetParams, targetTokensPerParam,
+                                diversity, fragmentation, windowOverlap,
+                                capacityScore(params, targetParams)))
                         .seed(42)
                         .build());
             }
         }
+    }
 
-        // Rank by capacity, not by a fixed tokens/parameter anchor. Within the feasible
-        // band the LARGER model (lower tokens/parameter) is ranked first, because it has
-        // the capacity to actually fit/learn the corpus and produce valid text. The final
-        // candidate search still validates quality by measured loss; sizing must not
-        // pre-collapse a small corpus onto a sub-functional tiny architecture.
-        candidates.sort((a, b) -> {
-            double ta = (double) sizingTokens / Math.max(1, a.paramCount);
-            double tb = (double) sizingTokens / Math.max(1, b.paramCount);
-            int cmp = Double.compare(ta, tb);
-            if (cmp != 0) return cmp;
-            int byId = a.configurationId().compareTo(b.configurationId());
-            return byId;
-        });
+    /** Absolute log-distance of a candidate's parameter count from the measured target. */
+    private static double capacityScore(long paramCount, double targetParams) {
+        return Math.abs(Math.log(Math.max(1.0, paramCount) / Math.max(1.0, targetParams)));
+    }
 
-        if (candidates.size() > budget) {
-            candidates = new ArrayList<>(candidates.subList(0, budget));
+    /**
+     * Estimated fraction of positions emitted by the production sliding window
+     * (stride seqLen/2) for a document of average length {@code avgDocTokens}.
+     */
+    private static double windowOverlapFactor(double avgDocTokens, int seqLen) {
+        if (avgDocTokens <= seqLen || avgDocTokens <= 0.0) {
+            return 1.0;
         }
-        return candidates;
+        return Math.min(2.0, 2.0 - (seqLen / (2.0 * avgDocTokens)));
     }
 
     /**
@@ -263,5 +373,9 @@ public final class AutoSizingService {
         long tokensInFlight = (long) Math.max(1, batch) * Math.max(1, seqLen);
         long activations = tokensInFlight * 256L * 4L * 2L; // conservative per-token × forward/backward
         return modelAndOptimizer + activations;
+    }
+
+    private static double clamp(double value, double lo, double hi) {
+        return Math.max(lo, Math.min(hi, value));
     }
 }

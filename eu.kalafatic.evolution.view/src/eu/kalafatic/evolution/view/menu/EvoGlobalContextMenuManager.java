@@ -229,11 +229,76 @@ public class EvoGlobalContextMenuManager {
         manager.add(new Separator("PROCESS"));
         addProcessAndSessionActions(manager, control);
 
+        addCleanActions(manager, control);
+
         manager.add(new Separator("AI_ASSIST"));
         addAiSmartProposals(manager, control);
 
         manager.add(new Separator("NAVIGATION"));
         addQuickNavigationActions(manager);
+    }
+
+    /**
+     * Adds the unified CLEAN section to a context menu. All scope actions preview
+     * through the single shared UnifiedCleanService; no deletion occurs without
+     * explicit confirmation. A context-specific action is ordered first based on
+     * the selected object/active part where derivable.
+     */
+    public void addCleanActions(IMenuManager manager, Control control) {
+        if (manager.find("evo_clean_menu") != null) {
+            return;
+        }
+        manager.add(new Separator("CLEAN"));
+        org.eclipse.jface.action.MenuManager cleanMenu =
+                new org.eclipse.jface.action.MenuManager("CLEAN",
+                        "evo_clean_menu");
+        Object selected = selectedContextObject(control);
+        IWorkbenchPart activePart = getActivePart();
+        String activePartId = activePart == null || activePart.getSite() == null
+                ? null : activePart.getSite().getId();
+        eu.kalafatic.evolution.controller.clean.CleanScope contextScope =
+                CleanContextSupport.scopeForContext(selected, activePartId);
+        if (contextScope != eu.kalafatic.evolution.controller.clean.CleanScope.GLOBAL) {
+            cleanMenu.add(CleanContextSupport.action(
+                    CleanContextSupport.labelForScope(contextScope), contextScope));
+            cleanMenu.add(new Separator());
+        }
+        cleanMenu.add(CleanContextSupport.action("CLEAN ALL",
+                eu.kalafatic.evolution.controller.clean.CleanScope.GLOBAL));
+        cleanMenu.add(CleanContextSupport.action("CLEAN SESSIONS",
+                eu.kalafatic.evolution.controller.clean.CleanScope.SESSIONS_CHATS));
+        cleanMenu.add(CleanContextSupport.action("CLEAN PROJECTS",
+                eu.kalafatic.evolution.controller.clean.CleanScope.PROJECTS));
+        cleanMenu.add(CleanContextSupport.action("CLEAN REPOSITORIES",
+                eu.kalafatic.evolution.controller.clean.CleanScope.REPOSITORIES));
+        cleanMenu.add(CleanContextSupport.action("CLEAN EVO MODELS",
+                eu.kalafatic.evolution.controller.clean.CleanScope.EVO_MODELS));
+        cleanMenu.add(CleanContextSupport.action("CLEAN SETTINGS",
+                eu.kalafatic.evolution.controller.clean.CleanScope.SETTINGS));
+        cleanMenu.add(new Separator());
+        cleanMenu.add(CleanContextSupport.manifestBrowserAction());
+        manager.add(cleanMenu);
+    }
+
+    private Object selectedContextObject(Control control) {
+        if (control instanceof Tree) {
+            TreeItem[] selection = ((Tree) control).getSelection();
+            if (selection.length > 0 && selection[0].getData() != null) {
+                return selection[0].getData();
+            }
+        } else if (control instanceof Table) {
+            TableItem[] selection = ((Table) control).getSelection();
+            if (selection.length > 0 && selection[0].getData() != null) {
+                return selection[0].getData();
+            }
+        } else if (control instanceof Combo) {
+            Combo combo = (Combo) control;
+            String text = combo.getText();
+            if (text != null && !text.isBlank()) {
+                return text;
+            }
+        }
+        return null;
     }
 
     /**
@@ -262,6 +327,8 @@ public class EvoGlobalContextMenuManager {
         //     v1.0): forge-session and connected-harness operations resolved from the
         //     single EVO registry — same ids/domain operations as the web surface.
         addContextualActions(manager);
+
+        addCleanActions(manager, control);
 
         manager.add(new Separator("AI_ASSIST"));
 

@@ -46,6 +46,15 @@ public final class ContextualActionIds {
     public static final String PROJECT_DIAGNOSTICS = "eu.kalafatic.contextual.project.diagnostics";
     public static final String PROJECT_CREATE_SESSION = "eu.kalafatic.contextual.project.create-session";
 
+    // unified CLEAN contextual actions (preview-only; execution requires explicit
+    // confirmation in the CLEAN surface)
+    public static final String CLEAN_SESSIONS = "eu.kalafatic.contextual.clean.sessions";
+    public static final String CLEAN_CHATS = "eu.kalafatic.contextual.clean.chats";
+    public static final String CLEAN_PROJECTS = "eu.kalafatic.contextual.clean.projects";
+    public static final String CLEAN_REPOSITORIES = "eu.kalafatic.contextual.clean.repositories";
+    public static final String CLEAN_EVO_MODELS = "eu.kalafatic.contextual.clean.evo-models";
+    public static final String CLEAN_ALL = "eu.kalafatic.contextual.clean.all";
+
     private ContextualActionIds() {
     }
 }

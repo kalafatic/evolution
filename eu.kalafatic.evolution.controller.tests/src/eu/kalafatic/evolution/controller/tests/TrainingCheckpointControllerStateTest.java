@@ -69,6 +69,37 @@ public class TrainingCheckpointControllerStateTest {
         assertEquals(c.getBestLoss(), restored.getBestLoss(), 1e-9);
     }
 
+
+    @Test
+    public void testBestValidationWeightsRoundTripThroughInMemorySaveAtomic() throws Exception {
+        EvoLlmModel model = new EvoLlmModel(50, 32, 2, 1, 64, 16);
+        TrainingCheckpoint chk = TrainingCheckpoint.capture(
+                "run-best", "m", model, 2, 20, 4.0f, 4.2f, 0.001f, 42L, "fp",
+                Collections.emptyMap(), Collections.emptyMap(), Collections.emptyMap());
+        float[] best = new float[chk.getBestValidationWeightsLength() == 0 ? 1 : 1];
+        // Build a best array matching the model parameter payload length.
+        int total = 0;
+        for (eu.kalafatic.evolution.forge.math.api.Tensor t : model.parameters()) total += t.getData().length;
+        best = new float[total];
+        int pos = 0;
+        for (eu.kalafatic.evolution.forge.math.api.Tensor t : model.parameters()) {
+            for (int i = 0; i < t.getData().length; i++) best[pos++] = t.getData()[i] + 0.125f;
+        }
+        chk.setBestValidationWeights(best);
+        assertEquals(best.length, chk.getBestValidationWeightsLength());
+
+        Path file = tempFolder.newFolder("best").toPath().resolve("best.chk");
+        chk.saveAtomic(file);
+        TrainingCheckpoint loaded = TrainingCheckpoint.load(file);
+        float[] roundTrip = loaded.getBestValidationWeights();
+        assertEquals("best-validation weights length must survive saveAtomic(Path)",
+                best.length, roundTrip == null ? -1 : roundTrip.length);
+        for (int i = 0; i < best.length; i++) {
+            assertEquals("best-validation weight[" + i + "] must survive without offset corruption",
+                    best[i], roundTrip[i], 0.0f);
+        }
+    }
+
     @Test
     public void testLegacyCheckpointWithoutControllerTrailerLoadsWithNoControllerState() throws Exception {
         // Hand-craft a legacy-format checkpoint: identical field order to

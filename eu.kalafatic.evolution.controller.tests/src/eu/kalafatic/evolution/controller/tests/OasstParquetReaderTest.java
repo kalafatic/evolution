@@ -99,6 +99,22 @@ public class OasstParquetReaderTest {
     }
 
     @Test
+    public void testIncompleteUserFinalBranchIsNotEmittedAsSupervisedSample() {
+        List<JSONObject> raw = new ArrayList<>();
+        raw.add(msg("u1", null, "prompter", "How do I bake bread?", "t1"));
+        raw.add(msg("a1", "u1", "assistant", "Mix flour, water, yeast and salt.", "t1"));
+        raw.add(msg("a2", "u1", "assistant", "Combine the ingredients and knead well.", "t1"));
+        raw.add(msg("u2", "a2", "prompter", "How long should it rise?", "t1"));
+        List<NormalizedSample> samples =
+                OASST1Adapter.convertFlatMessages(raw, "test", new DatasetPreparationContext());
+        assertEquals("only the assistant-final path may be trained; the user-final leaf is incomplete",
+                1, samples.size());
+        List<NormalizedMessage> messages = samples.get(0).getConversationMessages();
+        assertEquals(2, messages.size());
+        assertEquals("assistant", messages.get(messages.size() - 1).getRole());
+    }
+
+    @Test
     public void testReadRealOasstParquetWhenPresent() {
         Assume.assumeTrue("OASST1 dataset directory not present; skipping",
                 OASST_DIR.exists() && OASST_DIR.isDirectory());

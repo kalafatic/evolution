@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Evolution Unified CLEAN</title>
+    <base href="/">
+    <link rel="stylesheet" href="/evo-style.css">
+    <style>
+        html, body { margin: 0; padding: 0; height: 100%; overflow: hidden;
+            background: var(--evo-bg, #f2f3f5); color: var(--evo-text, #202428);
+            font-family: var(--evo-font-family, 'Segoe UI', sans-serif); }
+        #clean-layout { display: flex; flex-direction: column; height: 100%; }
+        .topbar { height: 37px; min-height: 37px; background: var(--evo-surface-alt, #f8f9fa);
+            border-bottom: 1px solid var(--evo-border, #c8ccd1); display: flex;
+            align-items: center; gap: 10px; padding: 0 12px; font-size: 12px; }
+        .brand { font-weight: 700; color: var(--evo-primary, #2864a5); }
+        .views { display: flex; gap: 4px; margin-left: 10px; }
+        .view-btn { padding: 5px 9px; border-radius: 4px; text-decoration: none;
+            color: var(--evo-text, #202428); }
+        .view-btn:hover { background: var(--evo-surface-hover, #e9edf2); }
+        .view-btn.active { background: var(--evo-primary, #2864a5); color: #fff; }
+        .top-actions { margin-left: auto; display: flex; gap: 6px; align-items: center; }
+        .clean-main { flex: 1; overflow: auto; padding: 14px 18px; }
+        h1 { font-size: 18px; margin: 0 0 6px 0; }
+        .muted { color: var(--evo-text-secondary, #555b62); font-size: 12px; }
+        .panel { background: var(--evo-surface, #fff); border: 1px solid var(--evo-border, #c8ccd1);
+            border-radius: 6px; padding: 12px; margin-bottom: 12px; }
+        .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+        select, button, input { font-size: 12px; padding: 5px 8px; border-radius: 4px;
+            border: 1px solid var(--evo-border, #c8ccd1); background: var(--evo-surface, #fff);
+            color: var(--evo-text, #202428); }
+        button { cursor: pointer; }
+        button.primary { background: var(--evo-primary, #2864a5); color: #fff; border-color: var(--evo-primary, #2864a5); }
+        button.danger { background: var(--evo-danger, #a52a2a); color: #fff; border-color: var(--evo-danger, #a52a2a); }
+        button:disabled { opacity: .5; cursor: default; }
+        table.clean-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+        table.clean-table th, table.clean-table td { border: 1px solid var(--evo-border, #c8ccd1);
+            padding: 5px 7px; text-align: left; vertical-align: top; }
+        table.clean-table th { background: var(--evo-surface-alt, #f1f4f8); position: sticky; top: 0; }
+        table.clean-table tr.clickable:hover { background: var(--evo-surface-hover, #eef3f8); cursor: context-menu; }
+        pre.details { margin: 8px 0 0 0; padding: 8px; max-height: 320px; overflow: auto;
+            background: var(--evo-surface-alt, #f8f9fa); border: 1px solid var(--evo-border, #c8ccd1);
+            font-size: 11px; white-space: pre-wrap; word-break: break-word; }
+        .status-chip { display: inline-block; padding: 1px 6px; border-radius: 9px; font-size: 11px;
+            font-weight: 600; background: var(--evo-surface-alt, #e9edf2); }
+        .status-SUCCESS, .status-READY { background: #d7efdc; color: #1f6b34; }
+        .status-PARTIAL_SUCCESS, .status-PARTIAL { background: #fff0cc; color: #8a5a00; }
+        .status-FAILED { background: #f7d7d7; color: #9c1f1f; }
+        .status-BLOCKED { background: #ffe3c2; color: #8a4500; }
+        .status-UNAVAILABLE { background: #e2e2e6; color: #555; }
+        #clean-progress { font-size: 12px; color: var(--evo-primary, #2864a5); min-height: 18px; }
+        .manifest-item { border: 1px solid var(--evo-border, #c8ccd1); border-radius: 4px;
+            padding: 6px 8px; margin-bottom: 6px; font-size: 12px; }
+        #clean-context-menu { position: fixed; z-index: 10000; min-width: 210px;
+            background: var(--evo-surface, #fff); border: 1px solid var(--evo-border, #c8ccd1);
+            box-shadow: 2px 2px 8px rgba(0,0,0,.25); padding: 4px 0; display: none; }
+        #clean-context-menu .ctx-item { padding: 6px 12px; cursor: pointer; font-size: 12px; }
+        #clean-context-menu .ctx-item:hover { background: var(--evo-primary, #2864a5); color: #fff; }
+        .warn { color: var(--evo-warning, #9a6a00); font-size: 12px; }
+        .error { color: var(--evo-danger, #a52a2a); font-size: 12px; white-space: pre-wrap; }
+    </style>
+    <script src="/auth-integration.js"></script>
+</head>
+<body>
+<div id="clean-layout">
+    <header id="evo-global-nav" class="topbar">
+        <span class="brand">EVOLUTION AI PLATFORM</span>
+        <nav class="views" id="nav">
+            <a class="view-btn" href="/experimental/chat">Chat</a>
+            <a class="view-btn" href="/experimental/architecture">Architecture</a>
+            <a class="view-btn" href="/experimental/forge">Forge Lab</a>
+            <a class="view-btn" href="/mcp">MCP Tools</a>
+            <a class="view-btn" href="/develop">Develop</a>
+            <a class="view-btn" href="/mutation">Mutation</a>
+            <a class="view-btn" href="/admin">Admin</a>
+            <a class="view-btn active" id="nav-clean" href="/clean">CLEAN</a>
+        </nav>
+        <div class="top-actions">
+            <span class="tag" id="global-session-badge">Session: Active</span>
+            <a class="btn" href="/server/status">Analytics</a>
+        </div>
+    </header>
+
+    <main class="clean-main">
+        <h1>Unified CLEAN</h1>
+        <p class="muted">Safe retention and cleanup across Evolution-owned data, EVO-Code,
+            EVO-Studio and ENR. Workflow: DISCOVER → PREVIEW → CONFIRM → EXECUTE → VERIFY → REPORT.
+            Preview is read-only. Deletion requires explicit confirmation. Working trees, source
+            repositories, Git data, Ollama/external/third-party/shared models are never deleted.
+            Distributed atomicity is not claimed.</p>
+
+        <div class="panel">
+            <div class="row">
+                <label for="clean-scope">Scope:</label>
+                <select id="clean-scope" aria-label="CLEAN scope">
+                    <option value="GLOBAL">CLEAN ALL (GLOBAL)</option>
+                    <option value="SESSIONS_CHATS">CLEAN SESSIONS (sessions/chats)</option>
+                    <option value="PROJECTS">CLEAN PROJECTS</option>
+                    <option value="REPOSITORIES">CLEAN REPOSITORIES</option>
+                    <option value="EVO_MODELS">CLEAN EVO MODELS</option>
+                    <option value="SETTINGS">CLEAN SETTINGS</option>
+                </select>
+                <button id="clean-preview-btn" class="primary">Preview CLEAN</button>
+                <button id="clean-manifests-btn">Refresh Manifests</button>
+                <span id="clean-operation" class="muted"></span>
+            </div>
+            <div id="clean-progress" role="status" aria-live="polite"></div>
+            <div id="clean-error" class="error"></div>
+        </div>
+
+        <div class="panel">
+            <div class="row">
+                <strong>Preview / Report</strong>
+                <span class="muted">Right-click a row for context CLEAN actions.</span>
+            </div>
+            <table id="clean-table" class="clean-table">
+                <thead>
+                <tr>
+                    <th>Application</th>
+                    <th>Category</th>
+                    <th>Found</th>
+                    <th>Retained</th>
+                    <th>To delete</th>
+                    <th>Blocked</th>
+                    <th>Excluded</th>
+                    <th>Status</th>
+                </tr>
+                </thead>
+                <tbody id="clean-table-body"></tbody>
+            </table>
+            <pre id="clean-details" class="details">No preview yet. Click "Preview CLEAN".</pre>
+        </div>
+
+        <div class="panel">
+            <div class="row">
+                <label class="checkbox-label">
+                    <input type="checkbox" id="clean-confirm-check">
+                    I reviewed the preview and explicitly confirm permanent deletion of the listed obsolete items.
+                </label>
+                <button id="clean-execute-btn" class="danger" disabled>Confirm and Execute CLEAN</button>
+                <span id="clean-execute-hint" class="muted">Preview first; execution remains disabled until reviewed.</span>
+            </div>
+        </div>
+
+        <div class="panel" id="clean-report-panel">
+            <strong>Consolidated Report</strong>
+            <div id="clean-report-summary" class="muted">No execution yet.</div>
+            <pre id="clean-report-details" class="details">No execution report yet.</pre>
+        </div>
+
+        <div class="panel">
+            <div class="row">
+                <strong>CLEAN Manifests</strong>
+                <span class="muted">Consolidated and individual per-application manifests.</span>
+            </div>
+            <div id="clean-manifests" class="muted">No manifests loaded.</div>
+            <pre id="clean-manifest-detail" class="details"></pre>
+        </div>
+    </main>
+</div>
+<div id="clean-context-menu"></div>
+<script src="/clean.js"></script>
+</body>
+</html>

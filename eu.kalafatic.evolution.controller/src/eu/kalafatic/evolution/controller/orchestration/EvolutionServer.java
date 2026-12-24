@@ -100,6 +100,8 @@ public class EvolutionServer extends NanoHTTPD {
     private final EvolutionDashboardController evolutionDashboardController;
     private final eu.kalafatic.evolution.servers.mcp.demo.DemoDocumentController demoDocumentController;
     private final eu.kalafatic.evolution.controller.teip.controller.TeipApiController teipApiController = new eu.kalafatic.evolution.controller.teip.controller.TeipApiController();
+    private final eu.kalafatic.evolution.controller.clean.EvolutionCleanApiController cleanApiController =
+            new eu.kalafatic.evolution.controller.clean.EvolutionCleanApiController(null);
 
     private SessionController sessionController;
     private ModelController modelController;
@@ -149,6 +151,12 @@ public class EvolutionServer extends NanoHTTPD {
             new eu.kalafatic.evolution.servers.mcp.demo.DemoDocumentService("docs")
         );
         this.demoDocumentController.setMcpDispatcher(dispatcher);
+    }
+
+    /** Test seam: bind the unified CLEAN service used by the HTTP API. */
+    public void setUnifiedCleanService(
+            eu.kalafatic.evolution.controller.clean.UnifiedCleanService service) {
+        cleanApiController.setServiceSupplier(service == null ? null : () -> service);
     }
 
     public void setForgeControllers(SessionController sc, ModelController mc, DatasetController dc, TrainingController tc, SnapshotController snc) {
@@ -271,6 +279,9 @@ public class EvolutionServer extends NanoHTTPD {
         if (uri.endsWith("/creatic.js")) {
             return handleGetResource("/creatic.js", "application/javascript");
         }
+        if (uri.endsWith("/clean.js")) {
+            return handleGetResource("clean.js", "application/javascript");
+        }
         if (uri.endsWith("/evo-style.css")) {
             String css = eu.kalafatic.evolution.controller.ui.EvoStyleManager.getInstance().getEvoStyleCss();
             return newFixedLengthResponse(Response.Status.OK, "text/css", css);
@@ -376,6 +387,12 @@ public class EvolutionServer extends NanoHTTPD {
             } else if (Method.GET.equals(method) && "/experimental/chat".equals(uri)) {
                 updateSessionWorkflow(session, "CHAT");
                 return handleGetChat();
+            } else if (Method.GET.equals(method) && ("/clean".equals(uri)
+                    || "/clean.html".equals(uri) || "/experimental/clean".equals(uri))) {
+                updateSessionWorkflow(session, "CLEAN");
+                return handleGetCleanPage();
+            } else if (uri.startsWith("/api/v1/clean") || uri.startsWith("/api/clean")) {
+                return cleanApiController.handle(session);
             } else if (Method.GET.equals(method) && "/experimental/forge".equals(uri)) {
                 updateSessionWorkflow(session, "FORGE");
                 return handleGetForge();
@@ -1794,6 +1811,25 @@ public class EvolutionServer extends NanoHTTPD {
             }
         } catch (IOException e) {
             return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "text/plain", e.getMessage());
+        }
+    }
+
+    private Response handleGetCleanPage() {
+        try (InputStream is = getClass().getResourceAsStream("clean.html")) {
+            if (is == null) {
+                return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain",
+                        "clean.html not found");
+            }
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(is, StandardCharsets.UTF_8))) {
+                String content = reader.lines().collect(Collectors.joining("\n"));
+                content = eu.kalafatic.evolution.controller.ui.EvoStyleManager
+                        .getInstance().injectEvoStyle(content);
+                return newFixedLengthResponse(Response.Status.OK, "text/html", content);
+            }
+        } catch (IOException e) {
+            return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "text/plain",
+                    e.getMessage());
         }
     }
 

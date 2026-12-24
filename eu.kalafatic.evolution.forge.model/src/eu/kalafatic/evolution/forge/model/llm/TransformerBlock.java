@@ -10,9 +10,6 @@ public class TransformerBlock {
     private final RMSNorm attnNorm;
     private final RMSNorm ffnNorm;
     
-    private Tensor attnOutput;  // Cached for backward
-    private Tensor ffnOutput;   // Cached for backward
-    
     public TransformerBlock(int dModel, int numHeads, int dff) {
         this(dModel, numHeads, dff, null);
     }
@@ -41,7 +38,6 @@ public class TransformerBlock {
         // 1. Attention with residual
         Tensor norm1 = attnNorm.forward(x);
         Tensor attnOut = attention.forward(norm1, attentionMask);
-        this.attnOutput = attnOut;
 
         // Add & Norm
         Tensor afterAttn = x.add(attnOut);
@@ -49,7 +45,6 @@ public class TransformerBlock {
         // 2. FFN with residual
         Tensor norm2 = ffnNorm.forward(afterAttn);
         Tensor ffnOut = ffn.forward(norm2);
-        this.ffnOutput = ffnOut;
 
         // Add & Norm
         return afterAttn.add(ffnOut);
@@ -58,13 +53,11 @@ public class TransformerBlock {
     public Tensor forwardWithCache(Tensor x, KVCache.LayerKVCache cache) {
         Tensor norm1 = attnNorm.forward(x);
         Tensor attnOut = attention.forwardWithCache(norm1, cache);
-        this.attnOutput = attnOut;
 
         Tensor afterAttn = x.add(attnOut);
 
         Tensor norm2 = ffnNorm.forward(afterAttn);
         Tensor ffnOut = ffn.forward(norm2);
-        this.ffnOutput = ffnOut;
 
         return afterAttn.add(ffnOut);
     }

@@ -175,6 +175,11 @@ public class OasstConverter {
                 hasAssistant = true;
             }
         }
-        return hasUser && hasAssistant;
+        // A conversation ending on a user message has no assistant response to learn;
+        // training with EOS appended after that prompt teaches the model to terminate
+        // instead of answering. Only instructor paths whose final turn is an assistant
+        // response are valid supervised conversation samples.
+        String lastRole = path.get(path.size() - 1).getRole();
+        return hasUser && hasAssistant && "assistant".equals(lastRole);
     }
 }

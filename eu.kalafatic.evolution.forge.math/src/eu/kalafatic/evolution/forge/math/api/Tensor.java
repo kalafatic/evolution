@@ -16,6 +16,16 @@ public interface Tensor {
     Tensor matmul(Tensor other);
     Tensor transpose();
 
+    /** Computes this^T * other without materializing a transposed copy when supported. */
+    default Tensor transposeMatmul(Tensor other) {
+        return transpose().matmul(other);
+    }
+
+    /** Computes this * other^T without materializing a transposed copy when supported. */
+    default Tensor matmulTranspose(Tensor other) {
+        return matmul(other.transpose());
+    }
+
     Tensor exp();
     Tensor log();
     Tensor sqrt();

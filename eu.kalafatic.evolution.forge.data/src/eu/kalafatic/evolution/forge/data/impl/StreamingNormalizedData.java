@@ -83,7 +83,10 @@ public final class StreamingNormalizedData implements Iterable<NormalizedSample>
         if (total == 0) {
             return result;
         }
-        double stride = (double) total / maxRecords;
+        // When the archive fits within the requested bound every record must be read;
+        // a fractional stride (<1) would otherwise select only record 0 because idx is
+        // integral and never re-matches floor(nextPick * stride).
+        double stride = total <= maxRecords ? 1.0 : (double) total / maxRecords;
         try (ZipInputStream zis = new ZipInputStream(new FileInputStream(archiveFile), StandardCharsets.UTF_8)) {
             ZipEntry entry;
             long idx = 0;

@@ -1,0 +1,292 @@
+{
+  "report_id": "FORGE_MEMORY_LIFECYCLE_REMEDIATION",
+  "generated_at": "2026-12-22T07:20:41+01:00",
+  "repository": "/home/petr/git/evolution-221126",
+  "java": "25 (/usr/lib/jvm/java-25-openjdk-amd64)",
+  "status": {
+    "implementation": "IMPLEMENTED",
+    "unit_tested": "UNIT_TESTED",
+    "production_path_verified": "PRODUCTION_PATH_VERIFIED",
+    "original_experiment_recoverable": "ORIGINAL_EXPERIMENT_RECOVERABLE",
+    "full_production_training": "FULL_PRODUCTION_TRAINING_NOT_RUN"
+  },
+  "modified_files": [
+    "eu.kalafatic.evolution.forge.trainer/src/eu/kalafatic/evolution/forge/trainer/api/TrainingCheckpoint.java",
+    "eu.kalafatic.evolution.forge.trainer/src/eu/kalafatic/evolution/forge/trainer/device/GpuTrainingAdapter.java",
+    "eu.kalafatic.evolution.forge.trainer/src/eu/kalafatic/evolution/forge/trainer/impl/llm/EvoLlmTrainer.java",
+    "eu.kalafatic.evolution.forge.controller/src/eu/kalafatic/evolution/forge/controller/service/impl/ForgeExperimentStore.java",
+    "eu.kalafatic.evolution.forge.controller/src/eu/kalafatic/evolution/forge/controller/service/impl/SuccessiveHalvingSearch.java",
+    "eu.kalafatic.evolution.controller/src/eu/kalafatic/evolution/controller/orchestration/selfdev/LLMDarwinEngine.java",
+    "eu.kalafatic.evolution.controller/src/eu/kalafatic/evolution/controller/orchestration/ForgeSessionManager.java",
+    "eu.kalafatic.evolution.controller.tests/src/eu/kalafatic/evolution/controller/tests/ForgeMemoryLifecycleRemediationTest.java"
+  ],
+  "implementation": {
+    "TrainingCheckpoint": [
+      "captureFlat(...) avoids per-tensor moment maps",
+      "loadMetadataOnly(Path) skips multi-gigabyte payloads",
+      "WeightsOnly/loadWeightsOnly(Path) loads winner weights without optimizer/best payload",
+      "releasePayload(), isPayloadLoaded(), getRetainedPayloadBytes()",
+      "bestValidationWeightsLength metadata tracking",
+      "restoreInto uses one copy per tensor for canonical and legacy keys"
+    ],
+    "GpuTrainingAdapter": [
+      "captureCheckpoint uses captureFlat",
+      "releaseResources/isReleased/getRetainedPayloadBytes",
+      "detaches resume checkpoint reference after restore without mutating caller object"
+    ],
+    "EvoLlmTrainer": [
+      "captureCheckpoint uses copyMomentsFlat + captureFlat",
+      "releaseResources/isReleased/getRetainedPayloadBytes",
+      "detaches resume reference without mutating caller object"
+    ],
+    "ForgeExperimentStore": [
+      "CandidateState.INTERRUPTED",
+      "registerCandidateAttempt/ensureCandidateIdInExperiment/recordCandidateStageResult",
+      "saveSearchState/loadSearchState/markExperimentInterrupted",
+      "checkpointPathIfExists/loadCheckpointMetadataOnly/loadCheckpointWeightsOnly",
+      "savePhaseCheckpointPair with atomic BEST write + hardlink/copy LATEST + metadata-only verification",
+      "verifyCheckpoint"
+    ],
+    "SuccessiveHalvingSearch": [
+      "StageType, SearchInterruptedException, CandidateRunner.runStage default",
+      "SearchResult.interrupted",
+      "screen/refine interruption returns interrupted result preserving completed candidate classification"
+    ],
+    "LLMDarwinEngine": [
+      "Removed candidateCheckpoints and weightSnapshots retention",
+      "Immutable shared CandidateDatasetView/getOrCreateCandidateDataset",
+      "ensureHeapCanStartCandidate boundary pressure gate",
+      "runAutonomousCandidateSearch durable recovery-first lifecycle, metrics/state/search state persistence, interruption preservation",
+      "loadRecoverableCandidateStage metadata-only/legacy recovery",
+      "candidateResultFromSearch weights-only winner load with identity/architecture/fingerprint validation",
+      "loadResumeCheckpointForStage metadata-first checkpoint validation",
+      "trainCandidateForSearchStage with real trainer/adaptor lifecycle and deterministic release",
+      "persistCandidateCheckpoint returns false on failure, preventing false SUCCESS",
+      "persistRefinementCheckpoint releases payload",
+      "final refinement releases adapter/trainer/resume/winner weight copy",
+      "legacy runOfflineTraining shares immutable dataset view and releases GPU adapter"
+    ],
+    "ForgeSessionManager": [
+      "completeActiveTrainer removes both resolved key and raw caller session id from active maps and listeners"
+    ]
+  },
+  "lifecycle_before_after": {
+    "before": [
+      "Retained every completed candidate TrainingCheckpoint in candidateCheckpoints map",
+      "Retained every completed candidate weight snapshot in weightSnapshots map",
+      "GPU capture built redundant per-tensor moment maps and clones",
+      "Persisted same full checkpoint twice as best and latest",
+      "No deterministic adapter/trainer/session-registry payload cleanup",
+      "No durable candidate metrics, candidateIds update, or search state",
+      "Heap-pressure abort left candidate 3 unrecorded and experiment stale RUNNING",
+      "Restart would retrain completed candidates"
+    ],
+    "after": [
+      "No cross-candidate checkpoint or weight snapshot retention",
+      "Recovery-first metadata-only stage reuse; skip training for completed SCREEN/REFINE stages",
+      "One full checkpoint write per phase plus hardlink (or atomic-copy fallback) pair and metadata-only verification",
+      "Deterministic release in finally on success/failure/pressure; registry removes both keys",
+      "Durable metrics.json, candidate state, candidateIds, search state and interrupted experiment state",
+      "Heap-pressure interruption preserves completed candidates and records interrupted candidate/search state",
+      "Idempotent rerun yields zero training calls for completed stages; original experiment candidates 1/2 reusable and candidate 3/4 restartable/runnable"
+    ]
+  },
+  "heap_measurements": {
+    "production_incident_arithmetic": {
+      "parameter_count": 144851968,
+      "one_payload_bytes": 579407872,
+      "checkpoint_payload_bytes": 2317631488,
+      "retained_two_candidates_checkpoint_payload_bytes": 4635262976,
+      "retained_two_candidates_weight_snapshots_bytes": 1158815744,
+      "retained_payload_before_candidate_3_bytes": 5794078720,
+      "observed_checkpoint_file_bytes": 2317697564,
+      "duplicate_checkpoint_disk_per_candidate_bytes": 4635395128,
+      "experiment_disk_total_bytes": 9270792507
+    },
+    "bounded_test_jvm": {
+      "note": "Tiny bounded test model, not production 144M model",
+      "candidate_boundary_heap_used_mb": [
+        377,
+        377,
+        377,
+        377
+      ],
+      "candidate_boundary_heap_max_mb": 30688,
+      "candidate_boundary_retained_bytes": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "bounded_production_search_end_heap_used_mb": 473,
+      "bounded_production_search_end_heap_max_mb": 30688,
+      "end_pressure_state": "NOT_CRITICAL_OR_RECOVERY_REQUIRED"
+    },
+    "incident_runtime_log": {
+      "session_id": "20261222-0558_task",
+      "heap_max_mb": 16384,
+      "jvm_heap_budget_bytes": 17179869184,
+      "candidate_1_completed_06_22_02": "SUCCESS steps=267 trainLoss=6.651884009 valLoss=6.131269851 durationMs=1187708",
+      "candidate_2_step1_06_22_11": "HIGH heapUsed=13038MB heapMax=16384MB immediately after candidate 1 retained",
+      "candidate_2_completed_06_42_00": "SUCCESS steps=267 trainLoss=6.842930 valLoss=6.383043 durationMs=1197104",
+      "candidate_3_admission_06_42_04": "READY_GPU SUCCESS freeMiB=15293 requiredBytes=3240013824",
+      "candidate_3_step1_06_42_07": "RECOVERY_REQUIRED heapUsed=15821MB heapMax=16384MB (~96.6%)",
+      "termination_06_42_10": "FORGE-OOM-CONTAINMENT Candidate search (GPU) aborted due to CRITICAL heap pressure",
+      "root_cause_confirmation": "GPU admission succeeded; heap exhaustion occurred with retained candidate 1/2 payloads/snapshots before candidate 3 could proceed."
+    }
+  },
+  "dataset_sharing": {
+    "view": "LLMDarwinEngine.CandidateDatasetView (immutable allSamples/trainSamples/valSamples)",
+    "cache_key": "configuredVocabSize_seqLen_maxSamples",
+    "tests": {
+      "test02_candidateDatasetViewIsImmutableAndReusedAcrossCandidates": "PASS: same view instance and same TrainingSample instances for same key; mutating unmodifiable list rejected; different seqLen separate key"
+    },
+    "original_dataset_modified": false,
+    "artificial_caps_added": false
+  },
+  "cleanup_evidence": {
+    "checkpoint_release_after_persist": "test01/test03 verify retained payload 0 after release",
+    "trainer_release": "EvoLlmTrainer.releaseResources -> retained 0 and isReleased true",
+    "gpu_adapter_release": "GpuTrainingAdapter.releaseResources -> retained 0 and isReleased true; idempotent; normal/stop/exception paths in test08",
+    "session_registry": "test08 confirms activeTrainers/activeGpuTrainers/trainerListeners no longer contain unique key after unregister",
+    "refinement_checkpoint_release": "persistRefinementCheckpoint releases payload in finally",
+    "winner_weight_copy_release": "overallWinner.trainedWeights cleared after copying into winningModel"
+  },
+  "checkpoint_recovery": {
+    "durability": "atomic write + metadata-only identity/size verification; persistence failure prevents SUCCESS",
+    "pair_disk": "BEST atomic write + hardlink LATEST (atomic copy fallback); Files.isSameFile verified on Linux",
+    "legacy_compatibility": "EVO_CHK_V2 layout/trailers unchanged; legacy checkpoint without trailers readable via load/loadMetadataOnly/loadWeightsOnly",
+    "corrupt_or_truncated": "detected and treated as restartable; not reused",
+    "metrics_healing": "recovered completed stages write metrics.json without changing candidate state on future authorized run",
+    "candidate_states": [
+      "SCREENED/REFINED reusable",
+      "INTERRUPTED reuses valid checkpoint if present else restartable"
+    ],
+    "original_experiment": {
+      "status": "ORIGINAL_EXPERIMENT_RECOVERABLE",
+      "mutated": false,
+      "candidates_1_2": "SCREENED with complete valid checkpoints; recoverable without retraining",
+      "candidate_3": "no durable state; restartable",
+      "candidate_4": "uninitialized; can run",
+      "winner": null,
+      "refinement_export": "PENDING_NOT_RUN"
+    }
+  },
+  "search_idempotency": {
+    "test06": "second search run with durable runner used 0 training calls and recovered all stages; deterministic same winner",
+    "test11": "real production search recovered candidates 1/2 screening checkpoints unchanged (fixed mtimes), trained candidates 3/4, refined promoted candidates 1/2 via resume, finalized COMPLETED with candidateIds=4"
+  },
+  "heap_pressure": {
+    "classification": {
+      "80pct": "HIGH",
+      "90pct": "CRITICAL",
+      "97pct": "RECOVERY_REQUIRED (requiresStop true)"
+    },
+    "search_interruption": "SuccessiveHalvingSearch returns interrupted=true, preserves completed candidate success classification, no false winner",
+    "durable_state": "candidate INTERRUPTED with metrics/reason; experiment INTERRUPTED with search state; resumeOrCreateExperiment returns same experiment",
+    "artificial_oom_used": false,
+    "xmx_changed": false
+  },
+  "gpu_lifecycle": {
+    "external_processes_touched": false,
+    "silent_cuda_cpu_fallback": false,
+    "safety_margins_changed": false,
+    "gpu_module_tests": {
+      "run": 33,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    "notes": "GpuTrainingProcessTest real CUDA_GPU on NVIDIA GeForce RTX 5070 Ti; GpuCheckpointStateTest and GpuSmallProfileSmokeTest passed in this run"
+  },
+  "ranking_regression": {
+    "criterion": "valLoss when finite else trainLoss; diverged/unstarted resource-blocked unusable eliminated",
+    "tests": [
+      "test09_rankingUsesValidationLossWithTrainFallbackAndEliminatesDiverged",
+      "CandidateSearchTest",
+      "ForgeProductionFailureRemediationTest"
+    ],
+    "result": "PASS"
+  },
+  "compatibility": {
+    "legacy_checkpoint_test": "test10 verifies legacy V2 without token/controller/resume trailers loads via load/loadMetadataOnly/loadWeightsOnly",
+    "old_experiment_format_test": "test10 verifies old SCREENED candidate with no metrics.json/no search state recoverable from checkpoint header",
+    "existing_regression_suites": "all PASS in 127-test run"
+  },
+  "tests": {
+    "focused_class": {
+      "name": "eu.kalafatic.evolution.controller.tests.ForgeMemoryLifecycleRemediationTest",
+      "tests_run": 11,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0,
+      "test_names": [
+        "test01_sequentialCandidateCleanupReleasesMemoryBetweenCandidates",
+        "test02_candidateDatasetViewIsImmutableAndReusedAcrossCandidates",
+        "test03_memoryRetentionDoesNotGrowAcrossSequentialCandidates",
+        "test04_checkpointPairDurabilityVerificationAndMetrics",
+        "test05_interruptedRecoveryReusesCompletedCandidateAndRestartsIncomplete",
+        "test06_repeatedSearchReusesDurableStagesAndNeverRetrains",
+        "test07_heapPressureInterruptsSearchWithoutLosingDurableCandidates",
+        "test08_sessionRegistryAndGpuAdapterCleanupOnSuccessAndFailure",
+        "test09_rankingUsesValidationLossWithTrainFallbackAndEliminatesDiverged",
+        "test10_legacyCheckpointAndExperimentFormatsRemainReadable",
+        "test11_boundedProductionSearchRecoversCompletedCandidatesAndRunsNext"
+      ]
+    },
+    "regression": {
+      "tests_run": 127,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    "gpu_module": {
+      "tests_run": 33,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    "final_focused_rerun": {
+      "tests_run": 17,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    "commands": {
+      "focused": "JAVA_HOME=/usr/lib/jvm/java-25-openjdk-amd64 ./mvnw -o -pl eu.kalafatic.evolution.controller.tests -am verify -Dtest=ForgeMemoryLifecycleRemediationTest -DfailIfNoTests=false",
+      "gpu": "JAVA_HOME=/usr/lib/jvm/java-25-openjdk-amd64 ./mvnw -o -f eu.kalafatic.evolution.gpu/pom.xml test"
+    }
+  },
+  "bounded_production_path": {
+    "status": "PRODUCTION_PATH_VERIFIED",
+    "method": "LLMDarwinEngine.runAutonomousCandidateSearch invoked via reflection with real ForgeExperimentStore, SimpleBPETokenizer, DatasetBuilder, EvoLlmTrainer, SuccessiveHalvingSearch, TrainingCheckpoint and isolated temp environment",
+    "config": "tiny bounded auto config: vocab=64 dModel=16 heads=1 blocks=1 dff=32 maxSeqLen=16 epochs=1; CPU device property",
+    "verified": [
+      "candidates 1/2 prefilled SCREENED checkpoints not modified (mtime unchanged)",
+      "candidates 3/4 real screening training produced durable metrics/checkpoints with steps>0 and finite loss",
+      "promoted candidates 1/2 real resumed refinement produced checkpoints completedEpochs>=2 and steps>4",
+      "experiment COMPLETED with candidateIds length 4 and searchState winner recorded",
+      "no .tmp checkpoint artifacts; checkpoint pairs equal size",
+      "bounded end heap 473MB used / 30688MB max; pressure not critical"
+    ],
+    "not_claimed": "full production 144M-parameter training/search not run"
+  },
+  "limitations": [
+    "FULL_PRODUCTION_TRAINING_NOT_RUN (original experiment untouched, no full Cosmopedia search/refinement)",
+    "Original experiment metadata remains stale RUNNING with candidateIds=[] until an authorized future resume",
+    "Original candidate 3 has no partial checkpoint and will restart fresh",
+    "Hardlink fallback copy on filesystems without hardlink support would duplicate checkpoint disk bytes",
+    "Bounded tests do not measure full production 144M heap profile; arithmetic root cause derives from exact artifacts and inspected code",
+    "No artificial OOM or -Xmx increase was used; heap-pressure classification/interruption tested deterministically",
+    "External GPU occupancy can vary; no external GPU process was stopped or modified"
+  ],
+  "manual_verification": [
+    "Run focused ForgeMemoryLifecycleRemediationTest via Tycho verify; expect 11 PASS",
+    "Run focused regression list via Tycho verify; expect 127 PASS",
+    "Run eu.kalafatic.evolution.gpu/pom.xml test; expect 33 PASS or report external occupancy block without killing GPU processes",
+    "Inspect original experiment read-only metadata SHA-256 d8819269212132f54a9bf2183a83402fa2500d38c1e4435060effac1675e4e77, disk 9270792507 bytes, exactly two candidate directories",
+    "Do not resume original experiment unless explicitly authorized; expected recovery logs reuse candidates 1/2 screening without retraining"
+  ],
+  "superseded_by": "FORGE_JVM_MEMORY_ARCHITECTURE_REPORT",
+  "architecture_update_note": "Later comprehensive memory-architecture remediation removed pre-start System.gc hint/blocking gate and explicit heap release APIs; candidate execution is scoped to method invocation, checkpoints stream directly from live arrays, Java attention is row-wise O(seqLen), SimpleTensor results are data-only, and tokenizer/data paths use primitive int[] tokens. See FORGE_JVM_MEMORY_ARCHITECTURE_REPORT.md/.json."
+}

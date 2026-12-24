@@ -69,32 +69,35 @@ public class DatasetBuilder {
                 String promptStr = "### Instruction:\n" + norm.getInstruction().trim() + "\n\n### Response:\n";
                 String respStr = (norm.getResponse() != null ? norm.getResponse().trim() : "") + "\n";
 
-                List<Integer> promptTokens = tokenizer.encode(promptStr);
-                List<Integer> respTokens = tokenizer.encode(respStr);
+                int[] promptTokens = tokenizer.encodeToIntArray(promptStr);
+                int[] respTokens = tokenizer.encodeToIntArray(respStr);
 
-                if (promptTokens.isEmpty() || respTokens.isEmpty()) continue;
+                if (promptTokens.length == 0 || respTokens.length == 0) continue;
 
-                List<Integer> fullTokens = new ArrayList<>(promptTokens);
-                fullTokens.addAll(respTokens);
-                fullTokens.add(eosTokenId);
+                int promptLen = promptTokens.length;
+                int fullLen = promptLen + respTokens.length + 1;
+                int[] fullTokens = new int[fullLen];
+                System.arraycopy(promptTokens, 0, fullTokens, 0, promptLen);
+                System.arraycopy(respTokens, 0, fullTokens, promptLen, respTokens.length);
+                fullTokens[fullLen - 1] = eosTokenId;
 
-                int seqLen = Math.min(fullTokens.size(), maxSeqLen);
+                int seqLen = Math.min(fullLen, maxSeqLen);
                 int[] inputIds = new int[seqLen];
                 int[] labels = new int[seqLen];
                 boolean[] lossMask = new boolean[seqLen];
                 float[] attMask = new float[seqLen];
 
-                int promptLen = promptTokens.size();
-
                 for (int i = 0; i < seqLen; i++) {
-                    inputIds[i] = fullTokens.get(i);
-                    labels[i] = (i + 1 < fullTokens.size()) ? fullTokens.get(i + 1) : eosTokenId;
+                    inputIds[i] = fullTokens[i];
+                    labels[i] = (i + 1 < fullLen) ? fullTokens[i + 1] : eosTokenId;
                     // Mask prompt tokens so loss is computed ONLY on response tokens.
                     // labels are next-token shifted: position (promptLen - 1) — the last
                     // prompt token — predicts the FIRST response token, so it must be
                     // included in the loss; otherwise the model is never trained to
                     // start the response (and collapses to emitting EOS immediately).
-                    lossMask[i] = (i >= promptLen - 1 && i >= 0);
+                    // The terminal EOS-input position has no real next token and is
+                    // excluded from supervision (matches StreamingTrainingData).
+                    lossMask[i] = (i >= promptLen - 1 && i < fullLen - 1);
                     attMask[i] = 1.0f;
                 }
                 trainingSamples.add(new eu.kalafatic.evolution.forge.data.api.TrainingSample(inputIds, labels, lossMask, attMask));
@@ -104,28 +107,31 @@ public class DatasetBuilder {
                 String fullText = norm.toFullText();
                 if (fullText == null || fullText.trim().isEmpty()) continue;
 
-                List<Integer> tokens = tokenizer.encode(fullText);
-                if (tokens.isEmpty()) continue;
-                tokens.add(eosTokenId);
+                int[] baseTokens = tokenizer.encodeToIntArray(fullText);
+                if (baseTokens.length == 0) continue;
+                int[] tokens = java.util.Arrays.copyOf(baseTokens, baseTokens.length + 1);
+                tokens[tokens.length - 1] = eosTokenId;
 
-                if (tokens.size() <= maxSeqLen) {
-                    int seqLen = tokens.size();
+                if (tokens.length <= maxSeqLen) {
+                    int seqLen = tokens.length;
                     int[] inputIds = new int[seqLen];
                     int[] labels = new int[seqLen];
                     boolean[] lossMask = new boolean[seqLen];
                     float[] attMask = new float[seqLen];
 
                     for (int i = 0; i < seqLen; i++) {
-                        inputIds[i] = tokens.get(i);
-                        labels[i] = (i + 1 < seqLen) ? tokens.get(i + 1) : eosTokenId;
-                        lossMask[i] = true;
+                        inputIds[i] = tokens[i];
+                        labels[i] = (i + 1 < seqLen) ? tokens[i + 1] : eosTokenId;
+                        // The terminal EOS-input position has no following token; mask it
+                        // consistently with StreamingTrainingData.
+                        lossMask[i] = i < seqLen - 1;
                         attMask[i] = 1.0f;
                     }
                     trainingSamples.add(new eu.kalafatic.evolution.forge.data.api.TrainingSample(inputIds, labels, lossMask, attMask));
                 } else {
                     int stride = Math.max(1, maxSeqLen / 2);
-                    for (int i = 0; i < tokens.size() - 1; i += stride) {
-                        int end = Math.min(i + maxSeqLen, tokens.size());
+                    for (int i = 0; i < tokens.length - 1; i += stride) {
+                        int end = Math.min(i + maxSeqLen, tokens.length);
                         int seqLen = end - i;
                         if (seqLen < 2) break;
 
@@ -135,13 +141,14 @@ public class DatasetBuilder {
                         float[] attMask = new float[seqLen];
 
                         for (int j = 0; j < seqLen; j++) {
-                            inputIds[j] = tokens.get(i + j);
-                            labels[j] = (i + j + 1 < tokens.size()) ? tokens.get(i + j + 1) : eosTokenId;
-                            lossMask[j] = true;
+                            inputIds[j] = tokens[i + j];
+                            labels[j] = (i + j + 1 < tokens.length) ? tokens[i + j + 1] : eosTokenId;
+                            // Only the document-final EOS-input position lacks a real next token.
+                            lossMask[j] = (i + j) < tokens.length - 1;
                             attMask[j] = 1.0f;
                         }
                         trainingSamples.add(new eu.kalafatic.evolution.forge.data.api.TrainingSample(inputIds, labels, lossMask, attMask));
-                        if (end == tokens.size()) break;
+                        if (end == tokens.length) break;
                     }
                 }
             }

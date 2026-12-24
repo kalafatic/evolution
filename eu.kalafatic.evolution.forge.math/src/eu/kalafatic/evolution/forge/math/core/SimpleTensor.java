@@ -45,6 +45,36 @@ public class SimpleTensor implements Tensor {
         }
     }
 
+    private SimpleTensor(long[] shape, float[] data, boolean allocateGrad) {
+        this.shape = validateShape(shape);
+        this.rank = shape.length;
+        this.data = data;
+        this.size = data.length;
+        validateDataMatchesShape(data, shape);
+        this.grad = allocateGrad ? new float[(int) size] : null;
+    }
+
+    /**
+     * Creates a data-only tensor without a parallel gradient buffer. Used for
+     * forward/intermediate and gradient-flow tensors whose gradient storage is never
+     * consumed (only model parameter tensors need gradient accumulation buffers). This
+     * avoids allocating a second full float[] for every tensor operation/intermediate.
+     */
+    public static SimpleTensor dataOnly(long[] shape, float[] data) {
+        return new SimpleTensor(shape, data, false);
+    }
+
+    /** Creates a zero-filled data-only tensor with the requested shape. */
+    public static SimpleTensor dataOnly(long... shape) {
+        long[] validated = validateShape(shape);
+        long totalSize = 1;
+        for (long dim : validated) totalSize *= dim;
+        if (totalSize > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("Tensor size exceeds supported maximum (" + Integer.MAX_VALUE + " elements): " + totalSize);
+        }
+        return new SimpleTensor(validated, new float[(int) totalSize], false);
+    }
+
     private static long[] validateShape(long[] shape) {
         if (shape == null || shape.length == 0) {
             throw new IllegalArgumentException("Tensor shape must have at least one dimension");
@@ -74,7 +104,9 @@ public class SimpleTensor implements Tensor {
 
     @Override
     public void zeroGrad() {
-        java.util.Arrays.fill(grad, 0.0f);
+        if (grad != null) {
+            java.util.Arrays.fill(grad, 0.0f);
+        }
     }
 
     @Override
@@ -83,7 +115,7 @@ public class SimpleTensor implements Tensor {
         for (int i = 0; i < size; i++) {
             resultData[i] = (float) Math.exp(data[i]);
         }
-        return new SimpleTensor(shape, resultData);
+        return SimpleTensor.dataOnly(shape, resultData);
     }
 
     @Override
@@ -92,7 +124,7 @@ public class SimpleTensor implements Tensor {
         for (int i = 0; i < size; i++) {
             resultData[i] = (float) Math.log(data[i]);
         }
-        return new SimpleTensor(shape, resultData);
+        return SimpleTensor.dataOnly(shape, resultData);
     }
 
     @Override
@@ -101,7 +133,7 @@ public class SimpleTensor implements Tensor {
         for (int i = 0; i < size; i++) {
             resultData[i] = (float) Math.sqrt(data[i]);
         }
-        return new SimpleTensor(shape, resultData);
+        return SimpleTensor.dataOnly(shape, resultData);
     }
 
     @Override
@@ -110,7 +142,7 @@ public class SimpleTensor implements Tensor {
         for (int i = 0; i < size; i++) {
             resultData[i] = (float) Math.pow(data[i], exponent);
         }
-        return new SimpleTensor(shape, resultData);
+        return SimpleTensor.dataOnly(shape, resultData);
     }
 
     @Override
@@ -153,7 +185,7 @@ public class SimpleTensor implements Tensor {
         } else {
             throw new UnsupportedOperationException("Softmax only supported for rank 1 or 2");
         }
-        return new SimpleTensor(shape, resultData);
+        return SimpleTensor.dataOnly(shape, resultData);
     }
 
     @Override
@@ -181,7 +213,7 @@ public class SimpleTensor implements Tensor {
         } else {
             throw new UnsupportedOperationException("LayerNorm only supported for rank 2");
         }
-        return new SimpleTensor(shape, resultData);
+        return SimpleTensor.dataOnly(shape, resultData);
     }
 
     @Override
@@ -245,7 +277,7 @@ public class SimpleTensor implements Tensor {
         for (int i = 0; i < size; i++) {
             resultData[i] = this.data[i] + otherData[i];
         }
-        return new SimpleTensor(shape, resultData);
+        return SimpleTensor.dataOnly(shape, resultData);
     }
 
     @Override
@@ -256,7 +288,7 @@ public class SimpleTensor implements Tensor {
         for (int i = 0; i < size; i++) {
             resultData[i] = this.data[i] - otherData[i];
         }
-        return new SimpleTensor(shape, resultData);
+        return SimpleTensor.dataOnly(shape, resultData);
     }
 
     @Override
@@ -267,7 +299,7 @@ public class SimpleTensor implements Tensor {
         for (int i = 0; i < size; i++) {
             resultData[i] = this.data[i] * otherData[i];
         }
-        return new SimpleTensor(shape, resultData);
+        return SimpleTensor.dataOnly(shape, resultData);
     }
 
     @Override
@@ -281,7 +313,7 @@ public class SimpleTensor implements Tensor {
             }
             resultData[i] = this.data[i] / otherData[i];
         }
-        return new SimpleTensor(shape, resultData);
+        return SimpleTensor.dataOnly(shape, resultData);
     }
 
     @Override
@@ -312,7 +344,7 @@ public class SimpleTensor implements Tensor {
                 }
                 resultData[j] = sum;
             });
-            return new SimpleTensor(new long[]{1, p}, resultData);
+            return SimpleTensor.dataOnly(new long[]{1, p}, resultData);
         } else if (m >= 4 && (long) m * p >= 4096) {
             java.util.stream.IntStream.range(0, m).parallel().forEach(i -> {
                 int rowOffset = i * n;
@@ -340,7 +372,89 @@ public class SimpleTensor implements Tensor {
                 }
             }
         }
-        return new SimpleTensor(new long[]{m, p}, resultData);
+        return SimpleTensor.dataOnly(new long[]{m, p}, resultData);
+    }
+
+    @Override
+    public Tensor transposeMatmul(Tensor other) {
+        if (this.rank != 2 || other.getRank() != 2) {
+            throw new UnsupportedOperationException("Matmul only supported for rank 2 tensors");
+        }
+        int inner = (int) this.shape[0];
+        int rows = (int) this.shape[1];
+        if (inner != other.getShape()[0]) {
+            throw new IllegalArgumentException("Incompatible shapes for transposed-left matmul");
+        }
+        int cols = (int) other.getShape()[1];
+        float[] otherData = other.getData();
+        float[] result = new float[rows * cols];
+        if (rows >= 4 && (long) rows * cols >= 4096) {
+            java.util.stream.IntStream.range(0, rows).parallel().forEach(r -> {
+                int resOffset = r * cols;
+                for (int k = 0; k < inner; k++) {
+                    float a = this.data[k * rows + r];
+                    if (a == 0.0f) continue;
+                    int kOffset = k * cols;
+                    for (int j = 0; j < cols; j++) {
+                        result[resOffset + j] += a * otherData[kOffset + j];
+                    }
+                }
+            });
+        } else {
+            for (int r = 0; r < rows; r++) {
+                int resOffset = r * cols;
+                for (int k = 0; k < inner; k++) {
+                    float a = this.data[k * rows + r];
+                    if (a == 0.0f) continue;
+                    int kOffset = k * cols;
+                    for (int j = 0; j < cols; j++) {
+                        result[resOffset + j] += a * otherData[kOffset + j];
+                    }
+                }
+            }
+        }
+        return SimpleTensor.dataOnly(new long[]{rows, cols}, result);
+    }
+
+    @Override
+    public Tensor matmulTranspose(Tensor other) {
+        if (this.rank != 2 || other.getRank() != 2) {
+            throw new UnsupportedOperationException("Matmul only supported for rank 2 tensors");
+        }
+        int rows = (int) this.shape[0];
+        int inner = (int) this.shape[1];
+        if (inner != other.getShape()[1]) {
+            throw new IllegalArgumentException("Incompatible shapes for transposed-right matmul");
+        }
+        int cols = (int) other.getShape()[0];
+        float[] otherData = other.getData();
+        float[] result = new float[rows * cols];
+        if (rows >= 4 && (long) rows * cols >= 4096) {
+            java.util.stream.IntStream.range(0, rows).parallel().forEach(r -> {
+                int rowOffset = r * inner;
+                int resOffset = r * cols;
+                for (int k = 0; k < inner; k++) {
+                    float a = this.data[rowOffset + k];
+                    if (a == 0.0f) continue;
+                    for (int j = 0; j < cols; j++) {
+                        result[resOffset + j] += a * otherData[j * inner + k];
+                    }
+                }
+            });
+        } else {
+            for (int r = 0; r < rows; r++) {
+                int rowOffset = r * inner;
+                int resOffset = r * cols;
+                for (int k = 0; k < inner; k++) {
+                    float a = this.data[rowOffset + k];
+                    if (a == 0.0f) continue;
+                    for (int j = 0; j < cols; j++) {
+                        result[resOffset + j] += a * otherData[j * inner + k];
+                    }
+                }
+            }
+        }
+        return SimpleTensor.dataOnly(new long[]{rows, cols}, result);
     }
 
     @Override
@@ -356,7 +470,7 @@ public class SimpleTensor implements Tensor {
                 resultData[j * m + i] = this.data[i * n + j];
             }
         }
-        return new SimpleTensor(new long[]{n, m}, resultData);
+        return SimpleTensor.dataOnly(new long[]{n, m}, resultData);
     }
 
     public static Tensor concatRowWise(Tensor t1, Tensor t2) {
@@ -380,7 +494,7 @@ public class SimpleTensor implements Tensor {
         System.arraycopy(t1.getData(), 0, newProps, 0, rows1 * cols1);
         System.arraycopy(t2.getData(), 0, newProps, rows1 * cols1, rows2 * cols1);
 
-        return new SimpleTensor(new long[]{newRows, cols1}, newProps);
+        return SimpleTensor.dataOnly(new long[]{newRows, cols1}, newProps);
     }
 
     @Override

@@ -71,12 +71,18 @@ public final class DatasetProfiler {
         // content, without penalising the normal token-type frequency of natural text.
         long effectiveTokens = Math.max(1, (long) ((double) rawTokens * (1.0 - sequenceDuplication)));
 
+        double contentDiversity = totalSequences > 0
+                ? (double) uniqueSequences.size() / (double) totalSequences : 1.0;
+        double fragmentation = totalCharacters > 0
+                ? (double) rawTokens / (double) totalCharacters : 0.0;
+
         String profileId = Long.toHexString(
                 (rawTokens * 31 + uniqueTokens * 131 + uniqueSequences.size() * 11
                         + Double.doubleToLongBits(entropy) * 17 + totalBytes));
 
         return new DatasetProfile(totalBytes, totalDocuments, totalCharacters, rawTokens,
-                uniqueTokens, entropy, typeDuplication, effectiveTokens, topKConcentration, profileId);
+                uniqueTokens, entropy, typeDuplication, effectiveTokens, topKConcentration,
+                profileId, contentDiversity, fragmentation);
     }
 
     /** Convenience: profiles a single concatenated token stream (no sequence duplication). */
@@ -99,8 +105,9 @@ public final class DatasetProfiler {
         long raw = Math.max(1, rawTokens);
         if (corpus == null || corpus.trim().isEmpty()) {
             String id = Long.toHexString(raw * 31 + totalBytes);
+            double fragmentation = totalBytes > 0 ? (double) raw / (double) totalBytes : 0.0;
             return new DatasetProfile(totalBytes, Math.max(1, totalDocuments), 0, raw, raw,
-                    Math.log(Math.max(2, raw)), 0.0, raw, 1.0, id);
+                    Math.log(Math.max(2, raw)), 0.0, raw, 1.0, id, 1.0, fragmentation);
         }
         // Bounded word sampling: iterate the corpus character-wise and stop after
         // sampleCap words, so profiling never materializes a full split of a large corpus.
@@ -137,8 +144,11 @@ public final class DatasetProfiler {
         double topKConcentration = topSum / Math.max(1, n);
         // Preliminary: no content-level duplication measured yet.
         long effectiveTokens = raw;
+        double contentDiversity = n > 0 ? (double) unique / (double) n : 1.0;
+        double fragmentation = totalBytes > 0 ? (double) raw / (double) totalBytes : 0.0;
         String id = Long.toHexString(raw * 31 + unique * 131 + Double.doubleToLongBits(entropy) * 17 + totalBytes);
         return new DatasetProfile(totalBytes, Math.max(1, totalDocuments), corpus.length(), raw,
-                unique, entropy, typeDuplication, effectiveTokens, topKConcentration, id);
+                unique, entropy, typeDuplication, effectiveTokens, topKConcentration, id,
+                contentDiversity, fragmentation);
     }
 }

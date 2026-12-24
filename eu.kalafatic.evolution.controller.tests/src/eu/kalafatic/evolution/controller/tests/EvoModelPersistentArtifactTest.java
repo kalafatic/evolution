@@ -141,6 +141,10 @@ public class EvoModelPersistentArtifactTest {
     public void testExportWithoutTrainingAndRepeatedExports() throws Exception {
         EvoModelArtifact artifact = new EvoModelArtifact();
         artifact.initializeFromModel("evo-test-export-no-train", originalModel, mockVocab);
+        artifact.setTemperature(0.42f);
+        artifact.setTopP(0.5f);
+        artifact.setTopK(20);
+        artifact.setRepeatPenalty(1.1f);
         artifact.save(modelDir);
 
         // We load the artifact from disk and export it to GGUF format
@@ -158,6 +162,15 @@ public class EvoModelPersistentArtifactTest {
         assertTrue(Files.exists(ggufFile1));
         assertTrue(Files.exists(modelfile1));
         assertTrue(Files.size(ggufFile1) > 1024);
+        String modelfileText = Files.readString(modelfile1);
+        assertTrue("Modelfile must persist selected temperature: " + modelfileText,
+                modelfileText.contains("PARAMETER temperature 0.42"));
+        assertTrue("Modelfile must persist selected top_p: " + modelfileText,
+                modelfileText.contains("PARAMETER top_p 0.5"));
+        assertTrue("Modelfile must persist selected top_k: " + modelfileText,
+                modelfileText.contains("PARAMETER top_k 20"));
+        assertTrue("Modelfile must persist selected repeat_penalty: " + modelfileText,
+                modelfileText.contains("PARAMETER repeat_penalty 1.1"));
 
         // 2nd Export: Verify that repeated exports of the same artifact can run successfully
         Path exportDir2 = tempFolder.newFolder("gguf-export-output-2").toPath();

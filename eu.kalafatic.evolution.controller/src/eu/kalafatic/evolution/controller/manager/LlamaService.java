@@ -605,10 +605,13 @@ public class LlamaService {
         }
 
         java.util.List<eu.kalafatic.evolution.controller.orchestration.llm.LocalModelDescriptor> models = new ArrayList<>();
-        for (String name : found.keySet()) {
+        for (java.util.Map.Entry<String, java.io.File> entry : found.entrySet()) {
+            String name = entry.getKey();
+            java.io.File artifact = entry.getValue();
+            long modifiedAt = artifact != null ? artifact.lastModified() : 0L;
             models.add(new eu.kalafatic.evolution.controller.orchestration.llm.LocalModelDescriptor(
                     name, name, eu.kalafatic.evolution.controller.orchestration.llm.LocalModelDescriptor.ORIGIN_LLAMA_CPP,
-                    "llama-cpp", true));
+                    "llama-cpp", true, modifiedAt));
         }
         eu.kalafatic.utils.log.Log.log("[AI-CMD][DISCOVERY] llama.cpp provider discovery: "
                 + models.size() + " GGUF artifacts");

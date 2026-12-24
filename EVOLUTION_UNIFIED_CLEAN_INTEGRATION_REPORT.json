@@ -1,0 +1,113 @@
+{
+  "report": "EVOLUTION_UNIFIED_CLEAN_INTEGRATION_REPORT",
+  "date": "2026-12-23",
+  "repository": "/home/petr/git/evolution-221126",
+  "status": "IMPLEMENTED_PARTIALLY_VERIFIED",
+  "interactive_verification": "NOT_VERIFIED",
+  "workflow": ["DISCOVER", "PREVIEW", "CONFIRM", "EXECUTE", "VERIFY", "REPORT"],
+  "applications": ["EVOLUTION", "DCODE", "DSTUDIO", "ENR"],
+  "endpoints": {
+    "evolution_primary": "/api/v1/clean",
+    "evolution_alias": "/api/clean",
+    "preview": "/api/v1/clean/preview",
+    "execute": "/api/v1/clean/execute",
+    "manifests": "/api/v1/clean/manifests",
+    "manifest": "/api/v1/clean/manifests/{operationId}",
+    "application_manifest": "/api/v1/clean/manifests/{operationId}/applications/{application}",
+    "web_page": "/clean, /clean.html, /experimental/clean",
+    "remote_dcode": "/api/v1/clean/*",
+    "remote_dstudio": "/api/clean/*",
+    "remote_enr": "/api/v1/clean/*"
+  },
+  "scopes": ["GLOBAL", "SETTINGS", "SESSIONS_CHATS", "PROJECTS", "REPOSITORIES", "EVO_MODELS"],
+  "safety": {
+    "settings_retention": 10,
+    "timestamp_fallback": "ISO-8601/local/epoch millis; invalid or missing -> 0; stable key/id tie-break",
+    "never_delete_git_working_trees": true,
+    "never_delete_source_repositories_or_user_files": true,
+    "never_delete_non_evo_models": true,
+    "enr_authoritative_for_evo_models": true,
+    "distributed_atomicity_claimed": false,
+    "stale_plan_blocked_before_any_deletion": true,
+    "explicit_confirmation_required": true
+  },
+  "files_created": [
+    "eu.kalafatic.evolution.controller/src/eu/kalafatic/evolution/controller/clean/CleanAction.java",
+    "eu.kalafatic.evolution.controller/src/eu/kalafatic/evolution/controller/clean/CleanCategory.java",
+    "eu.kalafatic.evolution.controller/src/eu/kalafatic/evolution/controller/clean/CleanScope.java",
+    "eu.kalafatic.evolution.controller/src/eu/kalafatic/evolution/controller/clean/CleanJson.java",
+    "eu.kalafatic.evolution.controller/src/eu/kalafatic/evolution/controller/clean/EvolutionCleanupPaths.java",
+    "eu.kalafatic.evolution.controller/src/eu/kalafatic/evolution/controller/clean/EvolutionCleanupService.java",
+    "eu.kalafatic.evolution.controller/src/eu/kalafatic/evolution/controller/clean/CleanupAdapterException.java",
+    "eu.kalafatic.evolution.controller/src/eu/kalafatic/evolution/controller/clean/CleanupApplicationAdapter.java",
+    "eu.kalafatic.evolution.controller/src/eu/kalafatic/evolution/controller/clean/RemoteCleanupAdapter.java",
+    "eu.kalafatic.evolution.controller/src/eu/kalafatic/evolution/controller/clean/UnifiedCleanService.java",
+    "eu.kalafatic.evolution.controller/src/eu/kalafatic/evolution/controller/clean/EvolutionCleanApiController.java",
+    "eu.kalafatic.evolution.controller/src/eu/kalafatic/evolution/controller/orchestration/clean.html",
+    "eu.kalafatic.evolution.controller/src/eu/kalafatic/evolution/controller/orchestration/clean.js",
+    "eu.kalafatic.evolution.view/src/eu/kalafatic/evolution/view/handlers/CleanHandler.java",
+    "eu.kalafatic.evolution.view/src/eu/kalafatic/evolution/view/handlers/CleanManifestHandler.java",
+    "eu.kalafatic.evolution.view/src/eu/kalafatic/evolution/view/menu/CleanContextSupport.java",
+    "eu.kalafatic.evolution.controller.tests/src/eu/kalafatic/evolution/controller/tests/clean/CleanTestFixture.java",
+    "eu.kalafatic.evolution.controller.tests/src/eu/kalafatic/evolution/controller/tests/clean/EvolutionCleanupServiceTest.java",
+    "eu.kalafatic.evolution.controller.tests/src/eu/kalafatic/evolution/controller/tests/clean/UnifiedCleanServiceTest.java",
+    "eu.kalafatic.evolution.controller.tests/src/eu/kalafatic/evolution/controller/tests/clean/RemoteCleanupAdapterTest.java",
+    "eu.kalafatic.evolution.controller.tests/src/eu/kalafatic/evolution/controller/tests/clean/CleanUiIntegrationTest.java",
+    "EVOLUTION_UNIFIED_CLEAN_INTEGRATION_REPORT.md",
+    "EVOLUTION_UNIFIED_CLEAN_INTEGRATION_REPORT.json"
+  ],
+  "files_modified": [
+    "eu.kalafatic.evolution.controller/META-INF/MANIFEST.MF",
+    "eu.kalafatic.evolution.controller/src/eu/kalafatic/evolution/controller/orchestration/EvolutionServer.java",
+    "eu.kalafatic.evolution.controller/src/eu/kalafatic/evolution/controller/contextual/ContextualActionIds.java",
+    "eu.kalafatic.evolution.controller/src/eu/kalafatic/evolution/controller/contextual/EvoContextualActions.java",
+    "eu.kalafatic.evolution.controller/src/eu/kalafatic/evolution/controller/orchestration/chat.html",
+    "eu.kalafatic.evolution.controller/src/eu/kalafatic/evolution/controller/orchestration/admin.html",
+    "eu.kalafatic.evolution.controller/src/eu/kalafatic/evolution/controller/orchestration/develop.html",
+    "eu.kalafatic.evolution.controller/src/eu/kalafatic/evolution/controller/orchestration/forge.html",
+    "eu.kalafatic.evolution.controller/src/eu/kalafatic/evolution/controller/orchestration/mcp.html",
+    "eu.kalafatic.evolution.controller/src/eu/kalafatic/evolution/controller/orchestration/mutation.html",
+    "eu.kalafatic.evolution.controller/src/eu/kalafatic/evolution/controller/orchestration/index.html",
+    "eu.kalafatic.evolution.servers/src/eu/kalafatic/evolution/servers/web/dashboard.html",
+    "eu.kalafatic.evolution.view/META-INF/MANIFEST.MF",
+    "eu.kalafatic.evolution.view/plugin.xml",
+    "eu.kalafatic.evolution.view/src/eu/kalafatic/evolution/view/application/ApplicationActionBarAdvisor.java",
+    "eu.kalafatic.evolution.view/src/eu/kalafatic/evolution/view/menu/EvoGlobalContextMenuManager.java",
+    "eu.kalafatic.evolution.view/src/eu/kalafatic/evolution/view/editors/pages/properties/ModelsGroup.java",
+    "eu.kalafatic.evolution.view/src/eu/kalafatic/evolution/view/editors/pages/aichat/ChatMgmtGroup.java",
+    "eu.kalafatic.evolution.view/src/eu/kalafatic/evolution/view/provider/OrchestrationEditorActionProvider.java",
+    "eu.kalafatic.evolution.controller.tests/META-INF/MANIFEST.MF"
+  ],
+  "verification": {
+    "java_version": "25.0.5.1",
+    "compile_command": "./mvnw -o -pl eu.kalafatic.evolution.controller,eu.kalafatic.evolution.view -am compile -DskipTests",
+    "compile_result": "BUILD_SUCCESS",
+    "clean_test_command": "./mvnw -o -pl eu.kalafatic.evolution.controller.tests -am verify -Dtest=EvolutionCleanupServiceTest,UnifiedCleanServiceTest,CleanUiIntegrationTest,RemoteCleanupAdapterTest -DfailIfNoTests=false",
+    "clean_test_result": {
+      "run": 21,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0,
+      "build": "BUILD_SUCCESS"
+    },
+    "regression_command": "./mvnw -o -pl eu.kalafatic.evolution.controller.tests -am verify -Dtest=EvoGlobalContextMenuTest,EvoContextualActionsTest,EvolutionServerTest,ForgePageResourceIntegrityTest,HardwareDashboardResourceIntegrityTest,WebInterfaceSessionTest -DfailIfNoTests=false",
+    "regression_result": {
+      "run": 20,
+      "failures": 2,
+      "pre_existing_observed_failures": [
+        "EvoGlobalContextMenuTest.testFindMenuManagerFromExistingMenu",
+        "WebInterfaceSessionTest.testWebInterfaceRoutingAndSessions (HTTP 404 on unchanged /chat route)"
+      ]
+    },
+    "interactive_rcp_verified": false,
+    "interactive_web_verified": false,
+    "live_cross_product_servers_verified": false,
+    "production_cleanup_performed": false
+  },
+  "remaining_limitations": [
+    "DCode and DStudio both default to loopback port 48080; configure distinct endpoints for simultaneous global cleanup.",
+    "Remote stale-plan detection uses live re-preview plus plan-hash/subset validation; no distributed lock or transaction is claimed.",
+    "EMF ChatSession entries in orchestrator.xml remain untouched as authoritative user configuration (no obsolete status/timestamp marker); persisted Evolution SQLite/file sessions, chats, snapshots and forge-state are cleaned.",
+    "Two pre-existing unrelated regression tests remain failing as listed."
+  ]
+}

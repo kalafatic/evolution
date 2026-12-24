@@ -30,10 +30,32 @@ public final class DatasetProfile {
     public final double topKConcentration;
     /** Stable identity for provenance (deterministic over identical input). */
     public final String profileId;
+    /**
+     * Measured content diversity in (0,1]: for sequence profiles this is the fraction of
+     * distinct document/window sequences (unique sequences / total sequences); for
+     * preliminary word-sampled corpus profiles it is the fraction of distinct sampled words.
+     */
+    public final double contentDiversity;
+    /**
+     * Measured tokenizer fragmentation: raw token count per character of source text.
+     * Higher values mean the tokenizer fragments text into more (shorter) units; zero when
+     * character count is unknown.
+     */
+    public final double tokenFragmentation;
 
     DatasetProfile(long totalBytes, long totalDocuments, long totalCharacters, long rawTokens,
                    long uniqueTokens, double tokenEntropy, double duplicationRatio,
                    long effectiveTokens, double topKConcentration, String profileId) {
+        this(totalBytes, totalDocuments, totalCharacters, rawTokens, uniqueTokens, tokenEntropy,
+                duplicationRatio, effectiveTokens, topKConcentration, profileId,
+                Math.max(0.0, 1.0 - duplicationRatio),
+                totalCharacters > 0 ? (double) rawTokens / (double) totalCharacters : 0.0);
+    }
+
+    DatasetProfile(long totalBytes, long totalDocuments, long totalCharacters, long rawTokens,
+                   long uniqueTokens, double tokenEntropy, double duplicationRatio,
+                   long effectiveTokens, double topKConcentration, String profileId,
+                   double contentDiversity, double tokenFragmentation) {
         this.totalBytes = totalBytes;
         this.totalDocuments = totalDocuments;
         this.totalCharacters = totalCharacters;
@@ -44,6 +66,8 @@ public final class DatasetProfile {
         this.effectiveTokens = effectiveTokens;
         this.topKConcentration = topKConcentration;
         this.profileId = profileId;
+        this.contentDiversity = contentDiversity;
+        this.tokenFragmentation = tokenFragmentation;
     }
 
     public JSONObject toJson() {
@@ -58,6 +82,8 @@ public final class DatasetProfile {
         json.put("effectiveTokens", effectiveTokens);
         json.put("topKConcentration", topKConcentration);
         json.put("profileId", profileId);
+        json.put("contentDiversity", contentDiversity);
+        json.put("tokenFragmentation", tokenFragmentation);
         return json;
     }
 

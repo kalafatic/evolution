@@ -60,4 +60,29 @@ public class ModelTimestampTest {
         String filename = "tiny-llm-" + ts + ".evo";
         assertEquals("tiny-llm-30112026-184500.evo", filename);
     }
+
+    @Test
+    public void extractsCanonicalLegacyAndIsoTimestampsFromNames() {
+        java.time.ZoneId zone = java.time.ZoneId.systemDefault();
+        long canonical = LocalDateTime.of(2026, 12, 1, 19, 30, 32)
+                .atZone(zone).toInstant().toEpochMilli();
+        assertEquals(canonical, ModelTimestamp.extractEpochMillis(
+                "evo-aaa-v15000-e512-l8-h8-01122026-193032.evo"));
+
+        long legacy = LocalDateTime.of(2026, 9, 18, 7, 4, 42)
+                .atZone(zone).toInstant().toEpochMilli();
+        assertEquals(legacy, ModelTimestamp.extractEpochMillis(
+                "evo-q-v328-e512-l8-h8-180926_070442.evo"));
+
+        long iso = LocalDateTime.of(2026, 11, 22, 6, 30, 21)
+                .atZone(zone).toInstant().toEpochMilli();
+        assertEquals(iso, ModelTimestamp.extractEpochMillis(
+                "evo-b0a65dd6-ecdb-47c3-ab79-9d1a7898dd3d-20261122_063021"));
+
+        // No timestamp / invalid calendar values must not be misread as dates.
+        assertEquals(0L, ModelTimestamp.extractEpochMillis("llama3.2:3b"));
+        assertEquals(0L, ModelTimestamp.extractEpochMillis("evo-abc-999999_999999"));
+        assertEquals(0L, ModelTimestamp.extractEpochMillis(null));
+        assertEquals(0L, ModelTimestamp.extractEpochMillis(""));
+    }
 }

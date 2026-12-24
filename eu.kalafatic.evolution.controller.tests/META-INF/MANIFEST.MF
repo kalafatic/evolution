@@ -19,6 +19,8 @@ Require-Bundle: org.eclipse.core.runtime,
  eu.kalafatic.evolution.forge.controller;bundle-version="2.6.12",
  org.junit;bundle-version="4.13.2"
 Import-Package: eu.kalafatic.evolution.controller.orchestration.selfdev,
- eu.kalafatic.evolution.controller.quality
+ eu.kalafatic.evolution.controller.quality,
+ org.sqlite,
+ org.json
 Bundle-RequiredExecutionEnvironment: JavaSE-25
 Automatic-Module-Name: eu.kalafatic.evolution.controller.tests

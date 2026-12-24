@@ -29,6 +29,76 @@ public class TrainingCheckpoint implements Serializable {
     private static final int CONTROLLER_FORMAT_VERSION = 1;
     private static final String RESUME_TRAILER_TAG = "EVO_CHK_RESUME";
     private static final int RESUME_FORMAT_VERSION = 1;
+    private static final byte[] ZERO_TENSOR_BYTES = new byte[64 * 1024];
+
+    /**
+     * Streaming payload source for checkpoint serialization. Implementations expose the
+     * live model/optimizer arrays directly to the writer, so persisting a checkpoint does
+     * not require cloning the full model/optimizer state into heap. Each write method
+     * writes its own tensor count, per-tensor lengths and float values in the established
+     * EVO_CHK_V2 field order.
+     */
+    public interface PayloadSource {
+        void writeWeights(DataOutputStream out) throws IOException;
+        void writeMoments(DataOutputStream out) throws IOException;
+        void writeVariances(DataOutputStream out) throws IOException;
+        int bestValidationWeightsLength();
+        void writeBestValidationWeights(DataOutputStream out) throws IOException;
+    }
+
+    /** Writes a tensor length + float values without allocating an intermediate array. */
+    public static void writeTensorData(DataOutputStream out, float[] data) throws IOException {
+        if (data == null) {
+            out.writeInt(0);
+            return;
+        }
+        out.writeInt(data.length);
+        writeRawFloatSlice(out, data, 0, data.length);
+    }
+
+    /** Writes a tensor length + slice values, or len zero floats when the slice is null. */
+    public static void writeFloatSlice(DataOutputStream out, float[] data, int offset, int length)
+            throws IOException {
+        out.writeInt(length);
+        if (data == null || offset < 0 || offset + length > data.length) {
+            writeZeroFloats(out, length);
+            return;
+        }
+        for (int i = 0; i < length; i++) {
+            out.writeFloat(data[offset + i]);
+        }
+    }
+
+    /** Writes raw float values (no length prefix) from a slice, or zeros when unavailable. */
+    public static void writeRawFloatSlice(DataOutputStream out, float[] data, int offset, int length)
+            throws IOException {
+        if (data == null || offset < 0 || offset + length > data.length) {
+            writeZeroFloats(out, length);
+            return;
+        }
+        for (int i = 0; i < length; i++) {
+            out.writeFloat(data[offset + i]);
+        }
+    }
+
+    /** Writes {@code length} big-endian IEEE-754 +0.0f values using a bounded zero buffer. */
+    public static void writeZeroFloats(DataOutputStream out, int length) throws IOException {
+        int remainingBytes = Math.max(0, length) * 4;
+        while (remainingBytes > 0) {
+            int chunk = Math.min(remainingBytes, ZERO_TENSOR_BYTES.length);
+            out.write(ZERO_TENSOR_BYTES, 0, chunk);
+            remainingBytes -= chunk;
+        }
+    }
+
+    /** Writes a complete tensor sequence section (count + per-tensor length/data). */
+    public static void writeTensorList(DataOutputStream out, List<float[]> tensors) throws IOException {
+        int count = tensors == null ? 0 : tensors.size();
+        out.writeInt(count);
+        for (int i = 0; i < count; i++) {
+            writeTensorData(out, tensors.get(i));
+        }
+    }
 
     private String runId;
     private String modelName;
@@ -98,6 +168,10 @@ public class TrainingCheckpoint implements Serializable {
     private List<Double> lossHistory = new ArrayList<>();
     /** Best-validation weights captured by the controller, if any. */
     private float[] bestValidationWeights;
+    /** True while the large numeric payload arrays are resident in heap. */
+    private boolean payloadLoaded = true;
+    /** Length (in floats) of best-validation weights when metadata-only read skipped payload. */
+    private int bestValidationWeightsLength = 0;
     /** Mid-epoch interruption state: 0-based epoch index, -1 when not mid-epoch. */
     private int partialEpochIndex = -1;
     /** Number of source samples/windows already consumed in the partial epoch. */
@@ -197,6 +271,112 @@ public class TrainingCheckpoint implements Serializable {
         return chk;
     }
 
+    /**
+     * Captures a checkpoint from flat optimizer moment arrays without building intermediate
+     * per-tensor moment maps (reduces peak heap copies during persistence). The checkpoint
+     * owns its own per-tensor arrays; caller's flat arrays may be released after return.
+     */
+    public static TrainingCheckpoint captureFlat(
+            String runId,
+            String modelName,
+            EvoLlmModel model,
+            int completedEpochs,
+            long optimizerSteps,
+            float lastTrainLoss,
+            float lastValLoss,
+            float currentLr,
+            long baseSeed,
+            String datasetFingerprint,
+            float[] flatMomentsM,
+            float[] flatMomentsV,
+            Map<String, Integer> vocab,
+            long processedTokens) {
+        Objects.requireNonNull(model, "EvoLlmModel cannot be null");
+        TrainingCheckpoint chk = new TrainingCheckpoint();
+        chk.runId = runId != null ? runId : UUID.randomUUID().toString();
+        chk.modelName = modelName != null ? modelName : "evo_model";
+        chk.completedEpochs = completedEpochs;
+        chk.totalOptimizerSteps = optimizerSteps;
+        chk.lastTrainLoss = lastTrainLoss;
+        chk.lastValLoss = lastValLoss;
+        chk.currentLr = currentLr;
+        chk.baseSeed = baseSeed;
+        chk.datasetFingerprint = datasetFingerprint != null ? datasetFingerprint : "";
+        chk.timestamp = System.currentTimeMillis();
+        chk.processedTokens = processedTokens > 0 ? processedTokens : 0L;
+
+        chk.vocabSize = model.getVocabSize();
+        chk.dModel = model.getDModel();
+        chk.numHeads = model.getNumHeads();
+        chk.numBlocks = model.getNumBlocks();
+        chk.dff = model.getDff();
+        chk.maxSeqLen = model.getMaxSeqLen();
+
+        List<Tensor> params = model.parameters();
+        int offset = 0;
+        for (int i = 0; i < params.size(); i++) {
+            Tensor p = params.get(i);
+            int len = p.getData().length;
+            chk.modelWeights.add(p.getData().clone());
+            if (flatMomentsM != null && flatMomentsM.length >= offset + len) {
+                chk.adamWMoments.add(Arrays.copyOfRange(flatMomentsM, offset, offset + len));
+            } else {
+                chk.adamWMoments.add(new float[len]);
+            }
+            if (flatMomentsV != null && flatMomentsV.length >= offset + len) {
+                chk.adamWVariances.add(Arrays.copyOfRange(flatMomentsV, offset, offset + len));
+            } else {
+                chk.adamWVariances.add(new float[len]);
+            }
+            offset += len;
+        }
+        if (vocab != null) chk.tokenizerVocab.putAll(vocab);
+        chk.payloadLoaded = true;
+        return chk;
+    }
+
+    /**
+     * Creates checkpoint metadata/header state without materializing weight/moment arrays.
+     * Use with {@link #saveAtomic(Path, PayloadSource)} to stream the live arrays directly
+     * to disk. The established binary format is identical to {@link #captureFlat}.
+     */
+    public static TrainingCheckpoint captureMetadata(
+            String runId,
+            String modelName,
+            EvoLlmModel model,
+            int completedEpochs,
+            long optimizerSteps,
+            float lastTrainLoss,
+            float lastValLoss,
+            float currentLr,
+            long baseSeed,
+            String datasetFingerprint,
+            Map<String, Integer> vocab,
+            long processedTokens) {
+        Objects.requireNonNull(model, "EvoLlmModel cannot be null");
+        TrainingCheckpoint chk = new TrainingCheckpoint();
+        chk.runId = runId != null ? runId : UUID.randomUUID().toString();
+        chk.modelName = modelName != null ? modelName : "evo_model";
+        chk.completedEpochs = completedEpochs;
+        chk.totalOptimizerSteps = optimizerSteps;
+        chk.lastTrainLoss = lastTrainLoss;
+        chk.lastValLoss = lastValLoss;
+        chk.currentLr = currentLr;
+        chk.baseSeed = baseSeed;
+        chk.datasetFingerprint = datasetFingerprint != null ? datasetFingerprint : "";
+        chk.timestamp = System.currentTimeMillis();
+        chk.processedTokens = processedTokens > 0 ? processedTokens : 0L;
+        chk.vocabSize = model.getVocabSize();
+        chk.dModel = model.getDModel();
+        chk.numHeads = model.getNumHeads();
+        chk.numBlocks = model.getNumBlocks();
+        chk.dff = model.getDff();
+        chk.maxSeqLen = model.getMaxSeqLen();
+        if (vocab != null) chk.tokenizerVocab.putAll(vocab);
+        chk.payloadLoaded = false;
+        return chk;
+    }
+
     private static String canonicalKeyFor(EvoLlmModel model, Tensor param, int index) {
         try {
             eu.kalafatic.evolution.forge.model.llm.ModelParameters registry = model.getModelParameters();
@@ -227,16 +407,20 @@ public class TrainingCheckpoint implements Serializable {
 
             String canonicalKey = canonicalKeyFor(targetModel, p, i);
             if (outM != null && i < adamWMoments.size()) {
+                // Use one copy for both canonical and legacy keys: previously two clones per
+                // tensor doubled the transient optimizer-state heap during resume.
+                float[] mCopy = adamWMoments.get(i).clone();
                 if (canonicalKey != null) {
-                    outM.put(canonicalKey, adamWMoments.get(i).clone());
+                    outM.put(canonicalKey, mCopy);
                 }
-                outM.put("p_" + i, adamWMoments.get(i).clone());
+                outM.put("p_" + i, mCopy);
             }
             if (outV != null && i < adamWVariances.size()) {
+                float[] vCopy = adamWVariances.get(i).clone();
                 if (canonicalKey != null) {
-                    outV.put(canonicalKey, adamWVariances.get(i).clone());
+                    outV.put(canonicalKey, vCopy);
                 }
-                outV.put("p_" + i, adamWVariances.get(i).clone());
+                outV.put("p_" + i, vCopy);
             }
         }
 
@@ -303,7 +487,20 @@ public class TrainingCheckpoint implements Serializable {
     }
 
     public void saveAtomic(Path targetPath) throws IOException {
+        PayloadSource source = inMemorySource(modelWeights, adamWMoments, adamWVariances,
+                bestValidationWeights);
+        saveAtomic(targetPath, source);
+    }
+
+    /**
+     * Atomically writes this checkpoint using a streaming payload source. The header,
+     * vocabulary and trailers come from this metadata object; the large weight/moment /
+     * variance/best payload is streamed directly from the live source without cloning it
+     * into the checkpoint object. Binary format (EVO_CHK_V2) is unchanged.
+     */
+    public void saveAtomic(Path targetPath, PayloadSource source) throws IOException {
         Objects.requireNonNull(targetPath, "targetPath cannot be null");
+        Objects.requireNonNull(source, "payload source cannot be null");
         if (targetPath.getParent() != null) {
             Files.createDirectories(targetPath.getParent());
         }
@@ -330,24 +527,9 @@ public class TrainingCheckpoint implements Serializable {
             dos.writeInt(dff);
             dos.writeInt(maxSeqLen);
 
-            // Weights
-            dos.writeInt(modelWeights.size());
-            for (float[] w : modelWeights) {
-                dos.writeInt(w.length);
-                for (float v : w) dos.writeFloat(v);
-            }
-
-            // Moments
-            dos.writeInt(adamWMoments.size());
-            for (float[] m : adamWMoments) {
-                dos.writeInt(m.length);
-                for (float v : m) dos.writeFloat(v);
-            }
-            dos.writeInt(adamWVariances.size());
-            for (float[] v : adamWVariances) {
-                dos.writeInt(v.length);
-                for (float val : v) dos.writeFloat(val);
-            }
+            source.writeWeights(dos);
+            source.writeMoments(dos);
+            source.writeVariances(dos);
 
             // Vocab
             dos.writeInt(tokenizerVocab.size());
@@ -356,16 +538,9 @@ public class TrainingCheckpoint implements Serializable {
                 dos.writeInt(entry.getValue());
             }
 
-            // Extension trailer: exact processed-token counter. Written AFTER the
-            // legacy field block so pre-trailer readers (old checkpoints) can
-            // still be loaded: the load() path treats a missing trailer as 0.
             dos.writeUTF(CHECKPOINT_TRAILER_TAG);
             dos.writeLong(processedTokens);
 
-            // Second extension trailer: experiment/candidate identity + shared
-            // TrainingController state. Written after the token trailer so legacy
-            // readers (which stop after the token trailer) still load the file;
-            // load() treats a missing controller trailer as "no controller state".
             dos.writeUTF(CONTROLLER_TRAILER_TAG);
             dos.writeInt(CONTROLLER_FORMAT_VERSION);
             dos.writeUTF(experimentId != null ? experimentId : "");
@@ -384,8 +559,6 @@ public class TrainingCheckpoint implements Serializable {
                 dos.writeDouble(controllerBestLoss);
             }
 
-            // Third extension trailer: complete execution/schedule/resume state. Written after
-            // the controller trailer so legacy readers still load everything before it.
             dos.writeUTF(RESUME_TRAILER_TAG);
             dos.writeInt(RESUME_FORMAT_VERSION);
             dos.writeInt(schedulerTotalSteps);
@@ -393,10 +566,20 @@ public class TrainingCheckpoint implements Serializable {
             dos.writeLong(plannedTotalTokens);
             dos.writeInt(lossHistory.size());
             for (Double v : lossHistory) dos.writeDouble(v != null ? v : Double.NaN);
-            dos.writeBoolean(bestValidationWeights != null);
-            if (bestValidationWeights != null) {
-                dos.writeInt(bestValidationWeights.length);
-                for (float v : bestValidationWeights) dos.writeFloat(v);
+            int bestLength = source.bestValidationWeightsLength();
+            if (bestLength > 0) {
+                dos.writeBoolean(true);
+                dos.writeInt(bestLength);
+                source.writeBestValidationWeights(dos);
+            } else {
+                // Preserve legacy in-memory best array behavior when a source is not exposing one.
+                dos.writeBoolean(bestValidationWeights != null);
+                if (bestValidationWeights != null) {
+                    dos.writeInt(bestValidationWeights.length);
+                    // Length was written immediately above; use the raw writer so the
+                    // loader reads exactly one length prefix (writeFloatSlice adds its own).
+                    writeRawFloatSlice(dos, bestValidationWeights, 0, bestValidationWeights.length);
+                }
             }
             dos.writeInt(partialEpochIndex);
             dos.writeLong(partialSamplesConsumed);
@@ -412,6 +595,37 @@ public class TrainingCheckpoint implements Serializable {
         } catch (IOException e) {
             Files.move(tempPath, targetPath, StandardCopyOption.REPLACE_EXISTING);
         }
+    }
+
+    /** In-memory payload source used by the established saveAtomic(Path) API. */
+    public static PayloadSource inMemorySource(List<float[]> weights, List<float[]> moments,
+                                               List<float[]> variances, float[] best) {
+        return new PayloadSource() {
+            @Override
+            public void writeWeights(DataOutputStream out) throws IOException {
+                writeTensorList(out, weights);
+            }
+
+            @Override
+            public void writeMoments(DataOutputStream out) throws IOException {
+                writeTensorList(out, moments);
+            }
+
+            @Override
+            public void writeVariances(DataOutputStream out) throws IOException {
+                writeTensorList(out, variances);
+            }
+
+            @Override
+            public int bestValidationWeightsLength() {
+                return 0; // legacy fallback in saveAtomic writes the in-memory array
+            }
+
+            @Override
+            public void writeBestValidationWeights(DataOutputStream out) throws IOException {
+                // not used because bestValidationWeightsLength() returns 0
+            }
+        };
     }
 
     public static TrainingCheckpoint load(Path checkpointPath) throws IOException {
@@ -532,6 +746,7 @@ public class TrainingCheckpoint implements Serializable {
                         for (int i = 0; i < historySize; i++) chk.lossHistory.add(dis.readDouble());
                         if (dis.readBoolean()) {
                             int len = dis.readInt();
+                            chk.bestValidationWeightsLength = len;
                             chk.bestValidationWeights = new float[len];
                             for (int i = 0; i < len; i++) chk.bestValidationWeights[i] = dis.readFloat();
                         }
@@ -548,6 +763,258 @@ public class TrainingCheckpoint implements Serializable {
 
             return chk;
         }
+    }
+
+    /**
+     * Read-only metadata/header/trailer reader that does NOT materialize the large
+     * weight/moment/variance arrays. Used for recovery inventories and compatibility
+     * validation without allocating a multi-gigabyte payload. The returned object has
+     * empty payload lists and {@code isPayloadLoaded()==false}; it must never be passed
+     * to {@link #restoreInto}.
+     */
+    public static TrainingCheckpoint loadMetadataOnly(Path checkpointPath) throws IOException {
+        Objects.requireNonNull(checkpointPath, "checkpointPath cannot be null");
+        if (!Files.exists(checkpointPath)) {
+            throw new FileNotFoundException("Checkpoint file does not exist: " + checkpointPath);
+        }
+        try (DataInputStream dis = new DataInputStream(new BufferedInputStream(new FileInputStream(checkpointPath.toFile())))) {
+            String magic = dis.readUTF();
+            if (!CHECKPOINT_MAGIC.equals(magic)) {
+                throw new IOException("Invalid checkpoint file header: expected " + CHECKPOINT_MAGIC + ", found " + magic);
+            }
+            TrainingCheckpoint chk = new TrainingCheckpoint();
+            chk.payloadLoaded = false;
+            chk.runId = dis.readUTF();
+            chk.modelName = dis.readUTF();
+            chk.completedEpochs = dis.readInt();
+            chk.totalOptimizerSteps = dis.readLong();
+            chk.lastTrainLoss = dis.readFloat();
+            chk.lastValLoss = dis.readFloat();
+            chk.currentLr = dis.readFloat();
+            chk.baseSeed = dis.readLong();
+            chk.datasetFingerprint = dis.readUTF();
+            chk.timestamp = dis.readLong();
+
+            chk.vocabSize = dis.readInt();
+            chk.dModel = dis.readInt();
+            chk.numHeads = dis.readInt();
+            chk.numBlocks = dis.readInt();
+            chk.dff = dis.readInt();
+            chk.maxSeqLen = dis.readInt();
+
+            int weightsCount = dis.readInt();
+            long payloadBytes = 0L;
+            for (int i = 0; i < weightsCount; i++) {
+                int len = dis.readInt();
+                payloadBytes += (long) len * 4L;
+                skipFully(dis, (long) len * 4L);
+            }
+            int mCount = dis.readInt();
+            for (int i = 0; i < mCount; i++) {
+                int len = dis.readInt();
+                payloadBytes += (long) len * 4L;
+                skipFully(dis, (long) len * 4L);
+            }
+            int vCount = dis.readInt();
+            for (int i = 0; i < vCount; i++) {
+                int len = dis.readInt();
+                payloadBytes += (long) len * 4L;
+                skipFully(dis, (long) len * 4L);
+            }
+            int vocabCount = dis.readInt();
+            chk.tokenizerVocab = new LinkedHashMap<>(vocabCount);
+            for (int i = 0; i < vocabCount; i++) {
+                String token = dis.readUTF();
+                int id = dis.readInt();
+                chk.tokenizerVocab.put(token, id);
+            }
+            try {
+                String trailer = dis.readUTF();
+                if (CHECKPOINT_TRAILER_TAG.equals(trailer)) {
+                    chk.processedTokens = dis.readLong();
+                }
+            } catch (EOFException legacyFormat) {
+                chk.processedTokens = 0L;
+            }
+            try {
+                String ctrlTag = dis.readUTF();
+                if (CONTROLLER_TRAILER_TAG.equals(ctrlTag)) {
+                    int fmtVersion = dis.readInt();
+                    chk.experimentId = dis.readUTF();
+                    chk.candidateId = dis.readUTF();
+                    chk.hasControllerState = dis.readBoolean();
+                    if (chk.hasControllerState) {
+                        chk.controllerBestCriterion = dis.readDouble();
+                        chk.controllerBestValLoss = dis.readDouble();
+                        chk.controllerBestTrainLoss = dis.readDouble();
+                        chk.controllerStagnantEpochs = dis.readInt();
+                        chk.controllerOverfitEpochs = dis.readInt();
+                        chk.controllerLrMultiplier = dis.readFloat();
+                        chk.controllerReducedLrCount = dis.readInt();
+                        chk.controllerRecoveryCount = dis.readInt();
+                        chk.controllerBestEpoch = dis.readInt();
+                        chk.controllerBestLoss = dis.readDouble();
+                    }
+                }
+            } catch (EOFException legacyFormat) {
+                // legacy checkpoint without controller trailer
+            }
+            try {
+                String resumeTag = dis.readUTF();
+                if (RESUME_TRAILER_TAG.equals(resumeTag)) {
+                    int fmt = dis.readInt();
+                    if (fmt == RESUME_FORMAT_VERSION) {
+                        chk.schedulerTotalSteps = dis.readInt();
+                        chk.schedulerWarmupSteps = dis.readInt();
+                        chk.plannedTotalTokens = dis.readLong();
+                        int historySize = dis.readInt();
+                        chk.lossHistory = new ArrayList<>(Math.max(0, historySize));
+                        for (int i = 0; i < historySize; i++) chk.lossHistory.add(dis.readDouble());
+                        boolean hasBest = dis.readBoolean();
+                        if (hasBest) {
+                            chk.bestValidationWeightsLength = dis.readInt();
+                            payloadBytes += (long) chk.bestValidationWeightsLength * 4L;
+                            skipFully(dis, (long) chk.bestValidationWeightsLength * 4L);
+                        }
+                        chk.partialEpochIndex = dis.readInt();
+                        chk.partialSamplesConsumed = dis.readLong();
+                        chk.partialBatchIndex = dis.readInt();
+                        chk.partialEpochValidTokens = dis.readDouble();
+                        chk.partialEpochLossSum = dis.readDouble();
+                    }
+                }
+            } catch (EOFException legacyFormat) {
+                // legacy checkpoint without complete resume trailer
+            }
+            return chk;
+        }
+    }
+
+    /** Weights-only summary used to restore a selected candidate without loading optimizer state. */
+    public static final class WeightsOnly {
+        public final List<float[]> weights;
+        public final int vocabSize, dModel, numHeads, numBlocks, dff, maxSeqLen;
+        public final String datasetFingerprint, runId, experimentId, candidateId;
+        WeightsOnly(List<float[]> weights, int vocabSize, int dModel, int numHeads, int numBlocks,
+                    int dff, int maxSeqLen, String datasetFingerprint, String runId,
+                    String experimentId, String candidateId) {
+            this.weights = weights;
+            this.vocabSize = vocabSize;
+            this.dModel = dModel;
+            this.numHeads = numHeads;
+            this.numBlocks = numBlocks;
+            this.dff = dff;
+            this.maxSeqLen = maxSeqLen;
+            this.datasetFingerprint = datasetFingerprint;
+            this.runId = runId;
+            this.experimentId = experimentId;
+            this.candidateId = candidateId;
+        }
+    }
+
+    /**
+     * Loads ONLY model weights plus identity/architecture metadata, skipping moments,
+     * variances, tokenizer vocab and resume payload. Used when promoting the search winner
+     * so optimizer history is not duplicated in heap.
+     */
+    public static WeightsOnly loadWeightsOnly(Path checkpointPath) throws IOException {
+        Objects.requireNonNull(checkpointPath, "checkpointPath cannot be null");
+        if (!Files.exists(checkpointPath)) {
+            throw new FileNotFoundException("Checkpoint file does not exist: " + checkpointPath);
+        }
+        try (DataInputStream dis = new DataInputStream(new BufferedInputStream(new FileInputStream(checkpointPath.toFile())))) {
+            String magic = dis.readUTF();
+            if (!CHECKPOINT_MAGIC.equals(magic)) {
+                throw new IOException("Invalid checkpoint file header: expected " + CHECKPOINT_MAGIC + ", found " + magic);
+            }
+            String runId = dis.readUTF();
+            dis.readUTF(); // modelName
+            dis.readInt(); // completedEpochs
+            dis.readLong(); // totalOptimizerSteps
+            dis.readFloat(); dis.readFloat(); dis.readFloat();
+            dis.readLong(); // baseSeed
+            String datasetFingerprint = dis.readUTF();
+            dis.readLong(); // timestamp
+            int vocabSize = dis.readInt();
+            int dModel = dis.readInt();
+            int numHeads = dis.readInt();
+            int numBlocks = dis.readInt();
+            int dff = dis.readInt();
+            int maxSeqLen = dis.readInt();
+
+            int weightsCount = dis.readInt();
+            List<float[]> weights = new ArrayList<>(weightsCount);
+            for (int i = 0; i < weightsCount; i++) {
+                int len = dis.readInt();
+                float[] data = new float[len];
+                for (int j = 0; j < len; j++) data[j] = dis.readFloat();
+                weights.add(data);
+            }
+            int mCount = dis.readInt();
+            for (int i = 0; i < mCount; i++) {
+                int len = dis.readInt();
+                skipFully(dis, (long) len * 4L);
+            }
+            int vCount = dis.readInt();
+            for (int i = 0; i < vCount; i++) {
+                int len = dis.readInt();
+                skipFully(dis, (long) len * 4L);
+            }
+            int vocabCount = dis.readInt();
+            for (int i = 0; i < vocabCount; i++) {
+                dis.readUTF();
+                dis.readInt();
+            }
+            String experimentId = "";
+            String candidateId = "";
+            try {
+                String tokenTag = dis.readUTF();
+                if (CHECKPOINT_TRAILER_TAG.equals(tokenTag)) {
+                    dis.readLong();
+                }
+            } catch (EOFException ignored) {
+            }
+            try {
+                String ctrlTag = dis.readUTF();
+                if (CONTROLLER_TRAILER_TAG.equals(ctrlTag)) {
+                    dis.readInt();
+                    experimentId = dis.readUTF();
+                    candidateId = dis.readUTF();
+                }
+            } catch (EOFException ignored) {
+            }
+            return new WeightsOnly(weights, vocabSize, dModel, numHeads, numBlocks, dff, maxSeqLen,
+                    datasetFingerprint, runId, experimentId, candidateId);
+        }
+    }
+
+    private static void skipFully(DataInputStream dis, long bytes) throws IOException {
+        long remaining = bytes;
+        while (remaining > 0) {
+            long skipped = dis.skip(remaining);
+            if (skipped <= 0) {
+                if (dis.read() == -1) {
+                    throw new EOFException("Truncated checkpoint payload");
+                }
+                skipped = 1;
+            }
+            remaining -= skipped;
+        }
+    }
+
+    /** True while large numeric payload arrays are loaded in heap. */
+    public boolean isPayloadLoaded() {
+        return payloadLoaded;
+    }
+
+    /** Approximate resident byte size of currently loaded numeric payload arrays. */
+    public long getRetainedPayloadBytes() {
+        long total = 0L;
+        if (modelWeights != null) for (float[] w : modelWeights) total += (long) w.length * 4L;
+        if (adamWMoments != null) for (float[] w : adamWMoments) total += (long) w.length * 4L;
+        if (adamWVariances != null) for (float[] w : adamWVariances) total += (long) w.length * 4L;
+        if (bestValidationWeights != null) total += (long) bestValidationWeights.length * 4L;
+        return total;
     }
 
     // Getters
@@ -586,8 +1053,20 @@ public class TrainingCheckpoint implements Serializable {
 
     public void setBestValidationWeights(float[] weights) {
         this.bestValidationWeights = weights != null ? weights.clone() : null;
+        this.bestValidationWeightsLength = this.bestValidationWeights != null ? this.bestValidationWeights.length : 0;
+        if (weights != null) this.payloadLoaded = true;
     }
-    public boolean hasBestValidationWeights() { return bestValidationWeights != null; }
+
+    /** Sets metadata-only best-validation weight length for streaming sources. */
+    public void setBestValidationWeightsLength(int length) {
+        this.bestValidationWeightsLength = Math.max(0, length);
+    }
+    public boolean hasBestValidationWeights() {
+        return bestValidationWeights != null || bestValidationWeightsLength > 0;
+    }
+    public int getBestValidationWeightsLength() {
+        return bestValidationWeights != null ? bestValidationWeights.length : bestValidationWeightsLength;
+    }
     public float[] getBestValidationWeights() {
         return bestValidationWeights != null ? bestValidationWeights.clone() : null;
     }

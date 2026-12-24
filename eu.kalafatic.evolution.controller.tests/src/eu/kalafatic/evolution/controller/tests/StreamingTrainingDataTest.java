@@ -288,4 +288,41 @@ public class StreamingTrainingDataTest {
         }
         assertTrue("bounded sample must span the entry (strided coverage)", spansEntry);
     }
+
+    @Test
+    public void testTextDocumentFinalEosSelfTargetIsMasked() throws Exception {
+        // The text document is tokenized as text tokens + EOS. The last real text token is
+        // supervised to predict EOS, but the final EOS-input position has no following
+        // token; its placeholder EOS label must not be supervised (same rule already
+        // applied to INSTRUCTION documents).
+        File evodata = buildEvodata(4, 160);
+        SimpleBPETokenizer tok = tokenizer(256);
+        StreamingTrainingData data = new StreamingTrainingData(evodata, "data.jsonl", tok, 256);
+
+        int documentWindows = 0;
+        for (TrainingSample s : data) {
+            int last = s.inputIds.length - 1;
+            if (s.inputIds[last] == tok.getEosTokenId()) {
+                // Only the terminal window of a document ends on the EOS token; its
+                // self-target position must be masked while the preceding real token
+                // is supervised to predict EOS.
+                assertFalse("EOS-input self-target position must be masked in TEXT documents",
+                        s.lossMask[last]);
+                if (last > 0) {
+                    assertTrue("the real last text token must be supervised to predict EOS",
+                            s.lossMask[last - 1] && s.labels[last - 1] == tok.getEosTokenId());
+                }
+                documentWindows++;
+            }
+            assertFalse("at least one position in every window must be supervised",
+                    allMasked(s.lossMask));
+        }
+        assertTrue("terminal windows must have been observed", documentWindows > 0);
+    }
+
+    private static boolean allMasked(boolean[] mask) {
+        if (mask == null) return false;
+        for (boolean b : mask) if (b) return false;
+        return true;
+    }
 }

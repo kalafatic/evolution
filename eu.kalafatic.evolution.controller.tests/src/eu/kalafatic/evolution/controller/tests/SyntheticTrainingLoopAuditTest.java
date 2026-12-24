@@ -355,6 +355,12 @@ public class SyntheticTrainingLoopAuditTest {
 
             assertEquals("seqLen=" + seqLen + ": window count must match independent oracle",
                     expected.size(), actual.size());
+            long expectedMasked = 0;
+            for (String doc : DOCS) {
+                for (int[][] w : oracleWindows(docTokensWithEos(tok, doc), eos, seqLen)) {
+                    if (w[0][w[0].length - 1] == eos) expectedMasked++;
+                }
+            }
             Map<String, Integer> expectedMulti = new LinkedHashMap<>();
             for (int[][] w : expected) expectedMulti.merge(wKey(w[0], w[1]), 1, Integer::sum);
             Map<String, Integer> actualMulti = new LinkedHashMap<>();
@@ -442,7 +448,10 @@ public class SyntheticTrainingLoopAuditTest {
                             + "duplicatedByOverlap=%d | discardedInputs=%d%n",
                     seqLen, actual.size(), positions, correctShift, eosSelfTargets, maskedOut,
                     uniqueCovered, docTokensTotal, duplicatedInputs, discardedInputs);
-            assertEquals("no position may be masked out in the streaming path", 0, maskedOut);
+            // Every window whose final input position is the document-terminal EOS has
+            // no real following token and masks exactly that position.
+            assertEquals("only document-terminal EOS-input positions are masked",
+                    expectedMasked, maskedOut);
             assertEquals("no window may be lost vs oracle", expected.size(), actual.size());
         }
 
@@ -522,11 +531,12 @@ public class SyntheticTrainingLoopAuditTest {
             List<Integer> exp = docTokensWithEos(tok, DOCS[i]);
             assertArrayEquals("input must be document tokens + EOS", toArray(exp), s.inputIds);
             for (int j = 0; j < s.inputIds.length; j++) {
-                assertTrue("lossMask must be fully set for plain text", s.lossMask[j]);
-                if (j + 1 < s.inputIds.length) {
+                if (j < s.inputIds.length - 1) {
+                    assertTrue("plain-text positions except the terminal EOS-input must be supervised", s.lossMask[j]);
                     assertEquals("next-token shift", s.inputIds[j + 1], s.labels[j]);
                 } else {
                     assertEquals("last label must be EOS", eos, s.labels[j]);
+                    assertFalse("terminal EOS-input self-target position must be masked", s.lossMask[j]);
                 }
             }
         }
@@ -627,7 +637,9 @@ public class SyntheticTrainingLoopAuditTest {
         for (String doc : DOCS) positionsPerPass += docTokensWithEos(tok, doc).size();
         int batchesPerEpoch = (DOCS.length + micro - 1) / micro;               // ceil
         int optStepsPerEpoch = (batchesPerEpoch + accum - 1) / accum;          // ceil
-        long expectedTokens = positionsPerPass * (long) epochs;
+        // Each document's terminal EOS-input position is masked (no following token).
+        long validTargetsPerPass = positionsPerPass - DOCS.length;
+        long expectedTokens = validTargetsPerPass * (long) epochs;
         long expectedOptSteps = (long) optStepsPerEpoch * epochs;
 
         for (int p = 0; p < source.passStats.size(); p++) {
@@ -638,7 +650,8 @@ public class SyntheticTrainingLoopAuditTest {
                     DOCS.length, st[0]);
             assertEquals("every pass must process the same token positions",
                     positionsPerPass, st[1]);
-            assertEquals("every pass: all positions are loss-eligible", positionsPerPass, st[2]);
+            assertEquals("every pass: all non-terminal positions are loss-eligible",
+                    validTargetsPerPass, st[2]);
             if (p > 0) {
                 assertEquals("pass " + p + " must see the identical sample sequence "
                                 + "(streaming source is deterministic, no shuffle)",
@@ -783,6 +796,7 @@ public class SyntheticTrainingLoopAuditTest {
         System.out.println("===== PHASE C2: PARTIAL BATCH / PARTIAL WINDOW =====");
         long positionsPerPass = 0;
         for (String doc : DOCS) positionsPerPass += docTokensWithEos(tok, doc).size();
+        long validTargetsPerPass = positionsPerPass - DOCS.length;
 
         int[][] configs = {
                 {3, 1},   // batches [3,1] -> second batch is a final partial micro-batch
@@ -809,7 +823,7 @@ public class SyntheticTrainingLoopAuditTest {
             int batches = (DOCS.length + micro - 1) / micro;
             int stepsPerEpoch = (batches + accum - 1) / accum;
             long expectedSteps = (long) stepsPerEpoch * epochs;
-            long expectedTokens = positionsPerPass * epochs;
+            long expectedTokens = validTargetsPerPass * epochs;
             long actualSteps = (Long) field(trainer, "optimizerStepsExecuted");
             long actualTokens = trainer.getLastProcessedTokens();
 
@@ -1457,7 +1471,10 @@ public class SyntheticTrainingLoopAuditTest {
             windows += w.size();
             for (int[][] p : w) {
                 positions += p[0].length;
-                eligible += p[0].length; // streaming path: every position is loss-eligible
+                // The terminal EOS-input position of a document has no following token
+                // and is excluded from loss (consistent with StreamingTrainingData).
+                eligible += (p[0].length > 0 && p[0][p[0].length - 1] == eos)
+                        ? p[0].length - 1 : p[0].length;
             }
         }
         System.out.println("expected windows=" + windows + " positions=" + positions
@@ -1468,7 +1485,7 @@ public class SyntheticTrainingLoopAuditTest {
         int batches = (int) ((windows + micro - 1) / micro);
         int stepsPerEpoch = (batches + accum - 1) / accum;
         long optSteps = (long) stepsPerEpoch * epochs;
-        long tokens = positions * epochs;
+        long tokens = eligible * epochs;
         System.out.println("config micro=" + micro + " accum=" + accum + " epochs=" + epochs
                 + " -> batches/epoch=" + batches + " optSteps/epoch=" + stepsPerEpoch
                 + " totalOptSteps=" + optSteps + " totalTokens=" + tokens);

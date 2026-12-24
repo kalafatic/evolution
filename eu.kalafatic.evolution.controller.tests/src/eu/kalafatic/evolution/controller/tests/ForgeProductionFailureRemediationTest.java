@@ -642,8 +642,14 @@ public class ForgeProductionFailureRemediationTest {
         TrainingConfiguration idle = AutoSizingService.selectBest(p,
                 new HardwareProfile(true, idleBudget, 16L * GIB, 3000.0, 0), INCIDENT_VOCAB);
         assertNotNull(idle);
-        assertEquals("on an idle GPU, dataset-driven capacity preserves the incident architecture",
-                INCIDENT_PARAMS, idle.paramCount);
+        assertTrue("idle GPU must select a balanced, data-proportionate architecture instead of the "
+                        + "over-sized incident model (" + idle.paramCount + " vs " + INCIDENT_PARAMS + ")",
+                idle.paramCount < INCIDENT_PARAMS && idle.paramCount >= 1_000_000L);
+        assertEquals("AUTO sizing must preserve the canonical parameter formula",
+                ForgeAutoConfigurator.countParameters(idle.vocabSize, idle.dModel, idle.numHeads,
+                        idle.numBlocks, idle.dff), idle.paramCount);
+        assertTrue("balanced sizing rationale must expose measured target and fragmentation",
+                idle.rationale.contains("targetParams=") && idle.rationale.contains("fragmentation="));
         assertTrue("resource-aware sizing reduces sequence length instead of admitting an infeasible workload",
                 idle.maxSeqLen < 4096);
         assertTrue(idle.estimatedVramBytes <= idleBudget);

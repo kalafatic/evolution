@@ -58,5 +58,6 @@ Export-Package: eu.kalafatic.evolution.view.application,
  eu.kalafatic.evolution.view.views,
  eu.kalafatic.evolution.view.wizards,
  eu.kalafatic.evolution.view.ecosystem,
+ eu.kalafatic.evolution.view.handlers,
  eu.kalafatic.evolution.view.workbench
 Bundle-ClassPath: .

@@ -156,10 +156,13 @@ public class AlpacaEvodataTrainingPipelineTest {
             assertFalse("Prompt token at index " + i + " must have lossMask = false", tSample.lossMask[i]);
         }
 
-        // Response tokens (and the last prompt position) should have lossMask = true
-        for (int i = promptLen - 1; i < tSample.inputIds.length; i++) {
+        // Response tokens (and the last prompt position) should have lossMask = true,
+        // except the terminal EOS-input self-target position.
+        for (int i = promptLen - 1; i < tSample.inputIds.length - 1; i++) {
             assertTrue("Response token at index " + i + " must have lossMask = true", tSample.lossMask[i]);
         }
+        assertFalse("Terminal EOS-input position must be masked",
+                tSample.lossMask[tSample.inputIds.length - 1]);
 
         // Execute short trainer run
         EvoLlmModel model = new EvoLlmModel(tokenizer.getVocabSize(), 32, 2, 2, 64, 128);

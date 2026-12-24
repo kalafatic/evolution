@@ -141,7 +141,7 @@ public final class ModelRow {
                             size = model.getSize();
                         }
                         if (modified == 0L) {
-                            modified = parseOllamaModified(model.getModifiedAt());
+                            modified = model.getModifiedAtMillis();
                         }
                         break;
                     }
@@ -339,27 +339,6 @@ public final class ModelRow {
             // Unknown size
         }
         return 0L;
-    }
-
-    private static long parseOllamaModified(String value) {
-        if (value == null || value.isBlank()) {
-            return 0L;
-        }
-        try {
-            String cleaned = value;
-            if (cleaned.contains(".")) {
-                cleaned = cleaned.substring(0, cleaned.indexOf('.'));
-            }
-            if (cleaned.endsWith("Z")) {
-                cleaned = cleaned.substring(0, cleaned.length() - 1);
-            }
-            cleaned = cleaned.replace('T', ' ');
-            java.time.LocalDateTime dateTime = java.time.LocalDateTime.parse(
-                    cleaned.replace(' ', 'T'));
-            return dateTime.atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli();
-        } catch (Exception ignored) {
-            return 0L;
-        }
     }
 
     private static String formatSize(long bytes) {

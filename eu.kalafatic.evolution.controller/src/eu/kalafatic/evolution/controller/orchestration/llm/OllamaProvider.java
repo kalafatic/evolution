@@ -44,7 +44,8 @@ public class OllamaProvider implements ILlmProvider {
             List<LocalModelDescriptor> models = new ArrayList<>();
             for (OllamaModel m : registered) {
                 models.add(new LocalModelDescriptor(m.getName(), m.getName(),
-                        LocalModelDescriptor.ORIGIN_OLLAMA, "ollama", true));
+                        LocalModelDescriptor.ORIGIN_OLLAMA, "ollama", true,
+                        m.getModifiedAtMillis()));
             }
             eu.kalafatic.utils.log.Log.log("[AI-CMD][DISCOVERY] Ollama provider discovery: "
                     + models.size() + " models from " + baseUrl);

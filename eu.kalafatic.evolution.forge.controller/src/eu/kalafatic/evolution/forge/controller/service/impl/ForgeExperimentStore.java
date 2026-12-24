@@ -53,7 +53,7 @@ public final class ForgeExperimentStore {
     public enum CheckpointKind { LATEST, BEST }
 
     public enum CandidateState {
-        PENDING, SCREENING, SCREENED, PROMOTED, REFINING, REFINED, ELIMINATED, FAILED, SELECTED
+        PENDING, SCREENING, SCREENED, PROMOTED, REFINING, REFINED, ELIMINATED, INTERRUPTED, FAILED, SELECTED
     }
 
     public static final String EXPERIMENT_METADATA = "experiment-metadata.json";
@@ -159,6 +159,95 @@ public final class ForgeExperimentStore {
         }
         Collections.sort(out);
         return out;
+    }
+
+    /**
+     * Registers/updates a candidate attempt before training begins so an interrupted
+     * candidate is discoverable after a JVM crash even if it never reaches checkpoint
+     * persistence. Adds the candidate id to experiment metadata (deduplicated).
+     */
+    public void registerCandidateAttempt(String experimentId, String candidateId,
+                                         JSONObject config, CandidateState state) throws IOException {
+        Path metaPath = candidateDir(experimentId, candidateId).resolve(CANDIDATE_METADATA);
+        JSONObject meta = Files.exists(metaPath) ? readJson(metaPath) : new JSONObject();
+        meta.put("experimentId", experimentId);
+        meta.put("candidateId", candidateId);
+        meta.put("signature", candidateId);
+        if (config != null) {
+            meta.put("config", config);
+        }
+        meta.put("state", (state == null ? CandidateState.PENDING : state).name());
+        saveCandidateMetadata(experimentId, candidateId, meta);
+        ensureCandidateIdInExperiment(experimentId, candidateId);
+    }
+
+    /** Adds a candidate id to experiment-metadata candidateIds (idempotent) without changing experiment state. */
+    public void ensureCandidateIdInExperiment(String experimentId, String candidateId) throws IOException {
+        if (experimentId == null || candidateId == null || candidateId.isBlank()) return;
+        Path metaPath = experimentDir(experimentId).resolve(EXPERIMENT_METADATA);
+        if (!Files.exists(metaPath)) return;
+        JSONObject meta = readJson(metaPath);
+        JSONArray ids = meta.optJSONArray("candidateIds");
+        if (ids == null) ids = new JSONArray();
+        boolean present = false;
+        for (int i = 0; i < ids.length(); i++) {
+            if (candidateId.equals(ids.optString(i))) { present = true; break; }
+        }
+        if (!present) {
+            ids.put(candidateId);
+            meta.put("candidateIds", ids);
+            saveExperiment(experimentId, meta);
+        }
+    }
+
+    /** Merges phase metrics under metrics.json (screening/refinement) and updates candidate state. */
+    public JSONObject recordCandidateStageResult(String experimentId, String candidateId, Phase phase,
+                                                 JSONObject metrics, CandidateState state, String reason) throws IOException {
+        Path metricsPath = candidateDir(experimentId, candidateId).resolve(METRICS_FILE);
+        JSONObject merged = Files.exists(metricsPath) ? readJson(metricsPath) : new JSONObject();
+        merged.put("candidateId", candidateId);
+        merged.put("updatedAt", System.currentTimeMillis());
+        String key = phase == null ? "result" : phase.name().toLowerCase();
+        if (metrics != null) {
+            merged.put(key, metrics);
+        }
+        writeJsonAtomic(metricsPath, merged);
+
+        JSONObject meta = Files.exists(candidateDir(experimentId, candidateId).resolve(CANDIDATE_METADATA))
+                ? loadCandidateMetadata(experimentId, candidateId) : new JSONObject();
+        meta.put("experimentId", experimentId);
+        meta.put("candidateId", candidateId);
+        if (state != null) meta.put("state", state.name());
+        if (reason != null) meta.put("reason", reason);
+        if (phase != null) meta.put("lastCompletedPhase", phase.name());
+        saveCandidateMetadata(experimentId, candidateId, meta);
+        ensureCandidateIdInExperiment(experimentId, candidateId);
+        return merged;
+    }
+
+    /** Persists search-level progress/outcome metadata in experiment-metadata.json. */
+    public void saveSearchState(String experimentId, JSONObject searchState) throws IOException {
+        JSONObject meta = loadExperiment(experimentId);
+        if (searchState != null) {
+            meta.put("searchState", searchState);
+        }
+        saveExperiment(experimentId, meta);
+    }
+
+    public JSONObject loadSearchState(String experimentId) throws IOException {
+        JSONObject meta = loadExperiment(experimentId);
+        JSONObject state = meta.optJSONObject("searchState");
+        return state == null ? new JSONObject() : state;
+    }
+
+    /** Marks an experiment interrupted by a transient resource limitation (remains recoverable). */
+    public void markExperimentInterrupted(String experimentId, String reason, JSONObject searchState) throws IOException {
+        JSONObject meta = loadExperiment(experimentId);
+        meta.put("state", "INTERRUPTED");
+        meta.put("interruptedAt", System.currentTimeMillis());
+        if (reason != null) meta.put("interruptionReason", reason);
+        if (searchState != null) meta.put("searchState", searchState);
+        saveExperiment(experimentId, meta);
     }
 
     /** Records the authoritative experiment metadata (state transitions included). */
@@ -362,7 +451,31 @@ public final class ForgeExperimentStore {
         checkpoint.setExperimentIdentity(experimentId, candidateId);
         Path target = checkpointPath(experimentId, candidateId, phase, kind);
         checkpoint.saveAtomic(target); // atomic temp-write + rename inside saveAtomic
+        updateCandidateCheckpointMetadata(experimentId, candidateId, phase, kind,
+                candidateSignature, candidateConfig);
+    }
 
+    /**
+     * Streams a checkpoint directly from live model/optimizer arrays without materializing
+     * the payload inside the checkpoint object. Metadata ordering and format are identical
+     * to {@link #saveCheckpoint(String, String, Phase, CheckpointKind, TrainingCheckpoint, String, JSONObject)}.
+     */
+    public void saveCheckpointStreaming(String experimentId, String candidateId, Phase phase, CheckpointKind kind,
+                                        TrainingCheckpoint checkpointMetadata,
+                                        TrainingCheckpoint.PayloadSource payloadSource,
+                                        String candidateSignature, JSONObject candidateConfig) throws IOException {
+        if (checkpointMetadata == null) throw new IOException("checkpoint metadata cannot be null");
+        if (payloadSource == null) throw new IOException("checkpoint payload source cannot be null");
+        checkpointMetadata.setExperimentIdentity(experimentId, candidateId);
+        Path target = checkpointPath(experimentId, candidateId, phase, kind);
+        checkpointMetadata.saveAtomic(target, payloadSource);
+        updateCandidateCheckpointMetadata(experimentId, candidateId, phase, kind,
+                candidateSignature, candidateConfig);
+    }
+
+    private void updateCandidateCheckpointMetadata(String experimentId, String candidateId, Phase phase,
+                                                   CheckpointKind kind, String candidateSignature,
+                                                   JSONObject candidateConfig) throws IOException {
         // Update candidate metadata ref only after the checkpoint is durable.
         Path metaPath = candidateDir(experimentId, candidateId).resolve(CANDIDATE_METADATA);
         JSONObject meta = Files.exists(metaPath) ? readJson(metaPath) : new JSONObject();
@@ -376,6 +489,75 @@ public final class ForgeExperimentStore {
         }
         meta.put(phase.name().toLowerCase() + "CheckpointRef", checkpointPath(experimentId, candidateId, phase, kind).toString());
         writeJsonAtomic(metaPath, meta);
+        ensureCandidateIdInExperiment(experimentId, candidateId);
+    }
+
+    /**
+     * Saves the end-of-phase checkpoint once and exposes it under both BEST and LATEST
+     * names. Writing the same multi-payload checkpoint twice previously doubled disk
+     * usage per candidate; an atomic write followed by a hard link (or atomic copy when
+     * hard links are unsupported) preserves the layout without duplicating bytes. After
+     * writing, the checkpoint is verified by metadata-only read and identity check.
+     */
+    public void savePhaseCheckpointPair(String experimentId, String candidateId, Phase phase,
+                                        TrainingCheckpoint checkpoint, String candidateSignature,
+                                        JSONObject candidateConfig) throws IOException {
+        saveCheckpoint(experimentId, candidateId, phase, CheckpointKind.BEST,
+                checkpoint, candidateSignature, candidateConfig);
+        publishLinkedLatest(experimentId, candidateId, phase, candidateSignature);
+    }
+
+    /** Streaming variant of {@link #savePhaseCheckpointPair}: zero in-heap payload cloning. */
+    public void savePhaseCheckpointPairStreaming(String experimentId, String candidateId, Phase phase,
+                                                 TrainingCheckpoint checkpointMetadata,
+                                                 TrainingCheckpoint.PayloadSource payloadSource,
+                                                 String candidateSignature, JSONObject candidateConfig) throws IOException {
+        saveCheckpointStreaming(experimentId, candidateId, phase, CheckpointKind.BEST,
+                checkpointMetadata, payloadSource, candidateSignature, candidateConfig);
+        publishLinkedLatest(experimentId, candidateId, phase, candidateSignature);
+    }
+
+    private void publishLinkedLatest(String experimentId, String candidateId, Phase phase,
+                                     String candidateSignature) throws IOException {
+        Path best = checkpointPath(experimentId, candidateId, phase, CheckpointKind.BEST);
+        Path latest = checkpointPath(experimentId, candidateId, phase, CheckpointKind.LATEST);
+        Files.createDirectories(latest.getParent());
+        Files.deleteIfExists(latest);
+        try {
+            Files.createLink(latest, best);
+        } catch (UnsupportedOperationException | IOException linkUnsupported) {
+            Path tmp = latest.resolveSibling(latest.getFileName().toString()
+                    + ".tmp-" + UUID.randomUUID());
+            Files.copy(best, tmp, StandardCopyOption.REPLACE_EXISTING);
+            try {
+                Files.move(tmp, latest, StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING);
+            } catch (IOException atomicUnsupported) {
+                Files.move(tmp, latest, StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                Files.deleteIfExists(tmp);
+            }
+        }
+        verifyCheckpoint(best, experimentId, candidateId, candidateSignature);
+        verifyCheckpoint(latest, experimentId, candidateId, candidateSignature);
+    }
+
+    /** Metadata-only checkpoint verification (does not load the numeric payload). */
+    public void verifyCheckpoint(Path path, String experimentId, String candidateId,
+                                 String candidateSignature) throws IOException {
+        if (path == null || !Files.exists(path)) {
+            throw new IOException("Checkpoint missing after persistence: " + path);
+        }
+        if (Files.size(path) <= 0L) {
+            throw new IOException("Checkpoint is empty after persistence: " + path);
+        }
+        TrainingCheckpoint meta = TrainingCheckpoint.loadMetadataOnly(path);
+        validateIdentity(meta, experimentId, candidateId);
+        if (candidateSignature != null && !candidateSignature.isEmpty()
+                && meta.getRunId() != null && !meta.getRunId().isEmpty()
+                && !candidateSignature.equals(meta.getRunId())) {
+            // runId may be a descriptive name in legacy checkpoints; identity trailers are authoritative
+        }
     }
 
     public TrainingCheckpoint loadCheckpoint(String experimentId, String candidateId, Phase phase, CheckpointKind kind) throws IOException {
@@ -386,6 +568,38 @@ public final class ForgeExperimentStore {
         TrainingCheckpoint chk = TrainingCheckpoint.load(p);
         validateIdentity(chk, experimentId, candidateId);
         return chk;
+    }
+
+    /** Returns the durable checkpoint path for a candidate phase/kind, or null when absent. */
+    public Path checkpointPathIfExists(String experimentId, String candidateId, Phase phase, CheckpointKind kind) {
+        Path p = checkpointPath(experimentId, candidateId, phase, kind);
+        return Files.exists(p) ? p : null;
+    }
+
+    /** Loads only checkpoint header/trailer metadata (no multi-gigabyte payload materialization). */
+    public TrainingCheckpoint loadCheckpointMetadataOnly(String experimentId, String candidateId,
+                                                         Phase phase, CheckpointKind kind) throws IOException {
+        Path p = checkpointPath(experimentId, candidateId, phase, kind);
+        if (!Files.exists(p)) return null;
+        TrainingCheckpoint chk = TrainingCheckpoint.loadMetadataOnly(p);
+        validateIdentity(chk, experimentId, candidateId);
+        return chk;
+    }
+
+    /** Loads only model weights plus identity/architecture (winner restoration). */
+    public TrainingCheckpoint.WeightsOnly loadCheckpointWeightsOnly(String experimentId, String candidateId,
+                                                                     Phase phase, CheckpointKind kind) throws IOException {
+        Path p = checkpointPath(experimentId, candidateId, phase, kind);
+        if (!Files.exists(p)) return null;
+        TrainingCheckpoint.WeightsOnly w = TrainingCheckpoint.loadWeightsOnly(p);
+        boolean expOk = experimentId == null || experimentId.equals(w.experimentId);
+        boolean candOk = candidateId == null || candidateId.equals(w.candidateId);
+        if (!expOk || !candOk || w.experimentId.isEmpty() || w.candidateId.isEmpty()) {
+            throw new IllegalStateException("Checkpoint identity mismatch: expected experiment="
+                    + experimentId + " candidate=" + candidateId + ", found experiment="
+                    + w.experimentId + " candidate=" + w.candidateId);
+        }
+        return w;
     }
 
     public boolean hasCheckpoint(String experimentId, String candidateId, Phase phase, CheckpointKind kind) {

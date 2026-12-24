@@ -98,7 +98,8 @@ public class EnrRuntime implements EnrInferenceEngine {
                 // contextLengthKnown=false so consumers never mistake it
                 // for a verified limit.
                 ollamaModels.add(new EnrModel("ollama:" + model.getName(), model.getName(),
-                        PROVIDER_OLLAMA_ID, ENGINE_OLLAMA, model.getSize(), true, 4096, false));
+                        PROVIDER_OLLAMA_ID, ENGINE_OLLAMA, model.getSize(), true, 4096, false,
+                        model.getModifiedAtMillis()));
             }
         } catch (Throwable e) {
             ollamaFailed = true;
@@ -110,11 +111,13 @@ public class EnrRuntime implements EnrInferenceEngine {
         List<EnrModel> evoModels = new ArrayList<>();
         for (File evoFile : discoverNativeArtifacts(".evo")) {
             evoModels.add(new EnrModel("evo-native:" + evoFile.getName(), evoFile.getName(),
-                    PROVIDER_NATIVE_ID, ENGINE_NATIVE, evoFile.length(), true, 0, false));
+                    PROVIDER_NATIVE_ID, ENGINE_NATIVE, evoFile.length(), true, 0, false,
+                    evoFile.lastModified()));
         }
         for (File ggufFile : discoverNativeArtifacts(".gguf")) {
             evoModels.add(new EnrModel("llama-cpp:" + ggufFile.getName(), ggufFile.getName(),
-                    PROVIDER_LLAMACPP_ID, ENGINE_LLAMACPP, ggufFile.length(), true, 0, false));
+                    PROVIDER_LLAMACPP_ID, ENGINE_LLAMACPP, ggufFile.length(), true, 0, false,
+                    ggufFile.lastModified()));
         }
 
         // Deterministic merge: union of both categories, de-duplicated by the

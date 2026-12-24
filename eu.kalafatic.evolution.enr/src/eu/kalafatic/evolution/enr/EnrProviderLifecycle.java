@@ -143,7 +143,7 @@ public class EnrProviderLifecycle implements ProviderLifecycle {
         List<LocalModelDescriptor> models = new ArrayList<>(enrModels.size());
         for (EnrModel model : enrModels) {
             models.add(new LocalModelDescriptor(model.id(), model.name(), model.provider(),
-                    model.engine(), model.available()));
+                    model.engine(), model.available(), model.modifiedAt()));
         }
         return models;
     }

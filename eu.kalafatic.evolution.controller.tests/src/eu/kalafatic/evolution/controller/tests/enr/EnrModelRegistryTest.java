@@ -106,7 +106,8 @@ public class EnrModelRegistryTest {
 
         assertTrue(models.stream().anyMatch(m -> m.id().equals("evo-native:my-evo-candidate.evo")
                 && "my-evo-candidate.evo".equals(m.name())
-                && "evo-native".equals(m.provider())));
+                && "evo-native".equals(m.provider())
+                && m.modifiedAt() > 0));
     }
 
     @Test
@@ -126,7 +127,8 @@ public class EnrModelRegistryTest {
         assertTrue(models.stream().anyMatch(m -> "ollama:llama3.2:3b".equals(m.id())
                 && LocalModelDescriptor.ORIGIN_OLLAMA.equals(m.origin())));
         assertTrue(models.stream().anyMatch(m -> "evo-native:my-evo-candidate.evo".equals(m.id())
-                && LocalModelDescriptor.ORIGIN_EVO_NATIVE.equals(m.origin())));
+                && LocalModelDescriptor.ORIGIN_EVO_NATIVE.equals(m.origin())
+                && m.modifiedAt() > 0));
     }
 
     @Test

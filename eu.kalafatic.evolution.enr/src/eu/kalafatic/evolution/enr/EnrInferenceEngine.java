@@ -108,7 +108,17 @@ public interface EnrInferenceEngine {
     }
 
     record EnrModel(String id, String name, String provider, String engine,
-            long sizeBytes, boolean available, long contextLength, boolean contextLengthKnown) {
+            long sizeBytes, boolean available, long contextLength, boolean contextLengthKnown,
+            long modifiedAt) {
+
+        /**
+         * Backward-compatible constructor for callers without a known modified date.
+         */
+        public EnrModel(String id, String name, String provider, String engine,
+                long sizeBytes, boolean available, long contextLength, boolean contextLengthKnown) {
+            this(id, name, provider, engine, sizeBytes, available, contextLength,
+                    contextLengthKnown, 0L);
+        }
     }
 
     record EnrProgress(String status, long completed, long total) {

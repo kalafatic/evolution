@@ -563,6 +563,59 @@
                   label="Setup LLM"
                   style="push">
             </command>
+            <separator
+                  name="contextCleanSeparator"
+                  visible="true">
+            </separator>
+            <menu
+                  id="eu.kalafatic.evolution.view.contextMenu.clean"
+                  label="CLEAN">
+               <command
+                     commandId="eu.kalafatic.evolution.view.clean"
+                     label="CLEAN ALL"
+                     style="push">
+                  <parameter
+                        name="eu.kalafatic.evolution.view.clean.scope"
+                        value="GLOBAL">
+                  </parameter>
+               </command>
+               <command
+                     commandId="eu.kalafatic.evolution.view.clean"
+                     label="CLEAN SESSIONS"
+                     style="push">
+                  <parameter
+                        name="eu.kalafatic.evolution.view.clean.scope"
+                        value="SESSIONS_CHATS">
+                  </parameter>
+               </command>
+               <command
+                     commandId="eu.kalafatic.evolution.view.clean"
+                     label="CLEAN PROJECTS"
+                     style="push">
+                  <parameter
+                        name="eu.kalafatic.evolution.view.clean.scope"
+                        value="PROJECTS">
+                  </parameter>
+               </command>
+               <command
+                     commandId="eu.kalafatic.evolution.view.clean"
+                     label="CLEAN REPOSITORIES"
+                     style="push">
+                  <parameter
+                        name="eu.kalafatic.evolution.view.clean.scope"
+                        value="REPOSITORIES">
+                  </parameter>
+               </command>
+               <command
+                     commandId="eu.kalafatic.evolution.view.clean"
+                     label="CLEAN EVO MODELS"
+                     style="push">
+                  <parameter
+                        name="eu.kalafatic.evolution.view.clean.scope"
+                        value="EVO_MODELS">
+                  </parameter>
+               </command>
+            </menu>
          </menu>
       </menuContribution>
    </extension>
@@ -729,6 +782,19 @@
                optional="true">
          </commandParameter>
       </command>
+      <command
+            id="eu.kalafatic.evolution.view.clean"
+            name="CLEAN">
+         <commandParameter
+               id="eu.kalafatic.evolution.view.clean.scope"
+               name="Scope"
+               optional="true">
+         </commandParameter>
+      </command>
+      <command
+            id="eu.kalafatic.evolution.view.cleanManifests"
+            name="CLEAN Manifests">
+      </command>
    </extension>
    <extension
          point="org.eclipse.ui.handlers">
@@ -787,6 +853,14 @@
       <handler
             class="eu.kalafatic.evolution.view.handlers.OpenMemoryContextHandler"
             commandId="eu.kalafatic.evolution.view.openMemoryContext">
+      </handler>
+      <handler
+            class="eu.kalafatic.evolution.view.handlers.CleanHandler"
+            commandId="eu.kalafatic.evolution.view.clean">
+      </handler>
+      <handler
+            class="eu.kalafatic.evolution.view.handlers.CleanManifestHandler"
+            commandId="eu.kalafatic.evolution.view.cleanManifests">
       </handler>
    </extension>
    <extension

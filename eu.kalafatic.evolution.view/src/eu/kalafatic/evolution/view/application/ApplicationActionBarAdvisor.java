@@ -11,17 +11,23 @@
 package eu.kalafatic.evolution.view.application;
 
 import org.eclipse.jface.action.GroupMarker;
+import org.eclipse.jface.action.ICoolBarManager;
 import org.eclipse.jface.action.IMenuManager;
 import org.eclipse.jface.action.IStatusLineManager;
+import org.eclipse.jface.action.IToolBarManager;
 import org.eclipse.jface.action.MenuManager;
 import org.eclipse.jface.action.IAction;
 import org.eclipse.jface.action.Separator;
+import org.eclipse.jface.action.ToolBarContributionItem;
+import org.eclipse.jface.action.ToolBarManager;
+import org.eclipse.swt.SWT;
 import org.eclipse.swt.graphics.Image;
 import org.eclipse.ui.IWorkbenchActionConstants;
 import org.eclipse.ui.IWorkbenchWindow;
 import org.eclipse.ui.actions.ActionFactory;
 import org.eclipse.ui.application.ActionBarAdvisor;
 import org.eclipse.ui.application.IActionBarConfigurer;
+import org.eclipse.ui.handlers.IHandlerService;
 
 import eu.kalafatic.utils.builders.WorkbenchActionBuilder;
 import eu.kalafatic.utils.hack.StatusLineContributionItem;
@@ -103,6 +109,7 @@ public class ApplicationActionBarAdvisor extends ActionBarAdvisor {
 
 		IWorkbenchWindow window = getActionBarConfigurer().getWindowConfigurer().getWindow();
 		menuBar.add(createEvolutionMenu(window));
+		menuBar.add(createCleanMenu(window));
 		menuBar.add(createFileMenu(window));
 		menuBar.add(createEditMenu(window));
 		menuBar.add(createServerMenu(window));
@@ -110,6 +117,83 @@ public class ApplicationActionBarAdvisor extends ActionBarAdvisor {
 		menuBar.add(createToolsMenu(window));
 		menuBar.add(createWindowMenu(window));
 		menuBar.add(createHelpMenu(window));
+	}
+
+	@Override
+	protected void fillCoolBar(ICoolBarManager coolBar) {
+		IWorkbenchWindow window = getActionBarConfigurer().getWindowConfigurer().getWindow();
+		IToolBarManager cleanToolbar = new ToolBarManager(SWT.FLAT | SWT.RIGHT);
+		cleanToolbar.add(createCleanCommandAction(window, "CLEAN", "CLEAN ALL",
+				eu.kalafatic.evolution.controller.clean.CleanScope.GLOBAL));
+		coolBar.add(new ToolBarContributionItem(cleanToolbar,
+				"eu.kalafatic.evolution.view.cleanToolbar"));
+	}
+
+	private IMenuManager createCleanMenu(final IWorkbenchWindow window) {
+		MenuManager menuManager = new MenuManager("&CLEAN",
+				"eu.kalafatic.evolution.menu.clean");
+		menuManager.add(createCleanCommandAction(window, "CLEAN &All…", "CLEAN ALL",
+				eu.kalafatic.evolution.controller.clean.CleanScope.GLOBAL));
+		menuManager.add(createCleanCommandAction(window, "CLEAN &Sessions…",
+				"CLEAN SESSIONS",
+				eu.kalafatic.evolution.controller.clean.CleanScope.SESSIONS_CHATS));
+		menuManager.add(createCleanCommandAction(window, "CLEAN &Projects…",
+				"CLEAN PROJECTS",
+				eu.kalafatic.evolution.controller.clean.CleanScope.PROJECTS));
+		menuManager.add(createCleanCommandAction(window, "CLEAN &Repositories…",
+				"CLEAN REPOSITORIES",
+				eu.kalafatic.evolution.controller.clean.CleanScope.REPOSITORIES));
+		menuManager.add(createCleanCommandAction(window, "CLEAN EVO &Models…",
+				"CLEAN EVO MODELS",
+				eu.kalafatic.evolution.controller.clean.CleanScope.EVO_MODELS));
+		menuManager.add(createCleanCommandAction(window, "CLEAN Se&ttings…",
+				"CLEAN SETTINGS",
+				eu.kalafatic.evolution.controller.clean.CleanScope.SETTINGS));
+		menuManager.add(new Separator());
+		menuManager.add(createManifestCommandAction(window));
+		menuManager.add(new GroupMarker(IWorkbenchActionConstants.MB_ADDITIONS));
+		return menuManager;
+	}
+
+	private IAction createCleanCommandAction(final IWorkbenchWindow window,
+			final String text, final String tooltip,
+			final eu.kalafatic.evolution.controller.clean.CleanScope scope) {
+		IAction action = new org.eclipse.jface.action.Action(text) {
+			@Override
+			public void run() {
+				try {
+					eu.kalafatic.evolution.view.menu.CleanContextSupport.executeCommand(
+							window,
+							eu.kalafatic.evolution.view.handlers.CleanHandler.COMMAND_ID,
+							scope);
+				} catch (Exception e) {
+					org.eclipse.jface.dialogs.MessageDialog.openError(window.getShell(),
+							"CLEAN", "CLEAN failed: " + e.getMessage());
+				}
+			}
+		};
+		action.setId("eu.kalafatic.evolution.view.clean.action." + scope.name());
+		action.setToolTipText(tooltip);
+		return action;
+	}
+
+	private IAction createManifestCommandAction(final IWorkbenchWindow window) {
+		IAction action = new org.eclipse.jface.action.Action("CLEAN &Manifests…") {
+			@Override
+			public void run() {
+				try {
+					eu.kalafatic.evolution.view.menu.CleanContextSupport.executeCommand(
+							window,
+							eu.kalafatic.evolution.view.handlers.CleanHandler.COMMAND_MANIFESTS_ID,
+							null);
+				} catch (Exception e) {
+					org.eclipse.jface.dialogs.MessageDialog.openError(window.getShell(),
+							"CLEAN manifests", e.getMessage());
+				}
+			}
+		};
+		action.setId("eu.kalafatic.evolution.view.clean.manifests.action");
+		return action;
 	}
 
 	// ---------------------------------------------------------------

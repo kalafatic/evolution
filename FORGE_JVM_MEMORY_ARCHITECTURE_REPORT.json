@@ -1,0 +1,508 @@
+{
+  "report_id": "FORGE_JVM_MEMORY_ARCHITECTURE",
+  "generated_at": "2026-12-22T10:05:00+01:00",
+  "repository": "/home/petr/git/evolution-221126",
+  "runtime": {
+    "java": "OpenJDK 25.0.5.1 Ubuntu build 25.0.5.1+2-1-24.04.1-Ubuntu; Eclipse launcher Temurin 25.0.5+8",
+    "stack": [
+      "Eclipse RCP",
+      "Equinox/OSGi",
+      "Tycho",
+      "EMF",
+      "SWT"
+    ]
+  },
+  "failed_session": "20261222-0558_task",
+  "original_experiment": {
+    "id": "26edfb11-d4de-4c95-befc-9bcd4c73ea4b",
+    "root": "/home/petr/workspace/forge-output/experiments",
+    "status": "ORIGINAL_EXPERIMENT_RECOVERABLE",
+    "mutated_by_this_task": false
+  },
+  "final_status": {
+    "root_cause_identified": "ROOT_CAUSE_IDENTIFIED",
+    "architectural_fix": "ARCHITECTURAL_FIX_IMPLEMENTED",
+    "jvm_behavior": "JVM_BEHAVIOR_VERIFIED",
+    "four_candidate_stress_test": "FOUR_CANDIDATE_STRESS_TEST_PASSED",
+    "regression_tests": "REGRESSION_TESTS_PASSED",
+    "original_experiment": "ORIGINAL_EXPERIMENT_RECOVERABLE",
+    "full_production_training": "FULL_PRODUCTION_TRAINING_NOT_RUN"
+  },
+  "root_cause": {
+    "original_incident": {
+      "summary": "Previous candidate search retained full TrainingCheckpoint payloads and weight snapshots for two completed candidates (~5.79 GB) and created ~5-6 GB transient capture copies for candidate 3; production heap max 16384 MB reached HIGH after candidate 1 and RECOVERY_REQUIRED at candidate 3 step 1.",
+      "retained_payloads_bytes": {
+        "params_per_payload": 144851968,
+        "single_payload_bytes": 579407872,
+        "single_checkpoint_payload_bytes": 2317631488,
+        "two_candidate_checkpoint_payloads_bytes": 4635262976,
+        "two_candidate_weight_snapshots_bytes": 1158815744,
+        "retained_before_candidate_3_bytes": 5794078720,
+        "observed_checkpoint_file_bytes": 2317697564,
+        "experiment_disk_bytes": 9270792507
+      },
+      "runtime_log_evidence": {
+        "heap_max_mb": 16384,
+        "jvm_heap_budget_bytes": 17179869184,
+        "candidate_1_completed": "06:22:02 SUCCESS steps=267 trainLoss=6.651884009 valLoss=6.131269851 durationMs=1187708",
+        "candidate_2_step1": "06:22:11 HIGH heapUsed=13038MB heapMax=16384MB immediately after candidate 1 retained",
+        "candidate_2_completed": "06:42:00 SUCCESS steps=267 trainLoss=6.842930 valLoss=6.383043 durationMs=1197104",
+        "candidate_3_admission": "06:42:04 READY_GPU SUCCESS freeBytes=16035872768 requiredBytes=3240013824",
+        "candidate_3_step1": "06:42:07 RECOVERY_REQUIRED heapUsed=15821MB heapMax=16384MB",
+        "termination": "06:42:10 FORGE-OOM-CONTAINMENT Candidate search (GPU) aborted due to CRITICAL heap pressure",
+        "post_abort_heap_used_mb": 10845,
+        "drop_mb": 4980,
+        "drop_interpretation": "Consistent with a large temporary/unreachable candidate working set becoming reclaimable after abort; ordinary GC was functioning; not evidence of leak-only or GC failure."
+      }
+    },
+    "deeper_architectural_causes_found_after_earlier_lifecycle_fix": [
+      "captureCheckpoint cloned full model+optimizer+best payload into TrainingCheckpoint heap object before serialization",
+      "ForgeOrchestratorImpl periodic/pause/interrupted checkpoint paths also materialized full in-memory checkpoints",
+      "Java MultiHeadAttention retained O(heads*seqLen^2) softmax tensors per layer (~3.93 GB at incident dimensions) and allocated per-head seqLen^2 backward temp arrays (~7.86 GB garbage/sample)",
+      "SimpleTensor allocated grad[] for every operation/intermediate even when only parameters need gradients; backward materialized transpose copies",
+      "FeedForward retained lastH and TransformerBlock cached unused activation references",
+      "SimpleBPETokenizer.encode returned boxed List<Integer>; DatasetBuilder and StreamingTrainingData passed through boxed token lists",
+      "GPU candidate search called CPU evaluateValidation after GPU training, causing CPU attention/logits allocations despite device validation loss",
+      "candidate model/trainer/adapter/checkpoint objects remained in a large method frame and relied on manual heap-release calls; pre-start gate used System.gc hint/blocking on raw heapUsed"
+    ]
+  },
+  "jvm_configuration_and_gc": {
+    "incident": {
+      "java": "OpenJDK 25",
+      "launch_args": "-Xms2g -Xmx16g (historical launcher command line; heapMax log 16384MB)",
+      "gc": "G1GC (eclipse.ini -XX:+UseG1GC; default G1 in Java 25)",
+      "string_dedup": "-XX:+UseStringDeduplication configured in eclipse.ini",
+      "gc_logging_in_incident": false,
+      "jfr_in_incident": false
+    },
+    "verified_configuration": {
+      "gc": "G1New/G1Old",
+      "parallel_gc_threads": 43,
+      "concurrent_gc_threads": 11,
+      "dynamic_gc_threads": true,
+      "gc_time_ratio": 12
+    },
+    "baseline_jfr": {
+      "file": "/tmp/opencode/baseline-1.jfr",
+      "duration_seconds": 4,
+      "gc_events": 8,
+      "full_gc": 0,
+      "allocation_by_class_top": {
+        "byte[]": "38.65%",
+        "float[]": "10.08%",
+        "int[]": "7.76%",
+        "String": "4.82%"
+      },
+      "note": "captured on pre-architectural-change implementation with focused test suite and OSGi startup"
+    },
+    "final_jfr_gc_constrained_512m": {
+      "jfr_file": "/tmp/opencode/final-xmx512-v3.jfr",
+      "gc_log": "/tmp/opencode/final-xmx512-v3-gc.log",
+      "tests_passed": "14/14 including four-candidate production path, 12-candidate soak, allocation churn, GPU lifecycle",
+      "gc_pauses": {
+        "total": 73,
+        "young": 45,
+        "remark": 14,
+        "cleanup": 14,
+        "full": 0,
+        "max_ms": 22.234,
+        "sum_ms": 306.727
+      },
+      "exit_heap": {
+        "used_kb": 41078,
+        "committed_kb": 99328,
+        "reserved_kb": 524288,
+        "max_mb": 512
+      },
+      "allocation_by_class_top": {
+        "float[]": "70.17% (production-only profile)",
+        "byte[]": "10.96%",
+        "String": "1.93%",
+        "char[]": "1.67%",
+        "int[]": "1.17%",
+        "Integer": "below top-16 <1%"
+      },
+      "production_only_profile": {
+        "jfr_file": "/tmp/opencode/final-prod-v3.jfr",
+        "gc_log": "/tmp/opencode/final-prod-v3-gc.log",
+        "gc_pauses": {
+          "total": 22,
+          "young": 18,
+          "remark": 2,
+          "cleanup": 2,
+          "full": 0,
+          "max_ms": 20.287,
+          "sum_ms": 131.269
+        },
+        "exit_heap": {
+          "used_kb": 48471,
+          "committed_kb": 102400,
+          "reserved_kb": 524288,
+          "max_mb": 512
+        },
+        "allocation_by_site_top": {
+          "SimpleTensor.dataOnly(long[])": "21.63%",
+          "SimpleTensor.matmul(Tensor)": "17.33%",
+          "SimpleTensor.transposeMatmul(Tensor)": "15.71%",
+          "SimpleTensor.matmulTranspose(Tensor)": "9.40%",
+          "SimpleTensor.add(Tensor)": "6.75%",
+          "ZipFile$Source.initCEN": "2.27%",
+          "StringUTF16.compress": "1.80%",
+          "Arrays.copyOfRange": "1.74%"
+        },
+        "memory_leaks_by_site": "only Eclipse/OSGi test infrastructure and startup objects; no retained Forge candidate/checkpoint/model graph; object-statistics no events >1% heap"
+      },
+      "zgc": "Not switched: G1 met pause targets (max ~22 ms, no Full GC) and reclaimed temporary allocations under 512 MB; ZGC comparison not justified by measurements and no production flags changed",
+      "forced_gc": "None; no System.gc or System.runFinalization in changed production modules"
+    },
+    "concepts": {
+      "allocation_pressure": "Ephemeral math arrays (float[] ~70%) reclaimed by Young/Remark/Cleanup cycles",
+      "live_heap": "Reachable set at lifecycle boundaries; bounded ~40-100 MB post-GC under 512 MB tests",
+      "retained_heap": "Long-lived references; incident ~5.79 GB candidate maps/snapshots; post-remediation no cross-candidate payload maps, candidate scope ends at method return"
+    }
+  },
+  "dataset_memory": {
+    "production_corpus": {
+      "records_read": 108328,
+      "records_accepted": 108276,
+      "records_rejected": 29,
+      "duplicates": 23,
+      "usable_bytes": 300497758,
+      "full_corpus_chars": 293128967,
+      "estimated_tokens": 75746788,
+      "vocab": 5184
+    },
+    "tokenizer_sample_chars": 5000000,
+    "screening_subset_records": 500,
+    "incident_candidate_windows": 2662,
+    "incident_shared_sample_arrays_estimate_bytes": "~8.9 MB primitive arrays (2,662 \u00d7 256 \u00d7 (4+4+1+4)) plus object overhead; single shared immutable view",
+    "full_corpus_materialized": false,
+    "full_normalized_sample_list_retained": false,
+    "shared_view": "LLMDarwinEngine.CandidateDatasetView unmodifiable all/train/val lists shared by all candidates with same configuredVocabSize_seqLen_maxSamples key",
+    "candidate_corpus_copies": "none; shallow list wrappers only; primitives shared",
+    "primitive_token_api": "SimpleBPETokenizer.encodeToIntArray via IntTokenBuffer; DatasetBuilder and StreamingTrainingData use int[] tokens; existing encode(String) preserved and verified identical",
+    "dataset_modified": false,
+    "artificial_caps_added": false
+  },
+  "training_memory": {
+    "incident_model": {
+      "params": 144851968,
+      "weights_bytes": 579407872,
+      "gradients_bytes": 579407872,
+      "adam_m_v_bytes": 1158815744,
+      "total_host_model_optimizer_bytes": 2317631488
+    },
+    "before_attention_memory_at_incident_dims": {
+      "seq_len": 2771,
+      "heads": 16,
+      "blocks": 8,
+      "retained_softmax_per_forward_bytes_estimate": 3930000000,
+      "backward_temp_garbage_per_sample_bytes_estimate": 7860000000
+    },
+    "after_attention_memory": "Row-wise O(seqLen) scratch; no seqLen^2 tensors retained or allocated per head; backward recomputes causal softmax rows from cached Q/K",
+    "feedforward": "lastH recomputed in backward instead of retained; TransformerBlock unused cached outputs removed",
+    "tensor_allocations": "SimpleTensor dataOnly tensors have grad=null; all op results data-only; parameter tensors retain grad; transposeMatmul/matmulTranspose avoid transpose copies",
+    "gpu_validation": "candidate search uses GpuTrainingAdapter.getLastValLoss/getBestValLoss from on-device validation instead of CPU evaluateValidation over validation samples",
+    "measured_microbatch_allocation": {
+      "model": "vocab128 dModel64 heads4 blocks2 dff128 seq128",
+      "before_transpose_elimination_bytes": 4237904,
+      "final_bytes": 3328816,
+      "verified": "loss finite; parameter gradients nonnull finite"
+    },
+    "remaining_host_working_set": "GPU adapter host model ~579MB, downloaded moments ~1.16GB when checkpoint capture enabled, optional best ~579MB, reusable flat upload/scratch ~579MB; scoped to active candidate and GC-eligible after return"
+  },
+  "candidate_search_memory": {
+    "removed_fields": [
+      "candidateCheckpoints",
+      "weightSnapshots"
+    ],
+    "scoped_execution": "LLMDarwinEngine.executeCandidateStage contains model/adapter/trainer/checkpoint-source local to candidate; unreachable on return; ordinary GC",
+    "durable_results": "compact candidate metadata + metrics.json + searchState + candidateIds; no weights/checkpoints/model state in JSON",
+    "recovery": "metadata-only/weights-only; completed SCREENED/REFINED stages reused without loading payload or retraining; interrupted candidate restartable",
+    "cache_cleanup": "cachedCandidateDatasets cleared at search end; bounded tokenizer/corpus sample cache",
+    "pre_start_gate": "observational only (no System.gc, no blocking on raw heapUsed); runtime containment retained for sustained pressure during training"
+  },
+  "checkpoint_memory": {
+    "format": "EVO_CHK_V2 unchanged; weights, moments, variances, vocab, EVO_CHK_TOK, EVO_CHK_CTRL, EVO_CHK_RESUME trailers unchanged",
+    "streaming_writer": "TrainingCheckpoint.PayloadSource + saveAtomic(Path, PayloadSource); captureMetadata + capturePayloadSource in GpuTrainingAdapter/EvoLlmTrainer; ForgeExperimentStore.saveCheckpointStreaming/savePhaseCheckpointPairStreaming",
+    "no_full_clone": true,
+    "measured_streaming": {
+      "payload_bytes": 920064,
+      "save_allocated_bytes": 12096,
+      "reduction": "~98.7% less transient allocation than payload",
+      "loaded_weights_match_model": true
+    },
+    "pair_disk": "BEST atomic write + hard-linked LATEST (atomic copy fallback); metadata-only identity/size verification; no duplicate checkpoint bytes on Linux",
+    "gpu_scratch": "reusable checkpointWeightsScratch avoids per-capture 579MB flat allocation; scope-limited per adapter",
+    "resume_retention": "adapter and trainer detach resume checkpoint references after restore; caller-owned object not mutated",
+    "orchestrator_path": "ForgeOrchestratorImpl periodic/pause/interrupted checkpoint saves migrated to streaming",
+    "compatibility": "streaming checkpoint loads identically to in-memory capture; legacy checkpoints without trailers readable via load/loadMetadataOnly/loadWeightsOnly"
+  },
+  "logging_telemetry": {
+    "telemetry_history_bound": 1000,
+    "telemetry_log_bound": 200,
+    "lr_trajectory_bound": 400,
+    "pressure_log_throttle": "30s for non-fatal pressure",
+    "new_lifecycle_logs": "logMemory at dataset-sampled, candidate-search start/end, candidate stage start/end",
+    "no_tensor_content_logging": true,
+    "final_jfr_logging_allocation": "logging/string formatting collectively small (<1% production allocation pressure); no unbounded diagnostic collections"
+  },
+  "implemented_architectural_changes": {
+    "modified_files": [
+      "eu.kalafatic.evolution.forge.math/src/eu/kalafatic/evolution/forge/math/api/Tensor.java",
+      "eu.kalafatic.evolution.forge.math/src/eu/kalafatic/evolution/forge/math/core/SimpleTensor.java",
+      "eu.kalafatic.evolution.forge.model/src/eu/kalafatic/evolution/forge/model/llm/MultiHeadAttention.java",
+      "eu.kalafatic.evolution.forge.model/src/eu/kalafatic/evolution/forge/model/llm/FeedForward.java",
+      "eu.kalafatic.evolution.forge.model/src/eu/kalafatic/evolution/forge/model/llm/RMSNorm.java",
+      "eu.kalafatic.evolution.forge.model/src/eu/kalafatic/evolution/forge/model/llm/Embedding.java",
+      "eu.kalafatic.evolution.forge.model/src/eu/kalafatic/evolution/forge/model/llm/PositionalEncoding.java",
+      "eu.kalafatic.evolution.forge.model/src/eu/kalafatic/evolution/forge/model/llm/EvoLlmModel.java",
+      "eu.kalafatic.evolution.forge.model/src/eu/kalafatic/evolution/forge/model/llm/TransformerBlock.java",
+      "eu.kalafatic.evolution.forge.tokenizer/src/eu/kalafatic/evolution/forge/tokenizer/impl/SimpleBPETokenizer.java",
+      "eu.kalafatic.evolution.forge.data/src/eu/kalafatic/evolution/forge/data/impl/DatasetBuilder.java",
+      "eu.kalafatic.evolution.forge.data/src/eu/kalafatic/evolution/forge/data/impl/StreamingTrainingData.java",
+      "eu.kalafatic.evolution.forge.trainer/src/eu/kalafatic/evolution/forge/trainer/api/TrainingCheckpoint.java",
+      "eu.kalafatic.evolution.forge.trainer/src/eu/kalafatic/evolution/forge/trainer/device/GpuTrainingAdapter.java",
+      "eu.kalafatic.evolution.forge.trainer/src/eu/kalafatic/evolution/forge/trainer/impl/llm/EvoLlmTrainer.java",
+      "eu.kalafatic.evolution.forge.controller/src/eu/kalafatic/evolution/forge/controller/service/impl/ForgeExperimentStore.java",
+      "eu.kalafatic.evolution.forge.controller/src/eu/kalafatic/evolution/forge/controller/service/impl/ForgeOrchestratorImpl.java",
+      "eu.kalafatic.evolution.controller/src/eu/kalafatic/evolution/controller/orchestration/selfdev/LLMDarwinEngine.java",
+      "eu.kalafatic.evolution.controller.tests/src/eu/kalafatic/evolution/controller/tests/ForgeJvmMemoryArchitectureTest.java",
+      "eu.kalafatic.evolution.controller.tests/src/eu/kalafatic/evolution/controller/tests/ForgeMemoryLifecycleRemediationTest.java"
+    ],
+    "key_changes": {
+      "SimpleTensor": "dataOnly tensors (no unused grad[]), transposeMatmul/matmulTranspose direct products",
+      "MultiHeadAttention": "row-wise O(seqLen) attention forward/backward; no seqLen^2 tensors; recompute softmax rows",
+      "FeedForward": "recompute hidden activation in backward; no retained lastH",
+      "TransformerBlock": "removed unused cached activations",
+      "SimpleBPETokenizer": "IntTokenBuffer + encodeToIntArray preserving encode equality",
+      "DatasetBuilder_and_StreamingTrainingData": "int[] tokens instead of boxed List<Integer>",
+      "TrainingCheckpoint": "PayloadSource streaming writer, captureMetadata, memory-efficient helpers; format unchanged; previous explicit heap release API removed",
+      "GpuTrainingAdapter": "captureCheckpointMetadata/capturePayloadSource, reusable weight scratch, getLastValLoss, resume detach",
+      "EvoLlmTrainer": "captureCheckpointMetadata/capturePayloadSource, live optimizer arrays accessors, resume detach after restore",
+      "ForgeExperimentStore": "streaming checkpoint/pair save APIs, shared linked-pair publisher and metadata-only verification",
+      "ForgeOrchestratorImpl": "streaming periodic/pause/interrupted checkpoint save",
+      "LLMDarwinEngine": "removed System.gc and blocking pre-start heap gate; observable boundary telemetry; scoped executeCandidateStage; streaming candidate/refinement checkpoints; device validation loss; lifecycle logMemory; no explicit heap disposal calls"
+    }
+  },
+  "before_after_memory_measurements": {
+    "incident_heap_max_mb": 16384,
+    "retained_candidate_payload_before": 5794078720,
+    "retained_candidate_payload_after": 0,
+    "incident_candidate_2_step1": "HIGH 13038MB/16384MB",
+    "incident_candidate_3_step1": "RECOVERY_REQUIRED 15821MB/16384MB",
+    "final_four_candidate_under_512m": {
+      "heap_before_mb": 56,
+      "heap_after_mb": 60,
+      "max_mb": 512
+    },
+    "final_soak_under_512m": {
+      "rounds": 3,
+      "candidates_per_round": 4,
+      "heap_used_mb": [
+        84,
+        98,
+        43
+      ],
+      "max_mb": 512
+    },
+    "checkpoint_streaming": {
+      "payload_bytes": 920064,
+      "allocated_bytes": 12096
+    },
+    "training_microbatch_seq128": {
+      "before_transpose_bytes": 4237904,
+      "final_bytes": 3328816
+    },
+    "g1_final_full_suite_512m": {
+      "pauses": 73,
+      "young": 45,
+      "remark": 14,
+      "cleanup": 14,
+      "full": 0,
+      "max_ms": 22.234,
+      "sum_ms": 306.727,
+      "exit_heap_used_kb": 41078
+    },
+    "g1_final_production_512m": {
+      "pauses": 22,
+      "young": 18,
+      "remark": 2,
+      "cleanup": 2,
+      "full": 0,
+      "max_ms": 20.287,
+      "sum_ms": 131.269,
+      "exit_heap_used_kb": 48471
+    }
+  },
+  "four_candidate_verification": {
+    "test": "test13_fourCandidateProductionPathVerification",
+    "status": "FOUR_CANDIDATE_STRESS_TEST_PASSED",
+    "real_components": [
+      "LLMDarwinEngine.runAutonomousCandidateSearch",
+      "ForgeExperimentStore",
+      "SimpleBPETokenizer",
+      "DatasetBuilder",
+      "EvoLlmTrainer",
+      "SuccessiveHalvingSearch",
+      "TrainingCheckpoint"
+    ],
+    "verified": [
+      "experiment COMPLETED",
+      "candidateIds length 4",
+      "searchState COMPLETED with winner",
+      "all 4 candidates have durable metadata, metrics.json SUCCESS with steps>0 and finite trainLoss",
+      "durable BEST/LATEST equal size checkpoints",
+      "metadata-only read payloadLoaded false retained 0",
+      "no .tmp artifacts",
+      "heap 56MB->60MB under 512MB"
+    ],
+    "gpu_real_execution": "test10_gpuAllocationLifecycle passed on real GpuTrainingAdapter/CUDA; GPU module 33/33 pass"
+  },
+  "stress_test_results": {
+    "soak_test": "test14_longRunningStabilitySoak",
+    "status": "FOUR_CANDIDATE_STRESS_TEST_PASSED",
+    "candidate_transitions": 12,
+    "rounds": [
+      {
+        "round": 1,
+        "candidates": 4,
+        "heap_used_mb": 84
+      },
+      {
+        "round": 2,
+        "candidates": 4,
+        "heap_used_mb": 98
+      },
+      {
+        "round": 3,
+        "candidates": 4,
+        "heap_used_mb": 43
+      }
+    ],
+    "allocation_pressure_test": "test08: 160 rounds x 32 x 512KB (~2.5GB churn) under 512MB; GC reclaimed temporary allocations; no OOM; end pressure not critical",
+    "no_full_gc": true,
+    "no_monotonic_retained_growth": true
+  },
+  "regression_tests": {
+    "status": "REGRESSION_TESTS_PASSED",
+    "focused_architecture": {
+      "tests": 14,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0,
+      "run_under_default_and_512m": true
+    },
+    "broad_regression": {
+      "tests": 254,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    "gpu_module": {
+      "tests": 33,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    "previous_lifecycle_class": {
+      "tests": 11,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    "required_test_mapping": {
+      "1": "test01_datasetRepresentationEfficiencyPrimitiveEncoding",
+      "2": "test02_sharedImmutableDatasetAccess",
+      "3": "test03_noUnnecessaryCandidateCorpusCopies",
+      "4": "test04_trainingAllocationBehaviorAndDataOnlyTensors",
+      "5": "test05_checkpointSerializationEfficiency",
+      "6": "test06_candidateResultRetention",
+      "7": "test07_repeatedCandidateExecution",
+      "8": "test08_gcBehaviorUnderRealisticAllocationPressure",
+      "9": "test09_memoryPressureRecovery",
+      "10": "test10_gpuAllocationLifecycle",
+      "11": "test11_checkpointCompatibilityStreamingFormat",
+      "12": "test12_searchRecoveryDoesNotRetrainCompletedCandidates",
+      "13": "test13_fourCandidateProductionPathVerification",
+      "14": "test14_longRunningStabilitySoak"
+    }
+  },
+  "original_experiment_recovery": {
+    "status": "ORIGINAL_EXPERIMENT_RECOVERABLE",
+    "mutated": false,
+    "experiment_metadata": {
+      "state": "RUNNING",
+      "candidateIds": [],
+      "sha256": "d8819269212132f54a9bf2183a83402fa2500d38c1e4435060effac1675e4e77"
+    },
+    "dataset_fingerprint": "sha256:f2bb6e7c1fa81f6648e43c8c68f362350fa8fe50584833badd5369735cbc79b9",
+    "disk_total_bytes": 9270792507,
+    "candidates": [
+      {
+        "id": "v5184-d1024-l8-h16-sl2771-ep3-lr0.000300-b8-acc4-wd0.01000-clip4.00",
+        "state": "SCREENED",
+        "checkpoints": {
+          "latest_bytes": 2317697564,
+          "best_bytes": 2317697564,
+          "epochs": 1,
+          "steps": 267,
+          "trainLoss": 6.651884078979492,
+          "valLoss": 6.131269931793213,
+          "bestValidationWeights_length": 144851968,
+          "identity_valid": true
+        },
+        "metrics_json_present": false,
+        "recovery": "reusable screening without retraining; metrics healable from checkpoint header"
+      },
+      {
+        "id": "v5184-d1024-l8-h16-sl2771-ep3-lr0.000150-b8-acc4-wd0.01000-clip4.00",
+        "state": "SCREENED",
+        "checkpoints": {
+          "latest_bytes": 2317697564,
+          "best_bytes": 2317697564,
+          "epochs": 1,
+          "steps": 267,
+          "trainLoss": 6.842929840087891,
+          "valLoss": 6.38304328918457,
+          "bestValidationWeights_length": 144851968,
+          "identity_valid": true
+        },
+        "metrics_json_present": false,
+        "recovery": "reusable screening without retraining; metrics healable from checkpoint header"
+      },
+      {
+        "id": "v5184-d1024-l7-h16-sl2771-ep3-lr0.000300-b8-acc4-wd0.01000-clip4.00",
+        "state": "NO_DURABLE_DIRECTORY",
+        "checkpoint_present": false,
+        "session_log": "admitted READY_GPU 06:42:04; aborted at search-step-1 06:42:07 RECOVERY_REQUIRED; no durable state written by old code",
+        "recovery": "restartable from scratch; no mid-epoch checkpoint exists"
+      },
+      {
+        "id": "v5184-d1024-l7-h16-sl2771-ep3-lr0.000150-b8-acc4-wd0.01000-clip4.00",
+        "state": "PENDING_UNINITIALIZED",
+        "checkpoint_present": false,
+        "recovery": "can run after prior candidates"
+      }
+    ],
+    "full_production_training": "FULL_PRODUCTION_TRAINING_NOT_RUN",
+    "refinement_export": "PENDING_NOT_RUN"
+  },
+  "remaining_limitations": [
+    "FULL_PRODUCTION_TRAINING_NOT_RUN: original experiment untouched at stale RUNNING metadata until explicitly authorized resume",
+    "Bounded JFR/GC verification uses tiny/medium synthetic models under 512MB and default test heap; full 144M-param production heap profile not run",
+    "SimpleBPETokenizer still creates transient per-character strings/priority-queue structures inside BPE encode; token output/streaming use primitive int[]",
+    "SimpleTensor math operations still allocate result arrays as expected OOP tensor architecture; reclaimed by G1; no duplicate tensor engine introduced",
+    "GPU adapter still requires bounded host working arrays (~model weights, downloaded moments when checkpoint capture enabled, optional best weights, reusable flat scratch) scoped per candidate",
+    "Original candidate 3 has no durable checkpoint and must restart from scratch; original experiment has no explicit INTERRUPTED metadata for it",
+    "No production JVM -Xmx or GC flag changed; G1 verified effective and ZGC not justified",
+    "External GPU occupancy can vary; no external GPU processes stopped or modified"
+  ],
+  "manual_verification": [
+    "Run ForgeJvmMemoryArchitectureTest with -Xmx512m and JFR/GC logging; expect 14 PASS and low GC pauses/no Full GC",
+    "Run 254-test broad regression command; expect all PASS",
+    "Run GPU module test command; expect 33 PASS or documented external occupancy block without terminating GPU processes",
+    "Read-only verify original experiment metadata sha/dcu usage/two candidate dirs/no metrics.json",
+    "Future authorized production run: observe FORGE-MEMORY boundaries, reuse candidates 1/2 screening without retraining, restart candidate3, run candidate4, verify no OOM/no silent fallback"
+  ]
+}

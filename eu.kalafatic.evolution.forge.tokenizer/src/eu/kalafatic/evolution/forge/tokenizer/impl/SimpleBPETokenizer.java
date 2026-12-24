@@ -338,9 +338,45 @@ public class SimpleBPETokenizer implements Tokenizer {
         vocab.forEach((k, v) -> invVocab.put(v, k));
     }
 
+    /** Primitive growable token-id buffer used to avoid Integer boxing during encoding. */
+    private static final class IntTokenBuffer {
+        private int[] data;
+        private int size;
+        IntTokenBuffer(int initialCapacity) {
+            this.data = new int[Math.max(16, initialCapacity)];
+        }
+        void add(int value) {
+            if (size == data.length) {
+                data = java.util.Arrays.copyOf(data, data.length + (data.length >> 1) + 16);
+            }
+            data[size++] = value;
+        }
+        int size() { return size; }
+        int get(int index) { return data[index]; }
+        int[] toArray() { return java.util.Arrays.copyOf(data, size); }
+    }
+
     @Override
     public List<Integer> encode(String text) {
-        List<Integer> tokens = new ArrayList<>();
+        IntTokenBuffer encoded = encodeToBuffer(text);
+        List<Integer> tokens = new ArrayList<>(encoded.size());
+        for (int i = 0; i < encoded.size(); i++) {
+            tokens.add(encoded.get(i));
+        }
+        return tokens;
+    }
+
+    /**
+     * Encodes text into a primitive {@code int[]} without allocating boxed
+     * {@code Integer} objects for every token. Token IDs are identical to
+     * {@link #encode(String)}.
+     */
+    public int[] encodeToIntArray(String text) {
+        return encodeToBuffer(text).toArray();
+    }
+
+    private IntTokenBuffer encodeToBuffer(String text) {
+        IntTokenBuffer tokens = new IntTokenBuffer(text != null ? Math.max(16, text.length() / 4) : 16);
         if (text == null || text.isEmpty()) {
             return tokens;
         }

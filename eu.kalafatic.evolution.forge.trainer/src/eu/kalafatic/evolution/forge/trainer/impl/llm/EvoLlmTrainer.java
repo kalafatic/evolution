@@ -1,5 +1,8 @@
 package eu.kalafatic.evolution.forge.trainer.impl.llm;
 
+import java.io.DataOutputStream;
+import java.io.IOException;
+
 import eu.kalafatic.evolution.forge.data.api.TrainingBatch;
 import eu.kalafatic.evolution.forge.data.api.TrainingSample;
 import eu.kalafatic.evolution.forge.data.impl.DatasetBuilder;
@@ -10,6 +13,7 @@ import eu.kalafatic.evolution.forge.model.llm.ModelParameters;
 import eu.kalafatic.evolution.forge.trainer.api.LossReduction;
 import eu.kalafatic.evolution.forge.trainer.api.TerminationReason;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingCheckpoint;
+import eu.kalafatic.evolution.forge.trainer.api.StreamingShuffle;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingController;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingResult;
 import eu.kalafatic.evolution.forge.trainer.api.TrainingTerminationStatus;
@@ -99,7 +103,7 @@ public class EvoLlmTrainer {
         }
     }
 
-    private final EvoLlmModel model;
+    private EvoLlmModel model;
     private float initialLr;
     /** LR applied by the most recent streaming optimizer step (per-step telemetry). */
     private float lastStreamLr;
@@ -119,7 +123,11 @@ public class EvoLlmTrainer {
     private int microBatchSize = 4;
     private int accumulationSteps = 2;
     private long baseSeed = 42L;
+    private boolean streamingShuffleEnabled = false;
     private int configuredWarmupSteps = -1;
+    private int streamingHorizonHintSteps = 0;
+    private long streamingHorizonHintTokens = 0L;
+    private int streamingWarmupSteps = 0;
 
     // Shared training controller (identical decision engine to the GPU GpuTrainingAdapter).
     // When null, a default AUTO controller is created per run; callers may inject one for
@@ -210,6 +218,18 @@ public class EvoLlmTrainer {
     public void setMicroBatchSize(int microBatchSize) { this.microBatchSize = microBatchSize; }
     public void setAccumulationSteps(int steps) { this.accumulationSteps = Math.max(1, steps); }
     public void setBaseSeed(long seed) { this.baseSeed = seed; }
+    /** Enables deterministic bounded per-epoch shuffle of a streaming training source. */
+    public void setStreamingShuffleEnabled(boolean enabled) { this.streamingShuffleEnabled = enabled; }
+    public boolean isStreamingShuffleEnabled() { return streamingShuffleEnabled; }
+
+    /**
+     * Optional up-front horizon for a streaming source so the streaming path can apply
+     * the same 3% linear warmup + cosine schedule as list training from step 1.
+     */
+    public void setStreamingHorizonHint(int plannedTotalSteps, long plannedTotalTokens) {
+        this.streamingHorizonHintSteps = Math.max(0, plannedTotalSteps);
+        this.streamingHorizonHintTokens = Math.max(0L, plannedTotalTokens);
+    }
     public void setValidationSplitRatio(float ratio) { this.validationSplitRatio = Math.max(0.0f, Math.min(0.5f, ratio)); }
     public void setLearningRate(float lr) { this.initialLr = lr; }
     public void setMaxGradNorm(float maxGradNorm) { this.maxGradNorm = maxGradNorm; }
@@ -383,6 +403,19 @@ public class EvoLlmTrainer {
         }
     }
 
+    /** Approximate host-heap bytes still referenced by training-only payload arrays. */
+    public long getRetainedPayloadBytes() {
+        long total = 0L;
+        if (model != null) {
+            for (Tensor p : model.parameters()) total += (long) p.getData().length * 4L;
+        }
+        if (bestCheckpointWeights != null) {
+            for (float[] w : bestCheckpointWeights) total += (long) w.length * 4L;
+        }
+        if (resumeCheckpoint != null) total += resumeCheckpoint.getRetainedPayloadBytes();
+        return total;
+    }
+
     public static String formatDuration(long ms) {
         if (ms < 0) return "0 ms";
         if (ms < 1000) return ms + " ms";
@@ -401,13 +434,17 @@ public class EvoLlmTrainer {
 
     public TrainingCheckpoint captureCheckpoint(String runId, String modelName, int completedEpochs, float lastTrainLoss, float lastValLoss, String datasetFingerprint, Map<String, Integer> vocab) {
         List<Tensor> paramList = model.parameters();
-        List<String> canonicalNames = canonicalParameterNames(paramList);
-        Map<String, float[]> m = activeOptimizer != null ? activeOptimizer.getMVectorMap(paramList, canonicalNames) : Collections.emptyMap();
-        Map<String, float[]> v = activeOptimizer != null ? activeOptimizer.getVVectorMap(paramList, canonicalNames) : Collections.emptyMap();
+        int totalParams = 0;
+        for (Tensor p : paramList) totalParams += p.getData().length;
+        float[] flatM = new float[totalParams];
+        float[] flatV = new float[totalParams];
+        if (activeOptimizer != null) {
+            activeOptimizer.copyMomentsFlat(paramList, flatM, flatV);
+        }
         long stepCount = activeOptimizer != null ? activeOptimizer.getStepCounter() : model.getTrainingState().getStep();
         float curLr = activeOptimizer != null ? activeOptimizer.getLr() : initialLr;
 
-        TrainingCheckpoint chk = TrainingCheckpoint.capture(
+        TrainingCheckpoint chk = TrainingCheckpoint.captureFlat(
                 runId,
                 modelName,
                 model,
@@ -418,28 +455,37 @@ public class EvoLlmTrainer {
                 curLr,
                 baseSeed,
                 datasetFingerprint,
-                m,
-                v,
+                flatM,
+                flatV,
                 vocab,
                 lastProcessedTokens
         );
-        // Persist the shared controller's accumulated decision state for deterministic
-        // continuation (stagnation/overfit counters, LR multiplier, best criterion, etc.).
+        populateCheckpointResumeMetadata(chk, true);
+        return chk;
+    }
+
+    private void populateCheckpointResumeMetadata(TrainingCheckpoint chk, boolean includeBestArray) {
         chk.setControllerState(activeController);
         if (lastConfiguredTotalSteps >= 0) {
             chk.setSchedulerState(lastConfiguredTotalSteps, lastConfiguredWarmupSteps, lastPlannedTokens);
         }
         chk.setLossHistory(lossHistory);
         if (bestCheckpointWeights != null) {
-            int total = 0;
-            for (float[] w : bestCheckpointWeights) total += w.length;
-            float[] flatBest = new float[total];
-            int pos = 0;
-            for (float[] w : bestCheckpointWeights) {
-                System.arraycopy(w, 0, flatBest, pos, w.length);
-                pos += w.length;
+            if (includeBestArray) {
+                int total = 0;
+                for (float[] w : bestCheckpointWeights) total += w.length;
+                float[] flatBest = new float[total];
+                int pos = 0;
+                for (float[] w : bestCheckpointWeights) {
+                    System.arraycopy(w, 0, flatBest, pos, w.length);
+                    pos += w.length;
+                }
+                chk.setBestValidationWeights(flatBest);
+            } else {
+                int total = 0;
+                for (float[] w : bestCheckpointWeights) total += w.length;
+                chk.setBestValidationWeightsLength(total);
             }
-            chk.setBestValidationWeights(flatBest);
         }
         if (partialEpochActive && partialEpochIndex >= 0) {
             chk.setPartialEpochState(partialEpochIndex, partialSamplesConsumed, partialNextBatchIndex,
@@ -447,7 +493,70 @@ public class EvoLlmTrainer {
         } else {
             chk.clearPartialEpochState();
         }
+    }
+
+    /** Metadata-only checkpoint header for streaming persistence (no payload clones). */
+    public TrainingCheckpoint captureCheckpointMetadata(String runId, String modelName, int completedEpochs,
+                                                        float lastTrainLoss, float lastValLoss,
+                                                        String datasetFingerprint, Map<String, Integer> vocab) {
+        List<Tensor> paramList = model.parameters();
+        long stepCount = activeOptimizer != null ? activeOptimizer.getStepCounter() : model.getTrainingState().getStep();
+        float curLr = activeOptimizer != null ? activeOptimizer.getLr() : initialLr;
+        TrainingCheckpoint chk = TrainingCheckpoint.captureMetadata(runId, modelName, model,
+                completedEpochs, stepCount, lastTrainLoss, lastValLoss, curLr, baseSeed,
+                datasetFingerprint, vocab, lastProcessedTokens);
+        populateCheckpointResumeMetadata(chk, false);
         return chk;
+    }
+
+    /** Streaming payload source over live model parameters, optimizer moments and best snapshot. */
+    public TrainingCheckpoint.PayloadSource capturePayloadSource() {
+        final List<Tensor> paramList = model.parameters();
+        final EmbeddedAdamW optimizer = activeOptimizer;
+        final List<float[]> best = bestCheckpointWeights;
+        return new TrainingCheckpoint.PayloadSource() {
+            @Override
+            public void writeWeights(DataOutputStream out) throws IOException {
+                out.writeInt(paramList.size());
+                for (Tensor p : paramList) {
+                    TrainingCheckpoint.writeFloatSlice(out, p.getData(), 0, p.getData().length);
+                }
+            }
+
+            @Override
+            public void writeMoments(DataOutputStream out) throws IOException {
+                out.writeInt(paramList.size());
+                for (Tensor p : paramList) {
+                    float[] arr = optimizer != null ? optimizer.getMomentArray(p) : null;
+                    TrainingCheckpoint.writeFloatSlice(out, arr, 0, p.getData().length);
+                }
+            }
+
+            @Override
+            public void writeVariances(DataOutputStream out) throws IOException {
+                out.writeInt(paramList.size());
+                for (Tensor p : paramList) {
+                    float[] arr = optimizer != null ? optimizer.getVarianceArray(p) : null;
+                    TrainingCheckpoint.writeFloatSlice(out, arr, 0, p.getData().length);
+                }
+            }
+
+            @Override
+            public int bestValidationWeightsLength() {
+                if (best == null) return 0;
+                int total = 0;
+                for (float[] w : best) total += w.length;
+                return total;
+            }
+
+            @Override
+            public void writeBestValidationWeights(DataOutputStream out) throws IOException {
+                if (best == null) return;
+                for (float[] w : best) {
+                    TrainingCheckpoint.writeRawFloatSlice(out, w, 0, w.length);
+                }
+            }
+        };
     }
 
     private List<String> canonicalParameterNames(List<Tensor> paramList) {
@@ -539,6 +648,7 @@ public class EvoLlmTrainer {
         partialSamplesConsumed = 0L;
         partialEpochLossSum = 0.0;
         partialEpochValidTokens = 0L;
+        final boolean wasResumed = resumeCheckpoint != null;
         if (resumeCheckpoint != null) {
             resumeCheckpoint.validateCompatibility(model, expectedDatasetFingerprint, expectedTokenizerVocab);
             Map<String, float[]> restoredM = new HashMap<>();
@@ -565,6 +675,18 @@ public class EvoLlmTrainer {
             restorePersistedBestWeights(resumeCheckpoint);
         } else {
             lossHistory.clear();
+        }
+        // Streaming training tracks its own best-validation checkpoint exactly like the
+        // batch path: reset per-run state on a fresh run and keep the persisted best snapshot
+        // on resume. Previously these fields were never reset or updated in the streaming
+        // loop, so getBestValLoss()/getBestEpoch()/hasBestCheckpoint() remained unset and the
+        // CPU streaming refinement exported the final (possibly overfit) epoch.
+        bestValLoss = Double.POSITIVE_INFINITY;
+        bestEpoch = -1;
+        if (resumeCheckpoint == null) {
+            bestCheckpointWeights = null;
+        } else {
+            restorePersistedBestWeights(resumeCheckpoint);
         }
         optimizerStepsExecuted = completedStepsPrior;
 
@@ -597,6 +719,12 @@ public class EvoLlmTrainer {
         this.activeController = controller;
         if (resumeCheckpoint != null) {
             resumeCheckpoint.restoreControllerState(controller);
+            if (Double.isFinite(controller.getBestValLoss())) {
+                bestValLoss = controller.getBestValLoss();
+            }
+            if (controller.getBestEpoch() > 0) {
+                bestEpoch = controller.getBestEpoch();
+            }
         }
 
         int optStep = completedStepsPrior;
@@ -613,13 +741,46 @@ public class EvoLlmTrainer {
         // the exact horizon persisted in the checkpoint (never recalibrates it).
         int streamingTotalSteps = 0;
         long streamingTotalTokens = 0L;
+        streamingWarmupSteps = 0;
         if (resumeCheckpoint != null && resumeCheckpoint.hasSchedulerState()) {
-            streamingTotalSteps = Math.max(0, resumeCheckpoint.getSchedulerTotalSteps());
-            streamingTotalTokens = Math.max(0L, resumeCheckpoint.getPlannedTotalTokens());
+            int savedTotalSteps = Math.max(0, resumeCheckpoint.getSchedulerTotalSteps());
+            long savedTotalTokens = Math.max(0L, resumeCheckpoint.getPlannedTotalTokens());
+            int completedEpochsSnap = resumeCheckpoint.getCompletedEpochs();
+            if (!resumeCheckpoint.hasPartialEpochState() && completedEpochsSnap > 0
+                    && savedTotalSteps > 0) {
+                long priorSteps = resumeCheckpoint.getTotalOptimizerSteps();
+                int remainingEpochs = Math.max(0, epochs - completedEpochsSnap);
+                int stepsPerEpoch = (int) Math.max(1L,
+                        priorSteps / Math.max(1L, completedEpochsSnap));
+                int recomputed = (int) Math.min(Integer.MAX_VALUE,
+                        priorSteps + (long) stepsPerEpoch * remainingEpochs);
+                if (recomputed > 0) {
+                    savedTotalSteps = recomputed;
+                    if (savedTotalTokens > 0) {
+                        long oldTotal = Math.max(1, resumeCheckpoint.getSchedulerTotalSteps());
+                        savedTotalTokens = (long) Math.max(1.0,
+                                (double) savedTotalTokens * recomputed / oldTotal);
+                    }
+                }
+            }
+            streamingTotalSteps = savedTotalSteps;
+            streamingTotalTokens = savedTotalTokens;
+            streamingWarmupSteps = Math.max(0, resumeCheckpoint.getSchedulerWarmupSteps());
             lastConfiguredTotalSteps = streamingTotalSteps;
-            lastConfiguredWarmupSteps = 0;
+            lastConfiguredWarmupSteps = streamingWarmupSteps;
+            lastPlannedTokens = streamingTotalTokens;
+        } else if (streamingHorizonHintSteps > 0) {
+            streamingTotalSteps = streamingHorizonHintSteps;
+            streamingTotalTokens = streamingHorizonHintTokens;
+            streamingWarmupSteps = Math.max(1, (int) (streamingTotalSteps * 0.03f));
+            lastConfiguredTotalSteps = streamingTotalSteps;
+            lastConfiguredWarmupSteps = streamingWarmupSteps;
             lastPlannedTokens = streamingTotalTokens;
         }
+        // Resume payload is fully restored into model/optimizer/best snapshot/controller;
+        // drop the checkpoint reference so the training loop does not retain a duplicate
+        // full-model checkpoint in heap (ordinary reachability/GC, no manual disposal).
+        resumeCheckpoint = null;
         long epochStartTokens = lastProcessedTokens;
         streamSpeedAnchorTimeMs = System.currentTimeMillis();
         streamSpeedAnchorTokens = lastProcessedTokens;
@@ -636,7 +797,9 @@ public class EvoLlmTrainer {
                     break;
                 }
 
-                Iterator<TrainingSample> it = source.iterator();
+                Iterator<TrainingSample> it = streamingShuffleEnabled
+                        ? StreamingShuffle.iterator(source, baseSeed, epoch)
+                        : source.iterator();
                 double[] epochAcc = new double[]{0.0, 0.0}; // [0]=valid tokens, [1]=total loss
                 List<TrainingSample> microBuffer = new ArrayList<>(microBatchSize);
                 List<TrainingBatch> window = new ArrayList<>(accumulationSteps);
@@ -732,7 +895,7 @@ public class EvoLlmTrainer {
                         streamingTotalTokens = lastProcessedTokens + tokensThisEpoch * remainingEpochs;
                     }
                     lastConfiguredTotalSteps = streamingTotalSteps;
-                    lastConfiguredWarmupSteps = 0;
+                    lastConfiguredWarmupSteps = streamingWarmupSteps;
                     lastPlannedTokens = streamingTotalTokens;
                     epochStartTokens = lastProcessedTokens;
                 }
@@ -767,9 +930,13 @@ public class EvoLlmTrainer {
 
                 double avgValLoss = evaluateValidation(valSource);
                 lastValLoss = avgValLoss;
-                long epochDuration = System.currentTimeMillis() - epochStartTime;
-                for (ProgressListener listener : progressListeners) {
-                    listener.onEpochCompleted(epoch + 1, epochs, avgTrainLoss, avgValLoss, epochDuration);
+                if (!Double.isFinite(avgTrainLoss)
+                        || (!Double.isNaN(avgValLoss) && avgValLoss > 0.0 && !Double.isFinite(avgValLoss))) {
+                    result.setTerminationStatus(TrainingTerminationStatus.TRAINING_FAILED);
+                    result.setTerminationReason(TerminationReason.NAN_OR_INF_LOSS);
+                    result.setModelValid(false);
+                    result.setFailureDetails("Non-finite loss after epoch " + (epoch + 1));
+                    break;
                 }
                 // The -1.0 validation sentinel means "not measured". It must not be fed to
                 // the controller as a real loss: a finite -1 becomes the best criterion and
@@ -777,8 +944,27 @@ public class EvoLlmTrainer {
                 // collapsing the LR multiplier to its floor on a run without a val split.
                 double observedValLoss = avgValLoss < 0.0 ? Double.NaN : avgValLoss;
                 TrainingController.Action action = controller.observe(epoch + 1, avgTrainLoss, observedValLoss);
+                if (action == TrainingController.Action.IMPROVED && avgValLoss > 0.0) {
+                    captureBestCheckpoint();
+                } else if (action == TrainingController.Action.RECOVER_DIVERGED && avgValLoss > 0.0) {
+                    restoreBestCheckpoint();
+                }
+                if (avgValLoss > 0.0 && avgValLoss < bestValLoss) {
+                    bestValLoss = avgValLoss;
+                    bestEpoch = epoch + 1;
+                }
+                long epochDuration = System.currentTimeMillis() - epochStartTime;
+                for (ProgressListener listener : progressListeners) {
+                    listener.onEpochCompleted(epoch + 1, epochs, avgTrainLoss, avgValLoss, epochDuration);
+                }
                 if (action == TrainingController.Action.STOP_OVERFIT
                         || action == TrainingController.Action.STOP_STAGNATED) {
+                    if (controller.getBestEpoch() > 0) {
+                        for (ProgressListener listener : progressListeners) {
+                            listener.onEarlyStopping(epoch + 1, controller.getBestEpoch(),
+                                    controller.getBestLoss(), controller.getLastReason());
+                        }
+                    }
                     break;
                 }
             }
@@ -801,7 +987,7 @@ public class EvoLlmTrainer {
             result.setTerminationStatus(TrainingTerminationStatus.TRAINING_COMPLETED);
             result.setTerminationReason(TerminationReason.PLANNED_COMPLETION);
         }
-        result.getMetadata().put("trainingMode", (resumeCheckpoint != null) ? "RESUMED" : "FROM_SCRATCH");
+        result.getMetadata().put("trainingMode", wasResumed ? "RESUMED" : "FROM_SCRATCH");
         result.getMetadata().put("streaming", true);
         result.getMetadata().put("processedTokens", processedTokens);
         this.lastResult = result;
@@ -829,7 +1015,7 @@ public class EvoLlmTrainer {
         // afterwards decay over the calibrated horizon. The old form (step, step, 0)
         // always produced progress=1.0 and therefore pinned every step to minLr.
         float baseLr = streamingTotalSteps > 0
-                ? computeScheduledLr(optStep, streamingTotalSteps, 0)
+                ? computeScheduledLr(optStep, streamingTotalSteps, streamingWarmupSteps)
                 : initialLr;
         float lr = baseLr * controller.getLrMultiplier();
         this.lastStreamLr = lr;
@@ -1010,6 +1196,7 @@ public class EvoLlmTrainer {
         partialEpochValidTokens = 0L;
 
         // Check if resuming from checkpoint
+        final boolean wasResumed = resumeCheckpoint != null;
         if (resumeCheckpoint != null) {
             resumeCheckpoint.validateCompatibility(model, expectedDatasetFingerprint, expectedTokenizerVocab);
             Map<String, float[]> restoredM = new HashMap<>();
@@ -1044,19 +1231,19 @@ public class EvoLlmTrainer {
         }
 
         long paramCount = model.parameters().stream().mapToLong(Tensor::getSize).sum();
-        result.getMetadata().put("trainingMode", (resumeCheckpoint != null) ? "RESUMED" : "FROM_SCRATCH");
-        result.getMetadata().put("pretrainedWeights", (resumeCheckpoint != null));
+        result.getMetadata().put("trainingMode", wasResumed ? "RESUMED" : "FROM_SCRATCH");
+        result.getMetadata().put("pretrainedWeights", wasResumed);
         result.getMetadata().put("parameterCount", paramCount);
         result.getMetadata().put("baseSeed", baseSeed);
 
         System.out.printf("[EVO Trainer] Mode: %s | Pretrained Weights: %b | Parameters: %d | Base Seed: %d%n",
-                result.getMetadata().get("trainingMode"), (resumeCheckpoint != null), paramCount, baseSeed);
+                result.getMetadata().get("trainingMode"), wasResumed, paramCount, baseSeed);
 
         // Reset per-run phase timers and record the truthful execution device/backend.
         forwardNanosTotal = 0L;
         backwardNanosTotal = 0L;
         optimizerNanosTotal = 0L;
-        optimizerStepsExecuted = resumeCheckpoint != null ? completedStepsPrior : 0L;
+        optimizerStepsExecuted = wasResumed ? completedStepsPrior : 0L;
         skippedWindows = 0L;
         skippedWindowReasons.clear();
         result.getMetadata().put("executionDevice", actualDevice);
@@ -1171,6 +1358,9 @@ public class EvoLlmTrainer {
         if (resumeCheckpoint != null) {
             resumeCheckpoint.restoreControllerState(controller);
         }
+        // Restored state is owned by model/optimizer/best snapshot/controller; drop the
+        // checkpoint reference so the batch training loop does not retain a duplicate copy.
+        resumeCheckpoint = null;
 
         try {
             for (int epoch = startEpoch; epoch < epochs; epoch++) {
@@ -1603,7 +1793,7 @@ public class EvoLlmTrainer {
             float[] logitsData = logits.getData();
             int vocabSize = (int) logits.getShape()[1];
 
-            Tensor dLogits = new SimpleTensor(seqLen, vocabSize);
+            Tensor dLogits = SimpleTensor.dataOnly(seqLen, vocabSize);
             float[] dLogitsData = dLogits.getData();
 
             for (int t = 0; t < seqLen; t++) {
@@ -1813,6 +2003,29 @@ public class EvoLlmTrainer {
         public void setLr(float lr) { this.lr = lr; }
         public float getLr() { return lr; }
         public int getStepCounter() { return stepCounter; }
+
+        /** Live first-moment array for a parameter, or null when not initialized. */
+        public float[] getMomentArray(Tensor p) { return m.get(p); }
+
+        /** Live second-moment array for a parameter, or null when not initialized. */
+        public float[] getVarianceArray(Tensor p) { return v.get(p); }
+
+        /** Copies moments/variance arrays into flat buffers in model parameter order. */
+        public void copyMomentsFlat(List<Tensor> paramList, float[] outM, float[] outV) {
+            int offset = 0;
+            for (Tensor p : paramList) {
+                int len = p.getData().length;
+                float[] mArr = m.get(p);
+                float[] vArr = v.get(p);
+                if (mArr != null && outM != null && offset + len <= outM.length) {
+                    System.arraycopy(mArr, 0, outM, offset, len);
+                }
+                if (vArr != null && outV != null && offset + len <= outV.length) {
+                    System.arraycopy(vArr, 0, outV, offset, len);
+                }
+                offset += len;
+            }
+        }
 
         public Map<String, float[]> getMVectorMap(List<Tensor> paramList, List<String> canonicalNames) {
             Map<String, float[]> res = new HashMap<>();

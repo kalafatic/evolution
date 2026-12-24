@@ -1,0 +1,220 @@
+{
+  "report_id": "FORGE_HEAP_PRESSURE_ROOT_CAUSE",
+  "generated_at": "2026-12-22T07:20:41+01:00",
+  "repository": "/home/petr/git/evolution-221126",
+  "failed_session": "20261222-0558_task",
+  "dataset_original_unmodified": "/home/petr/workspace/datasets/prepared_e4803b8de48b068e_prep_phase-4.7_qual_evodata-quality-policy-8_clean_conservative-clean-1.evodata",
+  "status": {
+    "root_cause_investigation": "CONFIRMED",
+    "remediation_implementation": "IMPLEMENTED",
+    "unit_tested": "UNIT_TESTED",
+    "production_path_verified": "PRODUCTION_PATH_VERIFIED",
+    "original_experiment_recoverable": "ORIGINAL_EXPERIMENT_RECOVERABLE",
+    "full_production_training": "FULL_PRODUCTION_TRAINING_NOT_RUN"
+  },
+  "executive_summary": "Heap exhaustion during Forge autonomous candidate search was caused by unbounded cross-candidate retention of full TrainingCheckpoint payloads and weight snapshots, compounded by redundant copies during GPU capture, duplicate best/latest full checkpoint writes, missing deterministic trainer/adapter/session-registry cleanup, unpersisted candidate metrics/state, and lack of durable recovery/idempotency. It was not GPU admission refusal, CUDA-to-CPU fallback, dataset truncation, or model divergence.",
+  "experiment_inventory": {
+    "experiment_id": "26edfb11-d4de-4c95-befc-9bcd4c73ea4b",
+    "path": "/home/petr/workspace/forge-output/experiments/26edfb11-d4de-4c95-befc-9bcd4c73ea4b",
+    "experiment_metadata": {
+      "file": "experiment-metadata.json",
+      "size_bytes": 635,
+      "sha256": "d8819269212132f54a9bf2183a83402fa2500d38c1e4435060effac1675e4e77",
+      "state": "RUNNING",
+      "candidate_ids": [],
+      "dataset_fingerprint": "sha256:f2bb6e7c1fa81f6648e43c8c68f362350fa8fe50584833badd5369735cbc79b9",
+      "base_config": {
+        "vocabSize": 5184,
+        "dModel": 1024,
+        "numBlocks": 8,
+        "numHeads": 16,
+        "dff": 4096,
+        "maxSeqLen": 2771,
+        "epochs": 3,
+        "batchSize": 8,
+        "accumulationSteps": 4,
+        "paramCount": 144851968,
+        "learningRate": 0.0003000000142492354,
+        "weightDecay": 0.009999999776482582,
+        "clipFactor": 4.0
+      },
+      "search_state_present": false,
+      "failed_or_interrupted_marker_present": false
+    },
+    "candidates": [
+      {
+        "candidate_id": "v5184-d1024-l8-h16-sl2771-ep3-lr0.000300-b8-acc4-wd0.01000-clip4.00",
+        "metadata_state": "SCREENED",
+        "metrics_json_present": false,
+        "refinement_files_present": false,
+        "checkpoint_files": {
+          "latest": {
+            "size_bytes": 2317697564,
+            "mtime_local": "2026-12-22 06:21:49"
+          },
+          "best": {
+            "size_bytes": 2317697564,
+            "mtime_local": "2026-12-22 06:22:02"
+          }
+        },
+        "checkpoint_header": {
+          "magic": "EVO_CHK_V2",
+          "modelName": "auto-search",
+          "completedEpochs": 1,
+          "totalOptimizerSteps": 267,
+          "lastTrainLoss": 6.651884078979492,
+          "lastValLoss": 6.131269931793213,
+          "currentLr": 5e-05,
+          "architecture": {
+            "vocabSize": 5184,
+            "dModel": 1024,
+            "numHeads": 16,
+            "numBlocks": 8,
+            "dff": 4096,
+            "maxSeqLen": 256
+          },
+          "identity_valid": true,
+          "bestValidationWeights_present": true,
+          "bestValidationWeights_length": 144851968,
+          "complete_trailers": true
+        }
+      },
+      {
+        "candidate_id": "v5184-d1024-l8-h16-sl2771-ep3-lr0.000150-b8-acc4-wd0.01000-clip4.00",
+        "metadata_state": "SCREENED",
+        "metrics_json_present": false,
+        "refinement_files_present": false,
+        "checkpoint_files": {
+          "latest": {
+            "size_bytes": 2317697564,
+            "mtime_local": "2026-12-22 06:41:48"
+          },
+          "best": {
+            "size_bytes": 2317697564,
+            "mtime_local": "2026-12-22 06:41:59"
+          }
+        },
+        "checkpoint_header": {
+          "magic": "EVO_CHK_V2",
+          "modelName": "auto-search",
+          "completedEpochs": 1,
+          "totalOptimizerSteps": 267,
+          "lastTrainLoss": 6.842929840087891,
+          "lastValLoss": 6.38304328918457,
+          "currentLr": 5e-05,
+          "architecture": {
+            "vocabSize": 5184,
+            "dModel": 1024,
+            "numHeads": 16,
+            "numBlocks": 8,
+            "dff": 4096,
+            "maxSeqLen": 256
+          },
+          "identity_valid": true,
+          "bestValidationWeights_present": true,
+          "bestValidationWeights_length": 144851968,
+          "complete_trailers": true
+        }
+      }
+    ],
+    "candidate_3": "absent (no directory, metadata, or checkpoint); only admitted/in-memory before heap abort",
+    "candidate_4": "never initialized",
+    "partial_tmp_artifacts": [],
+    "total_disk_bytes": 9270792507,
+    "candidate_directory_count": 2
+  },
+  "root_cause": {
+    "primary": "Unbounded retention of full candidate TrainingCheckpoint objects (candidateCheckpoints map) and weight snapshots (weightSnapshots map) across autonomous candidate search.",
+    "contributing_factors": [
+      "Each incident checkpoint carries four full parameter-size float payloads: modelWeights, adamWMoments, adamWVariances, bestValidationWeights.",
+      "GPU checkpoint capture created additional full-size copies via lastMomentsM/V, bestWeights, per-tensor moment/variance maps, TrainingCheckpoint.capture clones and bestWeights clone.",
+      "persistCandidateCheckpoint wrote identical full checkpoints twice as LATEST and BEST (up to ~4.63 GB disk per candidate).",
+      "GpuTrainingAdapter and EvoLlmTrainer had no deterministic release for model/moment/best/resume payloads after candidate completion.",
+      "ForgeSessionManager.completeActiveTrainer could leave the adapter/trainer reachable under the raw caller session id when resolved key differed.",
+      "Refinement checkpoint listener payloads were not released after atomic persistence.",
+      "Candidate metrics were never written (saveMetrics/loadMetrics unused), experiment candidateIds stayed empty, and candidate metadata stored only SCREENED without criteria/winner data.",
+      "Heap-pressure abort threw after training without durably marking candidate 3 INTERRUPTED or persisting search/experiment interrupted state.",
+      "Recovery had no metadata-only/legacy completed-stage reuse path, so restart would retrain completed candidates."
+    ],
+    "non_causes_confirmed": [
+      "Not GPU admission refusal; incident reached real training and produced complete checkpoints.",
+      "No silent CUDA-to-CPU fallback; policy unchanged.",
+      "Not dataset truncation or dataset mutation; original dataset was not modified.",
+      "Not model divergence; completed candidate losses are finite and checkpoints valid.",
+      "Not checkpoint format corruption; original files have complete valid EVO_CHK_V2 trailers."
+    ]
+  },
+  "memory_budget_analysis": {
+    "parameter_count": 144851968,
+    "bytes_per_float": 4,
+    "one_payload_bytes": 579407872,
+    "checkpoint_payload_bytes": 2317631488,
+    "checkpoint_payload_components": {
+      "modelWeights": 579407872,
+      "adamWMoments": 579407872,
+      "adamWVariances": 579407872,
+      "bestValidationWeights": 579407872
+    },
+    "observed_checkpoint_file_bytes": 2317697564,
+    "observed_checkpoint_overhead_bytes": 66076,
+    "retained_two_candidate_checkpoint_payload_bytes": 4635262976,
+    "retained_two_candidate_weight_snapshots_bytes": 1158815744,
+    "retained_payload_before_candidate_3_bytes": 5794078720,
+    "candidate_3_additional_transient_payload_estimate": "approximately 5-6 GB (model, adapter moments/best, old capture maps, checkpoint clones/copies)",
+    "combined_live_payload_estimate_before_runtime_baseline": "conservatively ~11.6-12.2 GB before cached corpus/tokenizer/normalized-sample state and JVM overhead; sufficient to exhaust production heap during candidate 3",
+    "duplicate_checkpoint_disk_per_candidate_bytes": 4635395128,
+    "experiment_disk_total_bytes": 9270792507
+  },
+  "original_experiment_recovery_assessment": {
+    "classification": "ORIGINAL_EXPERIMENT_RECOVERABLE",
+    "mutated_during_this_task": false,
+    "candidates_1_and_2": "complete valid SCREENED checkpoints; reusable by metadata-only recovery without retraining; metrics healable from checkpoint header on future authorized resume",
+    "candidate_3": "no durable directory/checkpoint; restartable as fresh attempt with durable INTERRUPTED marker on future abort",
+    "candidate_4": "can run after prior candidates",
+    "winner_selected": false,
+    "refinement_export_status": "PENDING_NOT_RUN",
+    "full_production_training": "FULL_PRODUCTION_TRAINING_NOT_RUN"
+  },
+  "evidence_sources": [
+    "/home/petr/workspace/forge-output/experiments/26edfb11-d4de-4c95-befc-9bcd4c73ea4b/experiment-metadata.json",
+    "/home/petr/workspace/forge-output/experiments/26edfb11-d4de-4c95-befc-9bcd4c73ea4b/candidates/*/candidate-metadata.json",
+    "/home/petr/workspace/forge-output/experiments/26edfb11-d4de-4c95-befc-9bcd4c73ea4b/candidates/*/screening/{latest,best}-checkpoint.chk (headers parsed read-only)",
+    "pre-remediation source inspection of LLMDarwinEngine, TrainingCheckpoint, GpuTrainingAdapter, EvoLlmTrainer, ForgeExperimentStore, ForgeSessionManager, SuccessiveHalvingSearch",
+    "FORGE_MEMORY_LIFECYCLE_REMEDIATION_REPORT.md/.json"
+  ],
+  "incident_runtime_log_evidence": {
+    "session_id": "20261222-0558_task",
+    "heap_max_mb": 16384,
+    "jvm_heap_budget_bytes": 17179869184,
+    "candidate_1": {
+      "gpu_admission_06_02_21": "READY_GPU SUCCESS freeBytes=16313745408 requiredBytes=3632222208 lease acquired",
+      "completed_06_22_02": {
+        "trainLoss": 6.651884009268102,
+        "valLoss": 6.13126985090185,
+        "steps": 267,
+        "classification": "SUCCESS",
+        "durationMs": 1187708
+      }
+    },
+    "candidate_2": {
+      "gpu_admission_06_22_08": "READY_GPU SUCCESS freeBytes=16035872768 requiredBytes=3632222208 lease acquired",
+      "heap_06_22_11": "HIGH heapUsed=13038MB heapMax=16384MB at search-step-1 immediately after candidate 1 retained",
+      "heap_during_training": "ELEVATED 10433-12617MB, HIGH at 12617MB",
+      "completed_06_42_00": {
+        "trainLoss": 6.842929678582117,
+        "valLoss": 6.383043361423735,
+        "steps": 267,
+        "classification": "SUCCESS",
+        "durationMs": 1197104
+      }
+    },
+    "candidate_3": {
+      "gpu_admission_06_42_04": "READY_GPU SUCCESS freeBytes=16035872768 requiredBytes=3240013824 lease acquired",
+      "heap_06_42_07": "RECOVERY_REQUIRED heapUsed=15821MB heapMax=16384MB at search-step-1",
+      "lease_released_06_42_10": true,
+      "terminated_06_42_10": "FORGE-OOM-CONTAINMENT Candidate search (GPU) aborted due to CRITICAL heap pressure"
+    },
+    "conclusion": "GPU admission/VRAM was not the limitation; retained candidate 1/2 payloads/snapshots consumed heap headroom, leaving candidate 3 at ~96.6% heap at its first logged step."
+  },
+  "related_followup_report": "FORGE_JVM_MEMORY_ARCHITECTURE_REPORT"
+}

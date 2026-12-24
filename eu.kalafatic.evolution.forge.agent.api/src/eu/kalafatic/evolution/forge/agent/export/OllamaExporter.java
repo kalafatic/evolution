@@ -68,6 +68,11 @@ public class OllamaExporter implements EvoModelExporter {
     }
 
     public void exportSnapshot(ModelSnapshot snapshot, Path outputPath, QuantizationConfig quantConfig) throws Exception {
+        exportSnapshot(snapshot, outputPath, quantConfig, null);
+    }
+
+    private void exportSnapshot(ModelSnapshot snapshot, Path outputPath, QuantizationConfig quantConfig,
+                                EvoModelArtifact samplingSource) throws Exception {
         if (snapshot == null) throw new IllegalArgumentException("ModelSnapshot cannot be null");
         if (outputPath == null) throw new IllegalArgumentException("Output path cannot be null");
         if (quantConfig == null) quantConfig = new QuantizationConfig(QuantizationConfig.QuantizationScheme.F32);
@@ -166,7 +171,23 @@ public class OllamaExporter implements EvoModelExporter {
 
         List<String> modelfile = new ArrayList<>();
         modelfile.add("FROM " + ggufPath.toAbsolutePath().toString().replace("\\", "/"));
-        modelfile.add("PARAMETER temperature 0.2");
+        // Preserve the selected inference configuration stored in the artifact instead of
+        // silently hardcoding only temperature=0.2. The previous exporter dropped top_p,
+        // top_k and repeat_penalty, so externally served models used different sampling
+        // defaults than the configuration selected during Forge search.
+        float exportTemperature = samplingSource != null ? samplingSource.getTemperature() : 0.2f;
+        modelfile.add("PARAMETER temperature " + exportTemperature);
+        if (samplingSource != null) {
+            if (samplingSource.getTopP() > 0.0f && samplingSource.getTopP() <= 1.0f) {
+                modelfile.add("PARAMETER top_p " + samplingSource.getTopP());
+            }
+            if (samplingSource.getTopK() > 0) {
+                modelfile.add("PARAMETER top_k " + samplingSource.getTopK());
+            }
+            if (samplingSource.getRepeatPenalty() > 0.0f) {
+                modelfile.add("PARAMETER repeat_penalty " + samplingSource.getRepeatPenalty());
+            }
+        }
         modelfile.add("PARAMETER num_ctx " + arch.getMaxSeqLen());
         modelfile.add("PARAMETER stop \"</s>\"");
         modelfile.add("PARAMETER stop \"<s>\"");
@@ -229,7 +250,8 @@ public class OllamaExporter implements EvoModelExporter {
     @Override
     public void export(EvoModelArtifact artifact, Path outputPath) throws Exception {
         if (artifact == null) throw new IllegalArgumentException("Artifact cannot be null");
-        exportSnapshot(artifact.toSnapshot(), outputPath);
+        exportSnapshot(artifact.toSnapshot(), outputPath,
+                new QuantizationConfig(QuantizationConfig.QuantizationScheme.F32), artifact);
     }
 
     public void export(String modelName, Path exportPath, EvoLlmModel model) throws IOException {

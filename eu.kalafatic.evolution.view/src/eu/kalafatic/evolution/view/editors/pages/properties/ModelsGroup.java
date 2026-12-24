@@ -754,6 +754,10 @@ public class ModelsGroup extends AEvoGroup {
             }
         });
         manager.add(new Separator());
+        manager.add(eu.kalafatic.evolution.view.menu.CleanContextSupport.action(
+                "CLEAN EVO Models…",
+                eu.kalafatic.evolution.controller.clean.CleanScope.EVO_MODELS));
+        manager.add(new Separator());
         manager.add(new Action("Save to Model") {
             @Override
             public void run() {

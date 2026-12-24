@@ -32,7 +32,7 @@ public class EnrLlmProvider implements ILlmProvider {
             // identifier; the origin is retained so the UI can distinguish
             // [OLLAMA] / [EVO NATIVE] / [LLAMA-CPP] entries.
             models.add(new LocalModelDescriptor(m.id(), m.name(), m.provider(), m.engine(),
-                    m.available()));
+                    m.available(), m.modifiedAt()));
         }
         eu.kalafatic.utils.log.Log.log("[AI-CMD][DISCOVERY] ENR provider discovery: "
                 + models.size() + " models (ollama="

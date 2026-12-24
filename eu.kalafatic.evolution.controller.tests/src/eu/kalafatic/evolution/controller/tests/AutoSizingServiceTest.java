@@ -119,6 +119,73 @@ public class AutoSizingServiceTest {
                 || distinctBlocks >= 2);
     }
 
+    private static List<int[]> patternedSequences(int count, int length, int modulo) {
+        List<int[]> out = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            int[] s = new int[length];
+            for (int j = 0; j < length; j++) {
+                s[j] = (int) (((long) i * 131L + (long) j * 17L) % modulo);
+            }
+            out.add(s);
+        }
+        return out;
+    }
+
+    private static List<int[]> halfDuplicatedSequences(int count, int length, int modulo) {
+        List<int[]> distinct = patternedSequences(count / 2, length, modulo);
+        List<int[]> out = new ArrayList<>();
+        for (int[] s : distinct) {
+            out.add(s);
+            out.add(s.clone());
+        }
+        return out;
+    }
+
+    @Test
+    public void testMeasuredDiversityAndFragmentationDriveBalancedSizing() {
+        // Same raw token count (4,000,000): distinct documents vs half-duplicated documents.
+        int count = 31_250, length = 128, modulo = 50_021;
+        List<int[]> distinct = patternedSequences(count, length, modulo);
+        List<int[]> duplicated = halfDuplicatedSequences(count, length, modulo);
+        DatasetProfile highDiversity = DatasetProfiler.profile(
+                16_000_000, count, 16_000_000, distinct, 1000);
+        DatasetProfile lowDiversity = DatasetProfiler.profile(
+                16_000_000, count, 16_000_000, duplicated, 1000);
+
+        assertEquals("raw token count must match", highDiversity.rawTokens, lowDiversity.rawTokens);
+        assertEquals("fully distinct corpus has content diversity 1", 1.0, highDiversity.contentDiversity, 1e-9);
+        assertEquals("half-duplicated corpus has content diversity 0.5", 0.5, lowDiversity.contentDiversity, 1e-9);
+        assertTrue("effective tokens must fall with content duplication",
+                lowDiversity.effectiveTokens < highDiversity.effectiveTokens);
+        assertEquals(0.25, highDiversity.tokenFragmentation, 1e-9);
+
+        TrainingConfiguration highDivSelected = AutoSizingService.selectBest(highDiversity, BIG_GPU);
+        TrainingConfiguration lowDivSelected = AutoSizingService.selectBest(lowDiversity, BIG_GPU);
+        assertNotNull(highDivSelected);
+        assertNotNull(lowDivSelected);
+        assertTrue("lower content diversity must not select a larger model: high="
+                        + highDivSelected.paramCount + " low=" + lowDivSelected.paramCount,
+                lowDivSelected.paramCount <= highDivSelected.paramCount);
+
+        // Same raw tokens and distinct documents, but fragmented tokenizer (1 token/char vs
+        // compact 0.25 token/char). Measured fragmentation must reduce the capacity target.
+        DatasetProfile compact = DatasetProfiler.profile(
+                16_000_000, count, 16_000_000, distinct, 1000);
+        DatasetProfile fragmented = DatasetProfiler.profile(
+                16_000_000, count, 16_000_000L / 4, distinct, 1000);
+        assertEquals(0.25, compact.tokenFragmentation, 1e-9);
+        assertEquals(1.0, fragmented.tokenFragmentation, 1e-9);
+        TrainingConfiguration compactSelected = AutoSizingService.selectBest(compact, BIG_GPU);
+        TrainingConfiguration fragmentedSelected = AutoSizingService.selectBest(fragmented, BIG_GPU);
+        assertNotNull(compactSelected);
+        assertNotNull(fragmentedSelected);
+        assertTrue("higher tokenizer fragmentation must not select a larger model: compact="
+                        + compactSelected.paramCount + " fragmented=" + fragmentedSelected.paramCount,
+                fragmentedSelected.paramCount <= compactSelected.paramCount);
+        assertTrue("measured fragmentation must appear in the rationale",
+                fragmentedSelected.rationale.contains("fragmentation=1.000"));
+    }
+
     @Test
     public void testConfigurationSerializationRoundTrips() {
         DatasetProfile profile = DatasetProfiler.profile(
